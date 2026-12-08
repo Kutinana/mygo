@@ -174,3 +174,24 @@ func TestObserveInputUnusedKeepsNoChain(t *testing.T) {
 		t.Fatalf("no element observes, yet observers = %d, chain %v", tt.rt.observers, tt.rt.observeBuf)
 	}
 }
+
+func TestObserveInputSeesNativeComposition(t *testing.T) {
+	var text string
+	var log []string
+	tt := coreNewTester(func(c *context) {
+		coreTextInput(c, &text).Label("Field").ObserveInput(observed(&log, ""))
+	}, 300, 100)
+	tt.Key(0, KeyTab)
+	client := tt.h.ime.Client
+	if client == nil {
+		t.Fatal("no native text input client")
+	}
+	log = nil
+	client.SetMarkedText(nil, "zhu'ti", TextInputRange{Start: 6, End: 6})
+	client.ReplaceText(nil, "主题")
+	client.SetMarkedText(nil, "a", TextInputRange{Start: 1, End: 1})
+	client.UnmarkText()
+	if want := []string{"compose zhu'ti", "text 主题", "compose a", "compose "}; !slices.Equal(log, want) {
+		t.Fatalf("native client input = %q, want %q", log, want)
+	}
+}

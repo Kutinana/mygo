@@ -1568,15 +1568,7 @@ func (rt *engine) register(r shortcutReg) bool {
 // editEvent delivers text, a composition or an edit command to the focus,
 // and reports whether an element took it.
 func (rt *engine) editEvent(ev editEvent) bool {
-	if rt.observers > 0 {
-		kind := InputText
-		if ev.kind == editCompose {
-			kind = InputCompose
-		} else if ev.kind == editCommand {
-			kind = InputCommand
-		}
-		rt.observeFocus(InputEvent{Kind: kind, Text: ev.text, Caret: ev.caret})
-	}
+	// The adapter notifies observers for both native and dispatched edits.
 	if s := rt.states[rt.focused]; s != nil && s.textClient != nil && s.flags&flagDisabled == 0 && (s.editor == nil || !s.editor.readOnly) {
 		if ev.kind == editInsert || (ev.kind == editCompose && rt.windowFocus()) {
 			var r *TextInputRange
@@ -1592,6 +1584,15 @@ func (rt *engine) editEvent(ev editEvent) bool {
 			}
 			return true
 		}
+	}
+	if rt.observers > 0 {
+		kind := InputText
+		if ev.kind == editCompose {
+			kind = InputCompose
+		} else if ev.kind == editCommand {
+			kind = InputCommand
+		}
+		rt.observeFocus(InputEvent{Kind: kind, Text: ev.text, Caret: ev.caret})
 	}
 	h := rt.focusHandler()
 	if h == nil && ev.kind == editInsert {

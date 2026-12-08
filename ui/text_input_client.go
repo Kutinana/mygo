@@ -2,6 +2,7 @@ package ui
 
 import (
 	"reflect"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/internal/platform"
 )
@@ -143,6 +144,11 @@ func (a *textInputAdapter) MarkedRange() (platform.TextRange, bool) {
 }
 func (a *textInputAdapter) changed() { a.rt.requestFrame(); a.rt.updateTextInput() }
 func (a *textInputAdapter) ReplaceText(r *platform.TextRange, s string) {
+	if a.rt.observers > 0 {
+		if c, _ := a.client(); c != nil {
+			a.rt.observeFocus(InputEvent{Kind: InputText, Text: s})
+		}
+	}
 	if c, _ := a.client(); c != nil {
 		c.ReplaceText(r, s)
 		a.rt.textKeyed()
@@ -150,12 +156,23 @@ func (a *textInputAdapter) ReplaceText(r *platform.TextRange, s string) {
 	}
 }
 func (a *textInputAdapter) SetMarkedText(r *platform.TextRange, s string, selected platform.TextRange) {
+	if a.rt.observers > 0 {
+		if c, _ := a.client(); c != nil {
+			caret := utf8.RuneCountInString(s[:UTF16ByteOffset(s, selected.End)])
+			a.rt.observeFocus(InputEvent{Kind: InputCompose, Text: s, Caret: caret})
+		}
+	}
 	if c, _ := a.client(); c != nil {
 		c.SetMarkedText(r, s, selected)
 		a.changed()
 	}
 }
 func (a *textInputAdapter) UnmarkText() {
+	if a.rt.observers > 0 {
+		if _, marked := a.MarkedRange(); marked {
+			a.rt.observeFocus(InputEvent{Kind: InputCompose})
+		}
+	}
 	if c, _ := a.client(); c != nil {
 		c.UnmarkText()
 		a.changed()
