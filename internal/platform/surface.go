@@ -322,6 +322,9 @@ type TextInputState struct {
 	// composed, as winit's set_ime_allowed(false). Browsers cannot turn
 	// input methods off, and ignore it.
 	NoInputMethod bool
+	// Scope is an advisory hint to desktop input methods. The default
+	// leaves the choice of input source to the user.
+	Scope TextInputScope
 	// Traits describe the input to on-screen keyboards.
 	Traits TextTraits
 	// ShowKeyboard counts the requests for the on-screen keyboard to show,
@@ -329,6 +332,13 @@ type TextInputState struct {
 	// while it kept the focus.
 	ShowKeyboard uint32
 }
+
+type TextInputScope uint8
+
+const (
+	InputScopeDefault TextInputScope = iota
+	InputScopeAlphanumericHalfWidth
+)
 
 // TextTraits describe a text input to on-screen keyboards, as phones have.
 // Other platforms ignore them. Zero values are the keyboard's defaults.

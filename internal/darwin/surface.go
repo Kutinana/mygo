@@ -825,9 +825,20 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		s.discardComposition()
 	}
 	moved := t.Active != s.input.Active || t.Caret != s.input.Caret
+	scopeChanged := t.Scope != s.input.Scope
 	s.input = t
-	if t.Active && moved {
-		send(send(s.view, "inputContext"), "invalidateCharacterCoordinates")
+	if scopeChanged || t.Active && moved {
+		context := send(s.view, "inputContext")
+		if scopeChanged {
+			var locales id
+			if t.Scope == platform.InputScopeAlphanumericHalfWidth {
+				locales = nsArray(appKitString("NSAllRomanInputSourcesLocaleIdentifier"))
+			}
+			send(context, "setAllowedInputSourceLocales:", uintptr(locales))
+		}
+		if t.Active && moved {
+			send(context, "invalidateCharacterCoordinates")
+		}
 	}
 }
 

@@ -47,6 +47,21 @@ type TextInputClient interface {
 	IndexForPoint(Point) (int, bool)
 }
 
+// TextInputScope describes the preferred input mode for the active field.
+// It neither filters text nor turns off composition when an IME ignores it.
+type TextInputScope = platform.TextInputScope
+
+const (
+	InputScopeDefault               = platform.InputScopeDefault
+	InputScopeAlphanumericHalfWidth = platform.InputScopeAlphanumericHalfWidth
+)
+
+// TextInputScopeProvider is a TextInputClient with a field-dependent hint
+// for desktop input methods. MyGo queries it as the selection changes.
+type TextInputScopeProvider interface {
+	InputScope() TextInputScope
+}
+
 // HandleTextInput connects an element to the system's text-input services.
 // Pair it with HandleInput for keys, pointer selection and Edit-menu commands,
 // and Draw for rendering. It adds focus and the text cursor without creating

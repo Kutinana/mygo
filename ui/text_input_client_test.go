@@ -68,6 +68,42 @@ func primitiveTester(c *primitiveClient) *Tester {
 	}, 300, 100)
 }
 
+type scopedClient struct {
+	primitiveClient
+	scope TextInputScope
+}
+
+func (c *scopedClient) InputScope() TextInputScope { return c.scope }
+
+func TestTextInputClientFieldScope(t *testing.T) {
+	c := &scopedClient{}
+	tt := coreNewTester(func(ctx *context) {
+		coreBox(ctx).Size(250, 80).HandleTextInput(c).AutoFocus().HandleInput(func(ev InputEvent) bool {
+			if ev.Kind != InputKeyDown || ev.Key != KeyTab {
+				return false
+			}
+			c.scope = InputScopeAlphanumericHalfWidth
+			return true
+		})
+	}, 300, 100)
+	defer tt.rt.close()
+	if got := tt.h.ime.Scope; got != InputScopeDefault {
+		t.Fatal("new client scope", got)
+	}
+	tt.Key(0, KeyTab)
+	if got := tt.h.ime.Scope; got != InputScopeAlphanumericHalfWidth {
+		t.Fatal("scope after moving fields", got)
+	}
+	tt.Compose("あ", 1)
+	if c.text != "あ" || c.mark == nil {
+		t.Fatal("a scope is advisory and still allows preedit", c.text, c.mark)
+	}
+	tt.SetFocused(false)
+	if got := tt.h.ime.Scope; got != InputScopeDefault {
+		t.Fatal("scope after blur", got)
+	}
+}
+
 func TestTextInputClientCompositionAndReplacement(t *testing.T) {
 	c := &primitiveClient{text: "A😀cafe", selection: TextInputSelection{Range: TextInputRange{Start: 7, End: 7}}}
 	tt := primitiveTester(c)

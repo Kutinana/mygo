@@ -39,6 +39,8 @@ var (
 	procImmSetCandidateWindow = imm32.NewProc("ImmSetCandidateWindow")
 	procImmAssociateContextEx = imm32.NewProc("ImmAssociateContextEx")
 	procImmNotifyIME          = imm32.NewProc("ImmNotifyIME")
+	procImmGetConversion      = imm32.NewProc("ImmGetConversionStatus")
+	procImmSetConversion      = imm32.NewProc("ImmSetConversionStatus")
 	surfaceClassRegistered    bool
 	surfaceCursors            = map[platform.Cursor]uintptr{}
 	surfaceWheelLines         = 0
@@ -129,13 +131,18 @@ type surface struct {
 	tracking bool
 	buttons  int
 	// pressure is the last WM_POINTER message's (mouseDevice).
-	pressure float64
-	clicks   platform.ClickCounter
-	cursor   platform.Cursor
-	high     uint16 // a high surrogate of WM_CHAR waiting for its pair
-	ime      bool
-	caret    platform.RectF
-	input    platform.TextInputState
+	pressure   float64
+	clicks     platform.ClickCounter
+	cursor     platform.Cursor
+	high       uint16 // a high surrogate of WM_CHAR waiting for its pair
+	ime        bool
+	candidates uint32 // bit set for each open IMM candidate list
+	// imeConversion is the IME conversion mode the author had before a
+	// half-width alphanumeric field turned its native mode off.
+	imeConversion      uintptr
+	imeConversionSaved bool
+	caret              platform.RectF
+	input              platform.TextInputState
 
 	// pointerAt is where on the screen the last WM_POINTER message's
 	// pointer was, in pixels (pointerMessage).
@@ -653,6 +660,7 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		}
 		s.reconvert = nil
 	}
+	scopeChanged := s.input.Scope != t.Scope
 	s.input = t
 	if active != s.ime {
 		s.ime = active
@@ -668,6 +676,9 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		}
 	}
 	s.caret = caret
+	if scopeChanged {
+		s.setInputScope(t.Scope)
+	}
 	if active {
 		s.placeIME()
 	}
@@ -682,12 +693,17 @@ func (s *surface) placeIME() {
 	}
 	defer procImmReleaseContext.Call(s.hwnd, himc)
 	dpi := s.dpi()
-	x, y := toPx(int(s.caret.X), dpi), toPx(int(s.caret.Y), dpi)
-	h := toPx(int(s.caret.H+0.5), dpi)
+	x, y := imePixel(s.caret.X, dpi), imePixel(s.caret.Y, dpi)
+	h := max(1, imePixel(s.caret.H, dpi))
 	cf := compositionForm{Style: cfsPoint, Pos: point{x, y}}
 	procImmSetCompositionWnd.Call(himc, uintptr(unsafe.Pointer(&cf)))
 	cand := candidateForm{Style: cfsExclude, Pos: point{x, y + h}, Area: rect{x, y, x + 1, y + h}}
-	procImmSetCandidateWindow.Call(himc, uintptr(unsafe.Pointer(&cand)))
+	for candidates := s.candidates | 1; candidates != 0; candidates >>= 1 {
+		if candidates&1 != 0 {
+			procImmSetCandidateWindow.Call(himc, uintptr(unsafe.Pointer(&cand)))
+		}
+		cand.Index++
+	}
 }
 
 func (s *surface) send(ev platform.SurfaceEvent) bool {
@@ -1107,14 +1123,15 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 				s.composed(platform.SurfaceEvent{Kind: platform.TextInput, Text: text})
 			}
 		}
-		if lp&gcsCompStr != 0 {
+		if lp&(gcsCompStr|gcsCursorPos) != 0 {
 			text := imeString(himc, gcsCompStr)
 			pos, _, _ := procImmGetCompositionStrW.Call(himc, gcsCursorPos, 0, 0)
 			units := utf16.Encode([]rune(text))
-			caret := len(utf16.Decode(units[:min(int(pos), len(units))]))
+			// IMM returns a signed LONG, including negative error codes.
+			caret := len(utf16.Decode(units[:max(0, min(int(int32(pos)), len(units)))]))
 			s.composed(platform.SurfaceEvent{Kind: platform.TextComposition, Text: text, Caret: caret})
 		}
-		if lp&(gcsResultStr|gcsCompStr) == 0 && imeString(himc, gcsCompStr) == "" {
+		if lp&(gcsResultStr|gcsCompStr|gcsCursorPos) == 0 && imeString(himc, gcsCompStr) == "" {
 			// Microsoft's Japanese IME gives the composition up (Esc) with
 			// neither, rather than with an empty GCS_COMPSTR, before
 			// WM_IME_ENDCOMPOSITION, which would keep the marked text.
@@ -1128,6 +1145,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		s.placeIME()
 		return 0, true
 	case wmImeEndComp:
+		s.candidates = 0
 		s.reconvert = nil
 		if c := s.input.Client; c != nil {
 			s.clientComposition.End(c)
@@ -1137,11 +1155,24 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		return 0, true
 	case wmImeChar:
 		return 0, true
+	case wmImeNotify:
+		switch wp {
+		case imnOpenCandidate:
+			if s.ime {
+				s.candidates |= uint32(lp)
+				s.placeIME()
+			}
+		case imnCloseCandidate:
+			s.candidates &^= uint32(lp)
+		}
 	case wmImeRequest:
 		return s.imeRequest(wp, lp), true
 	case wmGetObject:
 		return s.getObject(wp, lp)
 	case wmDestroy:
+		if s.input.Scope != platform.InputScopeDefault {
+			s.setInputScope(platform.InputScopeDefault)
+		}
 		s.CancelDataDrag()
 		s.destroyAccess()
 		s.revokeFileDrops()
