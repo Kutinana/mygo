@@ -2,6 +2,26 @@ package ui
 
 import "testing"
 
+func TestTextLayoutInkBounds(t *testing.T) {
+	l := ShapeText("😀 i \n  i", Font{Size: 24}, 0)
+	firstI := TextInputRange{Start: 3, End: 4}
+	ink, ok := l.InkBounds(firstI)
+	cell := l.SelectionRects(firstI)[0]
+	if !ok || ink.W <= 0 || ink.W >= cell.W || ink.X < cell.X-1 ||
+		ink.X+ink.W > cell.X+cell.W+1 || ink.Y < cell.Y || ink.Y+ink.H > cell.Y+cell.H {
+		t.Fatalf("ink = %+v (%v), advance = %+v", ink, ok, cell)
+	}
+	if next, ok := l.InkBounds(TextInputRange{Start: 8, End: 9}); !ok || next.Y < l.Lines()[1].Rect.Y {
+		t.Fatalf("ink on the second line = %+v (%v)", next, ok)
+	}
+	if _, ok := l.InkBounds(TextInputRange{Start: 2, End: 3}); ok {
+		t.Fatal("a space has no ink")
+	}
+	if _, ok := l.InkBounds(TextInputRange{Start: 3, End: 3}); ok {
+		t.Fatal("an empty range has no ink")
+	}
+}
+
 // TestShapedLineHeight spaces the lines of shaped text as Font.LineHeight
 // says, and the caret follows them, as Element.LineHeight does for Text
 // (issue #807).

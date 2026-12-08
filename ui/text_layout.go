@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -319,6 +320,54 @@ func (t *TextLayout) SelectionRects(ranges ...TextInputRange) []Rect {
 		}
 	}
 	return out
+}
+
+// InkBounds returns the DIPs occupied by glyph ink in a UTF-16 range,
+// relative to the layout's top-left corner. It measures the glyphs with
+// coverage rather than advance boxes. A range without ink returns false.
+func (t *TextLayout) InkBounds(r TextInputRange) (Rect, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r = platformTextRange(r)
+	start, end := t.runeAt(r.Start, false), t.runeAt(r.End, true)
+	if r.Start == r.End || start >= end {
+		return Rect{}, false
+	}
+
+	sys := text.Shared()
+	const scale = 2
+	var bounds Rect
+	for _, line := range t.l.Lines {
+		if line.End <= start || line.Start >= end {
+			continue
+		}
+		for _, glyph := range line.Glyphs {
+			if glyph.Object || glyph.ID == 0 || glyph.Runes == 0 ||
+				glyph.Cluster >= end || glyph.Cluster+glyph.Runes <= start {
+				continue
+			}
+			pen := glyph.X * scale
+			origin := float32(math.Floor(float64(pen)))
+			left, top, w, h, pix := sys.GlyphBitmap(glyph.Font, glyph.ID, scale, pen-origin, 0)
+			minX, minY, maxX, maxY := w, h, -1, -1
+			for i, coverage := range pix {
+				if coverage != 0 {
+					x, y := i%w, i/w
+					minX, minY, maxX, maxY = min(minX, x), min(minY, y), max(maxX, x), max(maxY, y)
+				}
+			}
+			if maxX < minX {
+				continue
+			}
+			x, y := (origin+float32(left+minX))/scale, glyph.Y+float32(top+minY)/scale
+			right, bottom := (origin+float32(left+maxX+1))/scale, glyph.Y+float32(top+maxY+1)/scale
+			if bounds.W > 0 {
+				x, y, right, bottom = min(x, bounds.X), min(y, bounds.Y), max(right, bounds.X+bounds.W), max(bottom, bounds.Y+bounds.H)
+			}
+			bounds = Rect{X: x, Y: y, W: right - x, H: bottom - y}
+		}
+	}
+	return bounds, bounds.W > 0
 }
 
 func platformTextRange(r TextInputRange) TextInputRange {
