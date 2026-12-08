@@ -76,6 +76,9 @@ func (line *Line) lineCarets() []float32 {
 			set[i] = true
 		}
 	}
+	for _, gap := range line.gaps {
+		carets[gap.index-line.Start] = gap.mid(line)
+	}
 	line.carets = carets
 	return carets
 }
@@ -170,6 +173,19 @@ func (l *Layout) AppendSelection(dst []Rect, start, end int, on bool) []Rect {
 				continue
 			}
 			pieces = append(pieces, r)
+		}
+		for _, gap := range line.gaps {
+			if start >= end || gap.index < start || gap.index > end {
+				continue
+			}
+			x, w := line.X+gap.x, gap.w
+			if gap.index == start || gap.index == end {
+				w /= 2
+				if (gap.index == start) != gap.rtl {
+					x += w
+				}
+			}
+			pieces = append(pieces, Rect{x, line.Y, w, line.Height})
 		}
 		if start <= line.End && end > line.End && (li < len(l.Lines)-1 && l.Lines[li+1].Start > line.End || li == len(l.Lines)-1 && on) {
 			x, width := line.X+line.Width, l.Params.Style.FontSize()/3

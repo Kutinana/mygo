@@ -405,6 +405,7 @@ type Line struct {
 	carets   []float32
 	stops    []caretStop
 	upstream []float32
+	gaps     []lineGap
 	// padding is the room the padding of spans' pieces takes in the line
 	// (Span.PaddingX).
 	padding float32
@@ -1355,6 +1356,14 @@ func (s *System) Shape(p Params) *Layout {
 	return &s.layout(p).layout
 }
 
+// ShapeWithGaps is Shape with extra advance at the given rune boundaries.
+func (s *System) ShapeWithGaps(p Params, offsets []int, width float32) *Layout {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.takeAppFonts()
+	return &s.layoutGapped(p, boundaryGaps{offsets: offsets, width: width, wrap: wrapGaps, place: placeGaps}).layout
+}
+
 // Metrics returns the ascent, descent and default line height of a style.
 func (s *System) Metrics(style Style) (ascent, descent, lineHeight float32) {
 	s.mu.Lock()
@@ -1398,6 +1407,10 @@ func metricsOf(f *Font, style Style) lineMetrics {
 }
 
 func (s *System) layout(p Params) *cached {
+	return s.layoutGapped(p, boundaryGaps{})
+}
+
+func (s *System) layoutGapped(p Params, gaps boundaryGaps) *cached {
 	s.made++
 	s.engine().resetScratch()
 	m := metricsOf(s.font(p.Style), p.Style)
@@ -1425,7 +1438,7 @@ func (s *System) layout(p Params) *cached {
 			maxLines = p.MaxLines - len(l.Lines)
 		}
 		var truncated bool
-		l.Lines, truncated = s.paragraph(l.Lines, p, spans, runes, start, end, maxLines, end < len(runes), m, &y)
+		l.Lines, truncated = s.paragraph(l.Lines, p, spans, runes, start, end, maxLines, end < len(runes), m, &y, gaps)
 		if truncated {
 			l.Truncated = true
 			break
@@ -1530,7 +1543,7 @@ func (s *System) tabStop(style Style) float32 {
 // most maxLines lines (0 is unlimited) from *y down, appends them to out,
 // and moves *y past it. It reports whether it cut the text, which
 // continues after the paragraph when continues is set.
-func (s *System) paragraph(out []Line, p Params, spans []Span, runes []rune, start, end, maxLines int, continues bool, m lineMetrics, y *float32) ([]Line, bool) {
+func (s *System) paragraph(out []Line, p Params, spans []Span, runes []rune, start, end, maxLines int, continues bool, m lineMetrics, y *float32, gaps boundaryGaps) ([]Line, bool) {
 	text := runes[start:end]
 	// A carriage return before the newline is part of it.
 	if n := len(text); n > 0 && text[n-1] == '\r' {
@@ -1538,6 +1551,8 @@ func (s *System) paragraph(out []Line, p Params, spans []Span, runes []rune, sta
 	}
 	rtl := isRTL(text, p.RTL)
 	spans = spansIn(spans, start, start+len(text))
+	gaps.offsets = gaps.within(start, start+len(text))
+	gaps.origin = start
 	var hy *hyphens
 	if slices.Contains(text, softHyphen) {
 		hy = &hyphens{e: s.engine(), style: p.Style, spans: spans}
@@ -1552,7 +1567,7 @@ func (s *System) paragraph(out []Line, p Params, spans []Span, runes []rune, sta
 		if p.NoWrap {
 			width = 0
 		}
-		shaped = s.breakLines(text, p.Style, spans, width, indent, rtl, p.NoBreakWords, hy)
+		shaped = s.breakLines(text, p.Style, spans, width, indent, rtl, p.NoBreakWords, hy, gaps)
 		if p.Balance && width > 0 && len(shaped) > 1 && !(maxLines > 0 && len(shaped) > maxLines) {
 			shaped = s.balance(text, p, spans, width, indent, rtl, hy, shaped)
 		} else if p.Pretty && s.pretty != nil && width > 0 && len(shaped) > 1 && !(maxLines > 0 && len(shaped) > maxLines) {
@@ -1619,6 +1634,9 @@ func (s *System) paragraph(out []Line, p Params, spans []Span, runes []rune, sta
 		if pads {
 			padLine(&out[len(out)-1], spans, start)
 		}
+		if len(gaps.offsets) > 0 {
+			gaps.place(gaps, &out[len(out)-1])
+		}
 		room = room[k:]
 	}
 	lines := out[first:]
@@ -1656,7 +1674,7 @@ func (s *System) balance(text []rune, p Params, spans []Span, width, indent floa
 	lo, hi := min(total/float32(n)/2, width), width
 	for hi-lo > balanceStep {
 		mid := (lo + hi) / 2
-		lines := s.breakLines(text, p.Style, spans, mid, indent, rtl, p.NoBreakWords, hy)
+		lines := s.breakLines(text, p.Style, spans, mid, indent, rtl, p.NoBreakWords, hy, boundaryGaps{})
 		if len(lines) <= n {
 			hi, shaped = mid, lines
 		} else {
@@ -1691,7 +1709,7 @@ func (s *System) prettyLines(text []rune, p Params, spans []Span, width, indent 
 	lo, hi := float32(1), width
 	for hi-lo > balanceStep {
 		mid := (lo + hi) / 2
-		lines := s.breakLines(rest, p.Style, restSpans, mid, indent, rtl, p.NoBreakWords, restHy)
+		lines := s.breakLines(rest, p.Style, restSpans, mid, indent, rtl, p.NoBreakWords, restHy, boundaryGaps{})
 		if len(lines) == 0 {
 			break
 		}

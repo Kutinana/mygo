@@ -19,25 +19,35 @@ const softHyphen = '\u00AD'
 // that does not fit with it is broken again, narrower by the hyphen.
 // So is a line that does not fit with the padding of its spans' pieces
 // (Span.PaddingX), which engines know nothing of: narrower by it.
+// An opt-in gap wrapper also measures the room between glyph clusters.
 // What follows the indented line, or a line that broke elsewhere then, is
 // broken anew: a paragraph without either is shaped once. hy is nil for a
 // text without soft hyphens.
-func (s *System) breakLines(text []rune, style Style, spans []Span, width, indent float32, rtl, wholeWords bool, hy *hyphens) []shapedLine {
+func (s *System) breakLines(text []rune, style Style, spans []Span, width, indent float32, rtl, wholeWords bool, hy *hyphens, gaps boundaryGaps) []shapedLine {
 	e := s.engine()
 	if width <= 0 {
 		return e.shape(text, style, spans, 0, rtl, wholeWords)
 	}
 	pads := padded(spans)
-	if indent <= 0 && hy == nil && !pads {
+	if indent <= 0 && hy == nil && !pads && len(gaps.offsets) == 0 {
 		return e.shape(text, style, spans, width, rtl, wholeWords)
 	}
 	var out []shapedLine
+	var spaced gapWrap
+	if len(gaps.offsets) > 0 {
+		spaced = gaps.wrap(e, text, style, spans, rtl, wholeWords, hy, gaps)
+	}
 	for pos := 0; pos < len(text); {
 		limit, first := width, len(out) == 0 && indent > 0
 		if first {
 			limit = max(width-indent, 1)
 		}
-		lines := e.shape(text[pos:], style, spansIn(spans, pos, len(text)), limit, rtl, wholeWords)
+		var lines []shapedLine
+		if spaced.shape != nil {
+			lines = spaced.shape(pos, limit)
+		} else {
+			lines = e.shape(text[pos:], style, spansIn(spans, pos, len(text)), limit, rtl, wholeWords)
+		}
 		if len(lines) == 0 {
 			break
 		}
@@ -45,8 +55,17 @@ func (s *System) breakLines(text []rune, style Style, spans []Span, width, inden
 			// The lines after the first are for the width.
 			lines = lines[:1]
 		}
-		offsetLines(lines, pos)
+		if spaced.shape == nil {
+			offsetLines(lines, pos)
+		}
 		for _, l := range lines {
+			if spaced.fit != nil {
+				fit := spaced.fit(l, limit)
+				if fit.end != l.end {
+					out = append(out, fit)
+					break
+				}
+			}
 			if c := softBreak(l, text); c >= 0 && hy != nil && hy.lineWidth(l, text, c) > limit+1e-3 {
 				narrow := e.shape(text[l.start:l.end], style, spansIn(spans, l.start, l.end), max(limit-hy.width(c), 1), rtl, wholeWords)
 				if len(narrow) > 0 && narrow[0].end != l.end && hy.opportunity(text, l.start+narrow[0].end) {
@@ -69,6 +88,9 @@ func (s *System) breakLines(text []rune, style Style, spans []Span, width, inden
 				}
 			}
 			out = append(out, l)
+		}
+		if len(out) == 0 {
+			break
 		}
 		end := out[len(out)-1].end
 		if end <= pos {

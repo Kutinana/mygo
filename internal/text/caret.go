@@ -93,6 +93,19 @@ func (l *Layout) visualStops(li int) []caretStop {
 	if len(stops) == 0 {
 		stops = append(stops, caretStop{CaretPosition{line.Start, Downstream}, line.X, 0})
 	}
+	if len(line.gaps) > 0 {
+		mids := make(map[int]float32, len(line.gaps))
+		for _, gap := range line.gaps {
+			x := gap.mid(line)
+			mids[gap.index] = x
+			line.upstream[gap.index-line.Start] = x
+		}
+		for i := range stops {
+			if x, ok := mids[stops[i].position.Index]; ok {
+				stops[i].x = x
+			}
+		}
+	}
 	slices.SortStableFunc(stops, func(a, b caretStop) int {
 		if a.x < b.x {
 			return -1
@@ -145,6 +158,13 @@ func (l *Layout) PositionAt(x, y float32) CaretPosition {
 		if y < l.Lines[i].Y+l.Lines[i].Height {
 			li = i
 			break
+		}
+	}
+	line := &l.Lines[li]
+	for _, gap := range line.gaps {
+		x0 := line.X + gap.x
+		if x >= x0 && x <= x0+gap.w {
+			return CaretPosition{gap.index, Downstream}
 		}
 	}
 	stops := l.visualStops(li)

@@ -87,11 +87,7 @@ func ShapeText(s string, font Font, width float32) *TextLayout { return shapeTex
 // ShapeRichText shapes the existing display-only Span styles into retained
 // geometry, so an application-owned rich editor can render its own runs.
 func ShapeRichText(spans []Span, font Font, width float32) *TextLayout {
-	var b strings.Builder
-	for _, sp := range spans {
-		b.WriteString(sp.Text)
-	}
-	return shapeText(b.String(), font, width, slices.Clone(spans))
+	return ShapeRichTextWith(spans, font, TextShape{Width: width})
 }
 
 // TextShape is how ShapeRichTextWith lays text out.
@@ -135,18 +131,49 @@ type TextShape struct {
 // ShapeRichTextWith shapes spans as ShapeRichText does, laid out as shape
 // says: a rich text editor aligns its paragraphs.
 func ShapeRichTextWith(spans []Span, font Font, shape TextShape) *TextLayout {
+	return shapeRichText(spans, font, shape, nil)
+}
+
+// ShapeRichTextWithGaps shapes spans with extra advance at ordered UTF-16
+// boundaries. A gap takes space only when both sides are on the same line.
+func ShapeRichTextWithGaps(spans []Span, font Font, width float32, align Align, offsets []int, gapWidth float32) *TextLayout {
+	shape := TextShape{Width: width, Align: align}
+	if gapWidth <= 0 || len(offsets) == 0 {
+		return ShapeRichTextWith(spans, font, shape)
+	}
+	return shapeRichText(spans, font, shape, func(params text.Params) *text.Layout {
+		runeOffsets := make([]int, 0, len(offsets))
+		i, units := 0, 0
+		for _, r := range params.Text {
+			for len(offsets) > 0 && offsets[0] < units {
+				offsets = offsets[1:]
+			}
+			if len(offsets) == 0 {
+				break
+			}
+			if offsets[0] == units && i > 0 {
+				runeOffsets = append(runeOffsets, i)
+			}
+			i++
+			units += utf16.RuneLen(r)
+		}
+		return text.Shared().ShapeWithGaps(params, runeOffsets, gapWidth)
+	})
+}
+
+func shapeRichText(spans []Span, font Font, shape TextShape, layout func(text.Params) *text.Layout) *TextLayout {
 	var b strings.Builder
 	for _, sp := range spans {
 		b.WriteString(sp.Text)
 	}
-	return shapeTextAligned(b.String(), font, shape, slices.Clone(spans))
+	return shapeTextAligned(b.String(), font, shape, slices.Clone(spans), layout)
 }
 
 func shapeText(s string, font Font, width float32, spans []Span) *TextLayout {
-	return shapeTextAligned(s, font, TextShape{Width: width}, spans)
+	return shapeTextAligned(s, font, TextShape{Width: width}, spans, nil)
 }
 
-func shapeTextAligned(s string, font Font, shape TextShape, spans []Span) *TextLayout {
+func shapeTextAligned(s string, font Font, shape TextShape, spans []Span, layout func(text.Params) *text.Layout) *TextLayout {
 	params := text.Params{Text: s, Style: font.style(), Width: shape.Width, KeepSpaces: true, Spans: encodeSpans(spans), RTL: shape.Direction == RightToLeft,
 		Justify: shape.Justify, Indent: shape.Indent, NoBreakWords: shape.NoBreakWords, Balance: shape.Balance, Pretty: shape.Pretty}
 	if shape.Justify {
@@ -165,7 +192,12 @@ func shapeTextAligned(s string, font Font, shape TextShape, spans []Span) *TextL
 	case shape.Align == End:
 		params.Align = text.End
 	}
-	l := text.Shared().Shape(params)
+	var l *text.Layout
+	if layout != nil {
+		l = layout(params)
+	} else {
+		l = text.Shared().Shape(params)
+	}
 	t := &TextLayout{l: l, units: make([]int, len(l.Runes)+1), spans: spans}
 	for i, r := range l.Runes {
 		t.units[i+1] = t.units[i] + utf16.RuneLen(r)
