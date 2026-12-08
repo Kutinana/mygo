@@ -470,6 +470,12 @@ func (b *Backend) appMessage(m uint32, wp, lp uintptr) (uintptr, bool) {
 	case wmEndSession:
 		if wp != 0 {
 			b.h.Terminating()
+			// At logoff or shutdown Windows ends the process once this
+			// returns. The Restart Manager (installers, updates) only asks
+			// the app to close and waits for the process to exit.
+			if lp&endSessionCloseApp != 0 {
+				b.Quit()
+			}
 		}
 		return 0, true
 	}
