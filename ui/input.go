@@ -230,9 +230,13 @@ func (rt *engine) hitChain(x, y float32) []uint64 { return rt.appendHitChain(nil
 
 // appendHitChain appends hitChain(x, y) to chain.
 func (rt *engine) appendHitChain(chain []uint64, x, y float32) []uint64 {
+	return rt.inputHitChain(chain, x, y, false)
+}
+
+func (rt *engine) inputHitChain(chain []uint64, x, y float32, scrolling bool) []uint64 {
 	for i := len(rt.hits) - 1; i >= 0; i-- {
 		h := &rt.hits[i]
-		if !rt.contains(h.st, h.r, x, y) {
+		if scrolling && h.scrollThrough || !rt.contains(h.st, h.r, x, y) {
 			continue
 		}
 		for s := h.st; s != nil; s = rt.states[s.parent] {
@@ -947,7 +951,7 @@ func (s *state) quietClick(mods Modifiers) {
 // handler took it or a container moved sideways: a touchpad's swipe
 // between pages goes on where nothing did.
 func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool) (took, sideways bool) {
-	chain := rt.appendHitChain(rt.chain[:0], rt.pointerX, rt.pointerY)
+	chain := rt.inputHitChain(rt.chain[:0], rt.pointerX, rt.pointerY, true)
 	rt.chain = chain[:0]
 	// From the innermost element out, the first handling its input to
 	// take it: one whose handler leaves it passes it on, as it would

@@ -8008,6 +8008,18 @@ func (_handle Element) ScrollSnap(s Snap) Element {
 	return wrapElement(_node.ScrollSnap(s))
 }
 
+// ScrollThrough lets wheel and touchpad scrolling hit elements behind this
+// element. Pointer presses still hit it normally.
+func (_handle Element) ScrollThrough() Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.ScrollThrough())
+}
+
 // ScrollWith moves the element's content sideways as far as scroller, a
 // scroll container, scrolls its own, as a table's header goes with its
 // rows. Clip the element, so that what goes out of it does not show.

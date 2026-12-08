@@ -485,7 +485,8 @@ type node struct {
 	// ignoreInput lets the pointer and the keyboard pass it and the
 	// elements inside it by, which still show and read to assistive
 	// technology (IgnoreInput).
-	ignoreInput bool
+	ignoreInput   bool
+	scrollThrough bool
 	// handleDoubleClick marks a DragWindow handle whose double click the
 	// view takes (WindowDoubleClicked) rather than the window.
 	handleDoubleClick bool
@@ -2304,6 +2305,10 @@ func (e *node) MaximizeButton() *node {
 	linkMaximizeButton()
 	return e
 }
+
+// ScrollThrough lets wheel and touchpad scrolling hit elements behind this
+// element. Pointer presses still hit it normally.
+func (e *node) ScrollThrough() *node { e.scrollThrough = true; return e }
 
 // PassThrough lets the pointer reach what is under the element.
 func (e *node) PassThrough() *node { e.flags |= flagPassThrough; return e }

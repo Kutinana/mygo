@@ -692,9 +692,10 @@ type labelNode struct {
 }
 
 type hit struct {
-	st    *state
-	r     Rect
-	flags uint32
+	st            *state
+	r             Rect
+	flags         uint32
+	scrollThrough bool
 }
 
 type shortcutReg struct {
@@ -1936,10 +1937,10 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	case inline:
 		// Inline elements take the pointer over their words.
 		for _, r := range e.frags {
-			rt.hits = append(rt.hits, hit{s, r, e.flags})
+			rt.hits = append(rt.hits, hit{s, r, e.flags, e.scrollThrough})
 		}
 	default:
-		rt.hits = append(rt.hits, hit{s, Rect{e.x, e.y, e.w, e.h}, e.flags})
+		rt.hits = append(rt.hits, hit{s, Rect{e.x, e.y, e.w, e.h}, e.flags, e.scrollThrough})
 	}
 	label := e.label
 	if f := e.resolve(e.nameFrom); f != nil && (label == "" || e.labelledBy && f.nameOf() != "") {
