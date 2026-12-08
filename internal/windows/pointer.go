@@ -22,10 +22,11 @@ import (
 // content draws, whose press moves the window. Every finger is also sent
 // on its own (sendFinger), for the views that follow each.
 var (
-	procGetMessageExtraInfo = user32.NewProc("GetMessageExtraInfo")
-	procGetPointerType      = user32.NewProc("GetPointerType")
-	procGetPointerPenInfo   = user32.NewProc("GetPointerPenInfo")
-	procGetPointerTouchInfo = user32.NewProc("GetPointerTouchInfo")
+	procGetCurrentInputMessageSource = user32.NewProc("GetCurrentInputMessageSource")
+	procGetMessageExtraInfo          = user32.NewProc("GetMessageExtraInfo")
+	procGetPointerType               = user32.NewProc("GetPointerType")
+	procGetPointerPenInfo            = user32.NewProc("GetPointerPenInfo")
+	procGetPointerTouchInfo          = user32.NewProc("GetPointerTouchInfo")
 )
 
 const (
@@ -291,4 +292,18 @@ func (s *surface) mouseDevice() (platform.PointerKind, float64) {
 		return platform.PointerTouch, s.pressure
 	}
 	return platform.PointerPen, s.pressure
+}
+
+// Some touchpad drivers report their wheel messages as mouse input. When
+// Windows exposes the actual source, a whole-notch delta can also be precise.
+func preciseWheel(delta int16) bool {
+	const imdtTouchpad = 0x10
+	var source struct{ device, origin uint32 }
+	if has(procGetCurrentInputMessageSource) {
+		ok, _, _ := procGetCurrentInputMessageSource.Call(uintptr(unsafe.Pointer(&source)))
+		if ok != 0 && source.device == imdtTouchpad {
+			return true
+		}
+	}
+	return delta%120 != 0
 }
