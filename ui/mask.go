@@ -154,6 +154,18 @@ func (p *Painter) clipSelf(e *node) {
 	p.add(op)
 }
 
+// ClipLinearGradient masks what fn draws to r by the gradient's alpha.
+func (p *Painter) ClipLinearGradient(r Rect, g LinearGradient, fn func()) {
+	saved := p.clip
+	op := scene.Op{Kind: scene.OpPushClip, Rect: p.snap(r)}
+	p.gradient(&op, g)
+	p.clip = intersect(p.clip, transformRect(p.transform, r))
+	p.add(op)
+	fn()
+	p.popClip()
+	p.clip = saved
+}
+
 // ClipPath restricts what fn draws to the inside of a path, by its
 // FillRule (as SVG's clip-rule), its edges smoothed: a drawing cut to a polygon or to any
 // outline, as CSS's and SVG's clip-path. Clips nest with those of Clip,
