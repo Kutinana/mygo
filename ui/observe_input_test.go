@@ -164,7 +164,7 @@ func TestObserveInputSeesNativeCompositionAndCommit(t *testing.T) {
 	c.SetMarkedText(nil, "zhu'ti", TextInputRange{Start: 6, End: 6})
 	c.ReplaceText(nil, "主题")
 	c.UnmarkText()
-	if want := []string{"outer compose zhu'ti", "compose zhu'ti", "outer text 主题", "text 主题"}; !slices.Equal(log, want) {
+	if want := []string{"outer compose zhu'ti", "compose zhu'ti", "outer compose ", "compose ", "outer text 主题", "text 主题"}; !slices.Equal(log, want) {
 		t.Errorf("native input = %q, want %q", log, want)
 	}
 	if got := value.Peek(); got != "主题" {

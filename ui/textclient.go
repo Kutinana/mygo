@@ -223,7 +223,9 @@ func (a *clientEditor) MarkedRange() (platform.TextRange, bool) {
 }
 
 func (a *clientEditor) ReplaceText(r *platform.TextRange, s string) {
-	if c := a.client(); c != nil && observeClientEdit(a, InputText, s, 0, false) {
+	// ReplaceText commits what was composed: the composition ends first,
+	// as the platforms' events end it.
+	if c := a.client(); c != nil && observeClientEdit(a, InputCompose, "", 0, true) && observeClientEdit(a, InputText, s, 0, false) {
 		a.e.handle(func() { c.ReplaceText(r, s) })
 		a.changed()
 	}
