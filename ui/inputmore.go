@@ -33,9 +33,11 @@ type inputState struct {
 	// the elements with OnFocusLeave.
 	focusBinds map[any]any
 	leaving    int
-	// leaveWatched and observeWatched say the window's watchers of
+	// leaveWatched and observeText say the window's watchers of
 	// OnFocusLeave and ObserveInput are there: made once, they stay.
-	leaveWatched, observeWatched bool
+	// observeText also sees edits from native text clients.
+	leaveWatched bool
+	observeText  func(nodeID, InputEvent)
 	// keys are the keys held once the view asks (KeysDown); pressers are
 	// the elements told of presses (OnPressOutside, OnPressInside),
 	// observing counts those observing input (ObserveInput).
@@ -327,8 +329,8 @@ func (el Element) ObserveInput(fn func(InputEvent)) Element {
 	st := e.more()
 	st.observing++
 	reactive.OnCleanup(func() { st.observing-- })
-	if !st.observeWatched {
-		st.observeWatched = true
+	if st.observeText == nil {
+		st.observeText = func(id nodeID, in InputEvent) { observeInput(e, id, in, Point{}) }
 		e.watch(e.observeEvent)
 	}
 	return el
@@ -378,6 +380,10 @@ func (e *engine) observeEvent(ev *platform.SurfaceEvent) {
 	default:
 		return
 	}
+	observeInput(e, at, in, p)
+}
+
+func observeInput(e *engine, at nodeID, in InputEvent, p Point) {
 	type observer struct {
 		id  nodeID
 		gen uint32
