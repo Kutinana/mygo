@@ -1278,5 +1278,9 @@ func (rt *engine) unlook(s *state) {
 // text for Painter.Glyphs in the system they draw with.
 func (c *Context) TextSystem() *text.System { return c.rt.text }
 
+// PixelScale returns the current frame's device pixels per layout unit,
+// including the window's display scale and content zoom.
+func (c *Context) PixelScale() float32 { return c.rt.painted[2] }
+
 // sceneColor converts a color for the scene.
 func sceneColor(c Color) scene.Color { return c.scene() }
