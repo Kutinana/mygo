@@ -173,11 +173,15 @@ type surface struct {
 	// first responder, so NSTextInputClient queries and insertText: still
 	// reach the focused text element. marked is the input method's
 	// composition and markedSel its selection in it.
-	input     platform.TextInputState
-	blurred   platform.TextInputState
-	marked    string
-	markedSel nsRange
-	keyDown   bool // in interpretKeyEvents: text typed with the key
+	input      platform.TextInputState
+	blurred    platform.TextInputState
+	asciiInput bool
+	// asciiSource is the input source the user had before an ASCII field
+	// took the keyboard, which it puts back as it leaves.
+	asciiSource uintptr
+	marked      string
+	markedSel   nsRange
+	keyDown     bool // in interpretKeyEvents: text typed with the key
 	// withheld is the key keyDown: kept from the content while the input
 	// method composed, or Backspace, during interpretKeyEvents:
 	// doCommandBySelector: sends it if the input method ends the
@@ -297,6 +301,7 @@ func (s *surface) CaptureKeys(on bool) {
 }
 
 func (s *surface) destroy() {
+	s.setASCIIInput(false)
 	s.CancelDataDrag()
 	if s.link != 0 {
 		send(s.link, "invalidate")
@@ -859,8 +864,33 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 	}
 	moved := t.Active != s.input.Active || t.Caret != s.input.Caret
 	s.input = t
+	s.setASCIIInput(t.Active && !t.NoInputMethod && t.Traits.Keyboard.ASCII())
 	if t.Active && moved {
 		send(send(s.view, "inputContext"), "invalidateCharacterCoordinates")
+	}
+}
+
+func (s *surface) setASCIIInput(ascii bool) {
+	if ascii == s.asciiInput || ascii && !sendBool(s.w.win, "isKeyWindow") {
+		return
+	}
+	s.asciiInput = ascii
+	if ascii {
+		s.asciiSource = tisCopyCurrentKeyboardInputSource()
+	}
+	withPool(func() {
+		var locales id
+		if ascii {
+			roman := appKitString("NSAllRomanInputSourcesLocaleIdentifier")
+			locales = send(class("NSArray"), "arrayWithObject:", uintptr(roman))
+		}
+		send(send(s.view, "inputContext"), "setAllowedInputSourceLocales:", uintptr(locales))
+	})
+	// Allowing every source again leaves the roman one selected.
+	if !ascii && s.asciiSource != 0 {
+		tisSelectInputSource(s.asciiSource)
+		cfRelease(s.asciiSource)
+		s.asciiSource = 0
 	}
 }
 
@@ -879,6 +909,7 @@ func (w *window) surfaceKeyChanged(key bool) {
 		return
 	}
 	prev := s.input
+	s.setASCIIInput(false)
 	s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 	if prev.Active && !s.input.Active {
 		s.blurred = prev
@@ -1431,6 +1462,7 @@ func registerSurfaceClass() {
 		method("resignFirstResponder", func(self id, _ objc.SEL) bool {
 			if s := b().surfaceOf(self); s != nil {
 				s.blurred = platform.TextInputState{}
+				s.setASCIIInput(false)
 				s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 			}
 			return true
