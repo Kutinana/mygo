@@ -40,12 +40,12 @@ func (s *surface) setInputScope(scope platform.TextInputScope) {
 	s.setNativeIME(scope != platform.InputScopeAlphanumericHalfWidth)
 }
 
-// setNativeIME turns the IME's native (Chinese, kana) mode off for a
-// half-width alphanumeric field and puts the author's own mode back after
+// setNativeIME turns the IME's native (Chinese, kana) and full-width modes
+// off for a half-width alphanumeric field and puts the author's own mode back after
 // it. Microsoft Pinyin and the Microsoft Japanese IME do not switch on the
 // input scope alone.
 func (s *surface) setNativeIME(native bool) {
-	const imeCModeNative = 0x0001
+	const imeCModeNative, imeCModeFullShape = 0x0001, 0x0008
 	himc, _, _ := procImmGetContext.Call(s.hwnd)
 	if himc == 0 {
 		return
@@ -59,7 +59,7 @@ func (s *surface) setNativeIME(native bool) {
 		if !s.imeConversionSaved {
 			s.imeConversion, s.imeConversionSaved = uintptr(conversion), true
 		}
-		procImmSetConversion.Call(himc, uintptr(conversion&^imeCModeNative), uintptr(sentence))
+		procImmSetConversion.Call(himc, uintptr(conversion&^(imeCModeNative|imeCModeFullShape)), uintptr(sentence))
 		return
 	}
 	if s.imeConversionSaved {

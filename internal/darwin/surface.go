@@ -176,6 +176,9 @@ type surface struct {
 	marked    string
 	markedSel nsRange
 	keyDown   bool // in interpretKeyEvents: text typed with the key
+	// scopeSource is the input source the user had before a half-width
+	// field took the keyboard, which it selects again as the field leaves.
+	scopeSource uintptr
 	// withheld is the key keyDown: kept from the content while the input
 	// method composed, or Backspace, during interpretKeyEvents:
 	// doCommandBySelector: sends it if the input method ends the
@@ -267,7 +270,18 @@ func (b *Backend) watchCommandKeyUps() {
 	commandKeyUps = retain(send(class("NSEvent"), "addLocalMonitorForEventsMatchingMask:handler:", mask, uintptr(blk)))
 }
 
+// restoreScopeSource selects the input source the user had before a
+// half-width field took the keyboard.
+func (s *surface) restoreScopeSource() {
+	if s.scopeSource != 0 {
+		tisSelectInputSource(s.scopeSource)
+		cfRelease(s.scopeSource)
+		s.scopeSource = 0
+	}
+}
+
 func (s *surface) destroy() {
+	s.restoreScopeSource()
 	s.CancelDataDrag()
 	if s.link != 0 {
 		send(s.link, "invalidate")
@@ -832,9 +846,16 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		if scopeChanged {
 			var locales id
 			if t.Scope == platform.InputScopeAlphanumericHalfWidth {
+				if s.scopeSource == 0 {
+					s.scopeSource = tisCopyCurrentKeyboardInputSource()
+				}
 				locales = nsArray(appKitString("NSAllRomanInputSourcesLocaleIdentifier"))
 			}
 			send(context, "setAllowedInputSourceLocales:", uintptr(locales))
+			// Allowing every source again leaves the roman one selected.
+			if locales == 0 {
+				s.restoreScopeSource()
+			}
 		}
 		if t.Active && moved {
 			send(context, "invalidateCharacterCoordinates")

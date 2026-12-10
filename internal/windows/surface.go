@@ -313,6 +313,9 @@ func (s *surface) unpainted() bool {
 const (
 	dwmwaCloak   = 13 // DWMWA_CLOAK
 	timerUncloak = 3  // the surface's timer that shows a window still cloaked
+	// timerIMEScope starts a focused half-width field in alphanumeric mode.
+	timerIMEScope    = 6
+	userTimerMinimum = 10 // USER_TIMER_MINIMUM, in milliseconds
 )
 
 var uncloakAfter = time.Second
@@ -662,6 +665,11 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 	}
 	scopeChanged := s.input.Scope != t.Scope
 	s.input = t
+	if scopeChanged && t.Scope != platform.InputScopeAlphanumericHalfWidth {
+		// Put the user's mode back before the context may go below.
+		procKillTimer.Call(s.hwnd, timerIMEScope)
+		s.setInputScope(t.Scope)
+	}
 	if active != s.ime {
 		s.ime = active
 		if active {
@@ -676,8 +684,10 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		}
 	}
 	s.caret = caret
-	if scopeChanged {
-		s.setInputScope(t.Scope)
+	if scopeChanged && t.Scope == platform.InputScopeAlphanumericHalfWidth {
+		// Microsoft Pinyin sets its own mode once it has seen the focus
+		// arrive, after this: switch when the queue has gone quiet.
+		procSetTimer.Call(s.hwnd, timerIMEScope, userTimerMinimum, 0)
 	}
 	if active {
 		s.placeIME()
@@ -820,6 +830,13 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 			return 0, true // the web view under the pointer takes it
 		}
 	case wmTimer:
+		if wp == timerIMEScope {
+			procKillTimer.Call(hwnd, timerIMEScope)
+			if s.ime && s.input.Scope == platform.InputScopeAlphanumericHalfWidth {
+				s.setInputScope(s.input.Scope)
+			}
+			return 0, true
+		}
 		if wp == timerUncloak {
 			procKillTimer.Call(hwnd, timerUncloak)
 			s.uncloak()
@@ -1170,6 +1187,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 	case wmGetObject:
 		return s.getObject(wp, lp)
 	case wmDestroy:
+		procKillTimer.Call(hwnd, timerIMEScope)
 		if s.input.Scope != platform.InputScopeDefault {
 			s.setInputScope(platform.InputScopeDefault)
 		}
