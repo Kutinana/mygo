@@ -864,10 +864,15 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 	}
 	moved := t.Active != s.input.Active || t.Caret != s.input.Caret
 	s.input = t
-	s.setASCIIInput(t.Active && !t.NoInputMethod && t.Traits.Keyboard.ASCII())
+	s.setASCIIInput(asciiInput(t))
 	if t.Active && moved {
 		send(send(s.view, "inputContext"), "invalidateCharacterCoordinates")
 	}
+}
+
+// asciiInput says whether the input starts in a roman input source.
+func asciiInput(t platform.TextInputState) bool {
+	return t.Active && !t.NoInputMethod && t.Traits.Keyboard.ASCII()
 }
 
 func (s *surface) setASCIIInput(ascii bool) {
@@ -906,6 +911,9 @@ func (w *window) surfaceKeyChanged(key bool) {
 	if key {
 		s.blurred = platform.TextInputState{}
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
+		// A field that took the focus before the window had the
+		// keyboard switches now: the content need not tell it again.
+		s.setASCIIInput(asciiInput(s.input))
 		return
 	}
 	prev := s.input

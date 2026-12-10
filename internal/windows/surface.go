@@ -1201,6 +1201,11 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		return dlgcWantAllKeys | dlgcWantChars, true
 	case wmSetFocus:
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
+		// A field that took the focus before the window had the keyboard
+		// switches now: the content need not tell it again.
+		if s.ime && s.input.Traits.Keyboard.ASCII() && !s.imeASCII {
+			procSetTimer.Call(hwnd, timerIMEASCII, userTimerMinimum, 0)
+		}
 		return 0, true
 	case wmKillFocus:
 		s.setIMEASCII(false)
