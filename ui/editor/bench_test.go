@@ -75,6 +75,27 @@ func BenchmarkCodeEditorType(b *testing.B) {
 	}
 }
 
+// BenchmarkCodeEditorMatchBracketLongLine matches the first pair on a 1 MiB
+// line of 524,288 "()" pairs with a cold cache, guarding against allocating
+// or caching a full per-line bracket summary before the first match returns.
+func BenchmarkCodeEditorMatchBracketLongLine(b *testing.B) {
+	st := &State{Buffer: NewBuffer(strings.Repeat("()", 524_288))}
+	st.Buffer.SetLanguage(LanguageNamed("go"))
+	tt := newTester(func() {
+		focus(View(st).Style(fillStyle))
+	}, 1200, 800)
+	tt.Frame()
+	b.ReportAllocs()
+	for b.Loop() {
+		st.ed.view.lines.m = nil
+		st.ed.view.bracketLines.reset()
+		o, c, ok := st.ed.matchBracket(0)
+		if !ok || o != 0 || c != 1 {
+			b.Fatalf("matchBracket(0) = (%d, %d, %v), want (0, 1, true)", o, c, ok)
+		}
+	}
+}
+
 // BenchmarkCodeEditorOpen makes an editor of a Go file of 100,000 lines
 // and renders its first frame.
 func BenchmarkCodeEditorOpen(b *testing.B) {

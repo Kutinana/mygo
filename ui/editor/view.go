@@ -662,7 +662,7 @@ func (v *view) moveBracketLines(cs []change) {
 		first := cs[0].oldLine
 		for n := range m {
 			if n >= first {
-				delete(m, n)
+				v.bracketLines.delete(n)
 			}
 		}
 		return
@@ -681,12 +681,13 @@ func (v *view) moveBracketLines(cs []change) {
 				end--
 			}
 			for line := c.oldLine; line <= end; line++ {
-				delete(m, line)
+				v.bracketLines.delete(line)
 			}
 		}
 		return
 	}
 	moved := make(map[int]lineBracketSummary, len(m))
+	bytes := 0
 	for n, e := range m {
 		to, keep := n, true
 		for _, c := range cs {
@@ -705,9 +706,11 @@ func (v *view) moveBracketLines(cs []change) {
 		}
 		if keep {
 			moved[to] = e
+			bytes += summaryBytes(e.brackets)
 		}
 	}
 	v.bracketLines.m = moved
+	v.bracketLines.bytes = bytes
 }
 
 // settleLines puts the lines laid out that edits moved where they now

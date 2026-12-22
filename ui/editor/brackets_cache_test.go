@@ -315,4 +315,194 @@ func TestBracketSummaryCacheInvalidation(t *testing.T) {
 	if len(st.ed.view.bracketLines.m) != 0 {
 		t.Fatalf("expected empty bracket line cache after setBuffer, got %d entries", len(st.ed.view.bracketLines.m))
 	}
+	if st.ed.view.bracketLines.bytes != 0 {
+		t.Fatalf("expected 0 cached bytes after setBuffer, got %d", st.ed.view.bracketLines.bytes)
+	}
+}
+
+func sumBracketCacheBytes(c *bracketLineCache) int {
+	total := 0
+	for _, e := range c.m {
+		total += summaryBytes(e.brackets)
+	}
+	return total
+}
+
+// TestBracketSummaryCacheLongLineFirstPair is a regression test for a 1 MiB
+// line of 524,288 "()" pairs: cold-cache matchBracket(0) must find offsets 0
+// and 1 via on-demand scanning without building or caching a full line summary.
+func TestBracketSummaryCacheLongLineFirstPair(t *testing.T) {
+	line := strings.Repeat("()", 524_288)
+	st := &State{Buffer: NewBuffer(line)}
+	st.Buffer.SetLanguage(LanguageNamed("go"))
+	tt := newTester(func() { focus(View(st).Style(fillStyle)) }, 800, 300)
+	tt.Frame()
+	// Cold cache: clear both line layout cache and bracket summary cache.
+	st.ed.view.lines.m = nil
+	st.ed.view.bracketLines.reset()
+
+	o, c, ok := st.ed.matchBracket(0)
+	if !ok || o != 0 || c != 1 {
+		t.Fatalf("matchBracket(0) = (%d, %d, %v), want (0, 1, true)", o, c, ok)
+	}
+	if len(st.ed.view.bracketLines.m) != 0 || st.ed.view.bracketLines.bytes != 0 {
+		t.Fatalf("oversized line should not be cached: entries=%d bytes=%d",
+			len(st.ed.view.bracketLines.m), st.ed.view.bracketLines.bytes)
+	}
+
+	// Backward match on the last pair must also stay uncached and accurate.
+	last := len(line) - 1
+	o, c, ok = st.ed.matchBracket(last)
+	if !ok || o != last-1 || c != last {
+		t.Fatalf("matchBracket(%d) = (%d, %d, %v), want (%d, %d, true)", last, o, c, ok, last-1, last)
+	}
+	if len(st.ed.view.bracketLines.m) != 0 || st.ed.view.bracketLines.bytes != 0 {
+		t.Fatalf("oversized line should not be cached after backward match: entries=%d bytes=%d",
+			len(st.ed.view.bracketLines.m), st.ed.view.bracketLines.bytes)
+	}
+
+	// Enclosing brackets on the first pair must also work without caching.
+	openR, closeR, ok := st.ed.enclosingBrackets(1)
+	if !ok || openR.Start != 0 || closeR.Start != 1 {
+		t.Fatalf("enclosingBrackets(1) = (%+v, %+v, %v), want (0, 1, true)", openR, closeR, ok)
+	}
+
+	// Edit near the start of the long line and confirm matching tracks the edit.
+	st.Buffer.Edit(Edit{Start: 1, End: 1, Text: "x"})
+	st.ed.sync()
+	o, c, ok = st.ed.matchBracket(0)
+	if !ok || o != 0 || c != 2 {
+		t.Fatalf("after edit matchBracket(0) = (%d, %d, %v), want (0, 2, true)", o, c, ok)
+	}
+
+	// Verify cold-cache matchBracket(0) does not allocate a full line summary
+	// (only tiny bracketPairs strings, ~4 allocs / 10 B).
+	allocs := testing.AllocsPerRun(10, func() {
+		st.ed.view.lines.m = nil
+		st.ed.view.bracketLines.reset()
+		o, c, ok := st.ed.matchBracket(0)
+		if !ok || o != 0 || c != 2 {
+			t.Fatalf("alloc check matchBracket(0) = (%d, %d, %v), want (0, 2, true)", o, c, ok)
+		}
+	})
+	if allocs > 8 {
+		t.Fatalf("cold-cache matchBracket(0) on 1 MiB line did %.0f allocs/run, want <= 8", allocs)
+	}
+}
+
+// TestBracketSummaryCacheDenseLineStringsCommentsEdits verifies that a line
+// shorter than maxBracketLineBytes but denser than maxBracketsPerLine falls
+// back to on-demand scanning without caching while preserving matching across
+// strings, comments, multi-line scans, and edits.
+func TestBracketSummaryCacheDenseLineStringsCommentsEdits(t *testing.T) {
+	dense := `("()") /* ( */ ` + strings.Repeat("()", maxBracketsPerLine)
+	if len(dense) > maxBracketLineBytes {
+		t.Fatalf("test setup error: dense line len %d exceeds maxBracketLineBytes %d", len(dense), maxBracketLineBytes)
+	}
+	src := "package p\nfunc f() {\n\t_ = " + dense + "\n}\n"
+	st := &State{Buffer: NewBuffer(src)}
+	st.Buffer.SetLanguage(LanguageNamed("go"))
+	tt := newTester(func() { focus(View(st).Style(fillStyle)) }, 800, 300)
+	tt.Frame()
+	st.ed.view.advanceSyntax(st.ed.view.text.LineCount(), time.Hour)
+	st.ed.view.bracketLines.reset()
+
+	denseStart := st.Buffer.Offset(Pos{Line: 2, Col: len("\t_ = ")})
+	// '(' at denseStart must skip "()" inside the string literal and match ')' at denseStart+5.
+	o, c, ok := st.ed.matchBracket(denseStart)
+	if !ok || o != denseStart || c != denseStart+5 {
+		t.Fatalf("dense forward match = (%d, %d, %v), want (%d, %d, true)", o, c, ok, denseStart, denseStart+5)
+	}
+	// Backward match from denseStart+5 must also skip the string literal and match denseStart.
+	o, c, ok = st.ed.matchBracket(denseStart + 5)
+	if !ok || o != denseStart || c != denseStart+5 {
+		t.Fatalf("dense backward match = (%d, %d, %v), want (%d, %d, true)", o, c, ok, denseStart, denseStart+5)
+	}
+	if _, cached := st.ed.view.bracketLines.m[2]; cached {
+		t.Fatal("dense line 2 should not be cached in bracketLines")
+	}
+
+	// Multi-line scan across the dense line (ignoring the unmatched '(' inside /* ( */)
+	// must match the outer '{' on line 1 with '}' on line 3.
+	braceOpen := st.Buffer.Offset(Pos{Line: 1, Col: len("func f() ")})
+	braceClose := st.Buffer.Offset(Pos{Line: 3, Col: 0})
+	o, c, ok = st.ed.matchBracket(braceClose)
+	if !ok || o != braceOpen || c != braceClose {
+		t.Fatalf("multiline across dense line = (%d, %d, %v), want (%d, %d, true)", o, c, ok, braceOpen, braceClose)
+	}
+
+	// Enclosing brackets on line 3 before '}' must find the outer '{' across line 2.
+	openR, closeR, ok := st.ed.enclosingBrackets(braceClose)
+	if !ok || openR.Start != braceOpen || closeR.Start != braceClose {
+		t.Fatalf("enclosing across dense line = (%+v, %+v, %v), want (%d, %d, true)", openR, closeR, ok, braceOpen, braceClose)
+	}
+
+	// Open a multiline block comment before line 2: brackets on line 2 become
+	// comments and matching must reflect the edit.
+	line1End := st.Buffer.Offset(Pos{Line: 2, Col: 0})
+	st.Buffer.Edit(Edit{Start: line1End, End: line1End, Text: "/*\n"})
+	st.ed.sync()
+	st.ed.view.advanceSyntax(st.ed.view.text.LineCount(), time.Hour)
+	shiftedDenseStart := st.Buffer.Offset(Pos{Line: 3, Col: len("\t_ = ")})
+	if openR, closeR, ok := st.ed.enclosingBrackets(shiftedDenseStart + 1); ok && openR.Start == shiftedDenseStart {
+		t.Fatalf("dense line inside block comment should not match: got (%+v, %+v)", openR, closeR)
+	}
+}
+
+// TestBracketSummaryCacheByteBudget verifies that bracketLineCache enforces
+// maxBracketCacheBytes even when the entry count is well below maxBracketLineCache,
+// and keeps its tracked byte count exact across edits and line shifts.
+func TestBracketSummaryCacheByteBudget(t *testing.T) {
+	// Each line has 200 brackets (<= maxBracketsPerLine), so each cached summary
+	// costs 64 + 200*8 = 1,664 bytes. 400 lines would take ~650 KiB > 256 KiB
+	// while remaining far below maxBracketLineCache (2,048 entries).
+	pairs := strings.Repeat("()", 100)
+	var b strings.Builder
+	b.WriteString("package p\n")
+	for range 400 {
+		b.WriteString(pairs)
+		b.WriteByte('\n')
+	}
+
+	st := &State{Buffer: NewBuffer(b.String())}
+	st.Buffer.SetLanguage(LanguageNamed("go"))
+	tt := newTester(func() { focus(View(st).Style(fillStyle)) }, 800, 300)
+	tt.Frame()
+	st.ed.view.advanceSyntax(st.ed.view.text.LineCount(), time.Hour)
+
+	c := &st.ed.view.bracketLines
+	for line := 1; line <= 400; line++ {
+		off := st.Buffer.Offset(Pos{Line: line, Col: 0})
+		o, cl, ok := st.ed.matchBracket(off)
+		if !ok || o != off || cl != off+1 {
+			t.Fatalf("line %d matchBracket = (%d, %d, %v), want (%d, %d, true)", line, o, cl, ok, off, off+1)
+		}
+		if c.bytes > maxBracketCacheBytes {
+			t.Fatalf("line %d: cached bytes %d exceeded budget %d", line, c.bytes, maxBracketCacheBytes)
+		}
+		if len(c.m) > maxBracketLineCache {
+			t.Fatalf("line %d: cached entries %d exceeded cap %d", line, len(c.m), maxBracketLineCache)
+		}
+		if want := sumBracketCacheBytes(c); c.bytes != want {
+			t.Fatalf("line %d: tracked bytes %d != actual %d", line, c.bytes, want)
+		}
+	}
+	if len(c.m) == 0 || len(c.m) >= 400 {
+		t.Fatalf("expected byte budget eviction to keep 0 < entries < 400, got %d (bytes=%d)", len(c.m), c.bytes)
+	}
+
+	// Single-line edit (no line shift) must keep tracked bytes exact.
+	editOff := st.Buffer.Offset(Pos{Line: 390, Col: 0})
+	st.Buffer.Edit(Edit{Start: editOff, End: editOff, Text: " "})
+	st.ed.sync()
+	if want := sumBracketCacheBytes(c); c.bytes != want {
+		t.Fatalf("after single-line edit: tracked bytes %d != actual %d", c.bytes, want)
+	}
+
+	// Line-inserting edit (line shift) must keep tracked bytes exact.
+	st.Buffer.Edit(Edit{Start: editOff, End: editOff, Text: "// new\n"})
+	st.ed.sync()
+	if want := sumBracketCacheBytes(c); c.bytes != want {
+		t.Fatalf("after line-shift edit: tracked bytes %d != actual %d", c.bytes, want)
+	}
 }
