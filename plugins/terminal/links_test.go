@@ -6,7 +6,7 @@ import (
 )
 
 func TestURLAt(t *testing.T) {
-	row := "see https://example.com/a_(b)?q=1. and (http://x.org/y), mailto:me@x.org!"
+	row := "see https://example.com/a_(b)?q=1. and (http://x.org/y), mailto:me@x.org! file:///tmp/a ftp://x.org/b"
 	text := []rune(row)
 	cols := make([]int, len(text))
 	for i := range cols {
@@ -19,6 +19,8 @@ func TestURLAt(t *testing.T) {
 		33: "", // the period after it
 		40: "http://x.org/y",
 		58: "mailto:me@x.org",
+		76: "", // file:// is not matched as a default URL
+		90: "", // ftp:// is not matched as a default URL
 	} {
 		if got, _, _ := urlAt(text, cols, col); got != want {
 			t.Errorf("urlAt(%d) = %q, want %q", col, got, want)

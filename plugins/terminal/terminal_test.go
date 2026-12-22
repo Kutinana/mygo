@@ -1837,9 +1837,9 @@ func TestCommandHoverFilePath(t *testing.T) {
 }
 
 // TestCommandClickLinkWithoutOpenLink: without Options.OpenLink, the system
-// opens hyperlinks of any scheme, paths are no links, the pointer is a hand
-// over a link while Command is held, and a click on a link goes before a
-// program that takes the mouse, its release too.
+// opens hyperlinks accepted by ui.SafeToOpen, paths are no links, the pointer
+// is a hand over a link while Command is held, and a click on a link goes
+// before a program that takes the mouse, its release too.
 func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 	loadLib(t)
 	conn := newPipe()
@@ -1848,7 +1848,7 @@ func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer term.Close()
-	term.Feed([]byte("\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\ src/app.go:12"))
+	term.Feed([]byte("\x1b]8;;https://example.com/a\x1b\\edit\x1b]8;;\x1b\\ src/app.go:12"))
 	tt := newTester(func() { show(term) }, 400, 200)
 	tt.Frame()
 	x, y := cellCenter(term, 1, 0)
@@ -1867,7 +1867,7 @@ func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 	}
 	x0, y0 := cellCenter(term, 0, 0)
 	x4, _ := cellCenter(term, 4, 0)
-	if link, path, at := term.HoveredLink(); link != "vscode://file/a.go" || path || !at.Contains(pt(x0, y0)) || at.Contains(pt(x4, y0)) {
+	if link, path, at := term.HoveredLink(); link != "https://example.com/a" || path || !at.Contains(pt(x0, y0)) || at.Contains(pt(x4, y0)) {
 		t.Errorf("HoveredLink is %q, %v, %+v, want the hyperlink over cells 0..4", link, path, at)
 	}
 	tt.HoldModifiers(0)
@@ -1885,7 +1885,7 @@ func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 	tt.ClickAtWith(ui.Cmd, x, y)
 	x2, y2 := cellCenter(term, 8, 0)
 	tt.ClickAtWith(ui.Cmd, x2, y2)
-	if u := tt.OpenedURLs(); !slices.Equal(u, []string{"vscode://file/a.go"}) {
+	if u := tt.OpenedURLs(); !slices.Equal(u, []string{"https://example.com/a"}) {
 		t.Errorf("system opened %q", u)
 	}
 	// The click on the path, no link without OpenLink, went to the
@@ -1894,6 +1894,134 @@ func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 	if strings.Count(got, "\x1b[<") != 2 || strings.Count(got, ";9;1M") != 1 || strings.Count(got, ";9;1m") != 1 {
 		t.Errorf("sent %q, want the press and the release of the path's click", got)
 	}
+}
+
+// TestCommandClickLinkSafeToOpen: the default system fallback opens only links
+// accepted by ui.SafeToOpen, never showing unsafe OSC 8 or printed links as
+// clickable when Options.OpenLink is nil, while allowing Options.OpenLink to
+// handle custom schemes explicitly.
+func TestCommandClickLinkSafeToOpen(t *testing.T) {
+	loadLib(t)
+	t.Run("without OpenLink", func(t *testing.T) {
+		term, err := New(Options{Conn: newPipe()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer term.Close()
+		payload := strings.Join([]string{
+			"\x1b]8;;file:///tmp/mygo-security-marker\x1b\\https://example.com\x1b]8;;\x1b\\",
+			"\x1b]8;;\\\\example.invalid\\share\\marker.exe\x1b\\docs\x1b]8;;\x1b\\",
+			"\x1b]8;;calc\x1b\\run\x1b]8;;\x1b\\",
+			"\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\",
+			"file:///tmp/mygo-printed-marker",
+			"ftp://example.com/file",
+			"https://example.com/safe",
+			"mailto:me@example.com",
+		}, "\r\n")
+		term.Feed([]byte(payload))
+		tt := newTester(func() { show(term) }, 400, 300)
+		tt.Frame()
+
+		for row := 0; row < 6; row++ {
+			x, y := cellCenter(term, 1, row)
+			tt.Move(x, y)
+			tt.HoldModifiers(ui.Cmd)
+			if term.v.hover.on() {
+				t.Errorf("row %d: unsafe link hovered as %+v", row, term.v.hover)
+			}
+			if c := tt.Cursor(); c != style.CursorText {
+				t.Errorf("row %d: cursor is %v over unsafe link, want CursorText", row, c)
+			}
+			if link, _, _ := term.HoveredLink(); link != "" {
+				t.Errorf("row %d: HoveredLink = %q, want empty", row, link)
+			}
+			tt.HoldModifiers(0)
+			tt.ClickAtWith(ui.Cmd, x, y)
+			if term.v.linkPress {
+				t.Errorf("row %d: stale linkPress left set after clicking unsafe link", row)
+			}
+		}
+
+		safeRows := []struct {
+			row  int
+			want string
+		}{
+			{6, "https://example.com/safe"},
+			{7, "mailto:me@example.com"},
+		}
+		for _, sr := range safeRows {
+			x, y := cellCenter(term, 1, sr.row)
+			tt.Move(x, y)
+			tt.HoldModifiers(ui.Cmd)
+			if !term.v.hover.on() {
+				t.Errorf("row %d: safe link %q was not hovered", sr.row, sr.want)
+			}
+			if c := tt.Cursor(); c != style.CursorPointer {
+				t.Errorf("row %d: cursor is %v over safe link, want CursorPointer", sr.row, c)
+			}
+			if link, _, _ := term.HoveredLink(); link != sr.want {
+				t.Errorf("row %d: HoveredLink = %q, want %q", sr.row, link, sr.want)
+			}
+			tt.HoldModifiers(0)
+			tt.ClickAtWith(ui.Cmd, x, y)
+			if term.v.linkPress {
+				t.Errorf("row %d: stale linkPress left set after clicking safe link", sr.row)
+			}
+		}
+
+		got := tt.OpenedURLs()
+		want := []string{"https://example.com/safe", "mailto:me@example.com"}
+		if !slices.Equal(got, want) {
+			t.Errorf("OpenedURLs() = %q, want %q", got, want)
+		}
+		for _, u := range got {
+			if !ui.SafeToOpen(u) {
+				t.Errorf("unsafe URL reached OpenURL: %q", u)
+			}
+		}
+	})
+
+	t.Run("with OpenLink", func(t *testing.T) {
+		var seen []string
+		term, err := New(Options{Conn: newPipe(), OpenLink: func(link string) bool {
+			seen = append(seen, link)
+			return strings.HasPrefix(link, "vscode://")
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer term.Close()
+		payload := strings.Join([]string{
+			"\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\",
+			"\x1b]8;;file:///tmp/mygo-security-marker\x1b\\secret\x1b]8;;\x1b\\",
+			"\x1b]8;;\\\\example.invalid\\share\\marker.exe\x1b\\unc\x1b]8;;\x1b\\",
+			"https://example.com/safe",
+		}, "\r\n")
+		term.Feed([]byte(payload))
+		tt := newTester(func() { show(term) }, 400, 300)
+		tt.Frame()
+
+		for row := 0; row < 4; row++ {
+			x, y := cellCenter(term, 1, row)
+			tt.ClickAtWith(ui.Cmd, x, y)
+			if term.v.linkPress {
+				t.Errorf("row %d: stale linkPress left set after click", row)
+			}
+		}
+
+		wantSeen := []string{
+			"vscode://file/a.go",
+			"file:///tmp/mygo-security-marker",
+			`\\example.invalid\share\marker.exe`,
+			"https://example.com/safe",
+		}
+		if !slices.Equal(seen, wantSeen) {
+			t.Errorf("OpenLink saw %q, want %q", seen, wantSeen)
+		}
+		if got := tt.OpenedURLs(); !slices.Equal(got, []string{"https://example.com/safe"}) {
+			t.Errorf("OpenedURLs() = %q, want [https://example.com/safe]", got)
+		}
+	})
 }
 
 // TestOnPasteTakesAPaste: Options.OnPaste sees a paste and the clipboard's

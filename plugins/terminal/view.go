@@ -1184,7 +1184,7 @@ func (v *view) input(ev ptrEvent) {
 	v.pointerEvent(ev)
 	if link := v.opening; link != "" {
 		v.opening = ""
-		if open := v.t.opts.OpenLink; (open == nil || !open(link)) && !v.openingPath {
+		if open := v.t.opts.OpenLink; (open == nil || !open(link)) && !v.openingPath && ui.SafeToOpen(link) {
 			v.c.OpenURL(link)
 		}
 	}
@@ -1916,6 +1916,9 @@ func (v *view) linkAt(col, row int) (link string, path bool, at linkSpan) {
 		return "", false, linkSpan{}
 	}
 	if url := v.hyperlinkAt(col, row); url != "" {
+		if t.opts.OpenLink == nil && !ui.SafeToOpen(url) {
+			return "", false, linkSpan{}
+		}
 		// The hyperlink's cells are those around the cell with its URL,
 		// counted across the rows it wraps over.
 		// A row's edge is crossed only where it wraps.
@@ -1949,6 +1952,9 @@ func (v *view) linkAt(col, row int) (link string, path bool, at linkSpan) {
 	}
 	i := row*v.cols + col
 	if url, a, b := urlAt(text, cols, i); url != "" {
+		if t.opts.OpenLink == nil && !ui.SafeToOpen(url) {
+			return "", false, linkSpan{}
+		}
 		return url, false, v.spanOf(a, b)
 	}
 	if t.opts.OpenLink != nil {
