@@ -1,22 +1,50 @@
 name: Website
 
+# Verify the documentation site and Cloudflare Worker on pull requests, main
+# pushes, and v* release tags (including markdown-only changes).
 # The website branch is what the site serves in production: every release
-# tag moves it to the tagged commit. Other tags, such as the release
-# native-libraries that mygo native build -upload uploads to, or the
-# releases of the plugins' libraries, leave it. It only fast-forwards, so a tag of an
-# older commit fails here instead of rolling the site back.
+# tag moves it to the tagged commit once verification passes. Other tags, such
+# as the release native-libraries that mygo native build -upload uploads to, or
+# the releases of the plugins' libraries, leave it. It only fast-forwards, so a
+# tag of an older commit fails here instead of rolling the site back.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: website
+  group: website-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - name: Test website worker
+        run: bun run website:test
+      - name: Typecheck website
+        run: bun run website:typecheck
+      - name: Build website
+        run: bun run website:build
+
   sync:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

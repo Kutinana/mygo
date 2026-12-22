@@ -12,7 +12,11 @@
   "scripts": {
     "build": "bun run --filter './packages/*' --filter './plugins/*' build",
     "test": "bun test packages plugins scripts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "website:test": "bun run --cwd website test",
+    "website:typecheck": "bun run --cwd website typecheck",
+    "website:build": "bun run --cwd website build",
+    "website:check": "bun run website:test && bun run website:typecheck && bun run website:build"
   },
   "devDependencies": {
     "@types/bun": "latest",
