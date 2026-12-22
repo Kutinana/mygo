@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,6 +160,7 @@ var pangoLib struct {
 	descSetAbsoluteSize       func(desc uintptr, size float64)
 	descGetSize               func(desc uintptr) int32
 	layoutNew                 func(context uintptr) uintptr
+	layoutContextChanged      func(layout uintptr)
 	layoutSetText             func(layout uintptr, text *byte, length int32)
 	layoutSetFontDescription  func(layout, desc uintptr)
 	layoutSetWidth            func(layout uintptr, width int32)
@@ -264,18 +266,22 @@ func loadPango() error {
 		return err
 	}
 	var missing []string
-	bind := func(lib uintptr, fn any, name string) {
+	addr := func(lib uintptr, name string) uintptr {
 		sym, err := purego.Dlsym(lib, name)
 		if err != nil || sym == 0 {
 			missing = append(missing, name)
-			return
+			return 0
 		}
-		purego.RegisterFunc(fn, sym)
+		return sym
+	}
+	bind := func(lib uintptr, fn any, name string) {
+		if sym := addr(lib, name); sym != 0 {
+			purego.RegisterFunc(fn, sym)
+		}
 	}
 	l := &pangoLib
 	bind(gobject, &l.gObjectRef, "g_object_ref")
 	bind(gobject, &l.gObjectGetPointer, "g_object_get")
-	bind(gobject, &l.gObjectUnref, "g_object_unref")
 	bind(glib, &l.gFree, "g_free")
 	bind(pango, &l.fontMapListFamilies, "pango_font_map_list_families")
 	bind(pango, &l.fontFamilyGetName, "pango_font_family_get_name")
@@ -285,7 +291,6 @@ func loadPango() error {
 	bind(pangocairo, &l.fontGetScaledFont, "pango_cairo_font_get_scaled_font")
 	bind(pango, &l.fontMapCreateContext, "pango_font_map_create_context")
 	bind(pango, &l.fontMapLoadFont, "pango_font_map_load_font")
-	bind(pango, &l.contextSetBaseDir, "pango_context_set_base_dir")
 	bind(pango, &l.fontGetMetrics, "pango_font_get_metrics")
 	bind(pango, &l.fontDescribeAbsolute, "pango_font_describe_with_absolute_size")
 	bind(pango, &l.metricsGetAscent, "pango_font_metrics_get_ascent")
@@ -303,21 +308,7 @@ func loadPango() error {
 	bind(pango, &l.descSetStyle, "pango_font_description_set_style")
 	bind(pango, &l.descSetAbsoluteSize, "pango_font_description_set_absolute_size")
 	bind(pango, &l.descGetSize, "pango_font_description_get_size")
-	bind(pango, &l.layoutNew, "pango_layout_new")
-	bind(pango, &l.layoutSetText, "pango_layout_set_text")
-	bind(pango, &l.layoutSetFontDescription, "pango_layout_set_font_description")
-	bind(pango, &l.layoutSetWidth, "pango_layout_set_width")
-	bind(pango, &l.layoutSetWrap, "pango_layout_set_wrap")
-	bind(pango, &l.layoutSetAutoDir, "pango_layout_set_auto_dir")
-	bind(pango, &l.layoutSetTabs, "pango_layout_set_tabs")
-	bind(pango, &l.tabArrayNew, "pango_tab_array_new")
-	bind(pango, &l.tabArraySetTab, "pango_tab_array_set_tab")
-	bind(pango, &l.tabArrayFree, "pango_tab_array_free")
-	bind(pango, &l.layoutGetLineCount, "pango_layout_get_line_count")
-	bind(pango, &l.layoutGetLineReadonly, "pango_layout_get_line_readonly")
-	bind(pango, &l.layoutSetAttributes, "pango_layout_set_attributes")
 	bind(pango, &l.attrListNew, "pango_attr_list_new")
-	bind(pango, &l.attrListUnref, "pango_attr_list_unref")
 	bind(pango, &l.attrListInsert, "pango_attr_list_insert")
 	bind(pango, &l.attrLetterSpacingNew, "pango_attr_letter_spacing_new")
 	bind(pango, &l.attrFamilyNew, "pango_attr_family_new")
@@ -354,6 +345,7 @@ func loadPango() error {
 	bind(cairo, &l.cairoSetSourceRGBA, "cairo_set_source_rgba")
 	bind(cairo, &l.cairoShowGlyphs, "cairo_show_glyphs")
 	bind(cairo, &l.cairoVersion, "cairo_version")
+	bindDirectPango(gobject, pango, addr)
 	if len(missing) > 0 {
 		return fmt.Errorf("Pango or cairo lacks %s", strings.Join(missing, ", "))
 	}
@@ -393,11 +385,94 @@ func loadPango() error {
 	return nil
 }
 
+// bindDirectPango binds the hot-path GObject and Pango layout functions
+// through purego.SyscallN so each layout call avoids RegisterFunc's
+// reflection overhead and allocations. Every bound function takes and
+// returns only integer and pointer register values on amd64 and arm64.
+func bindDirectPango(gobject, pango uintptr, addr func(lib uintptr, name string) uintptr) {
+	l := &pangoLib
+	gObjectUnref := addr(gobject, "g_object_unref")
+	l.gObjectUnref = func(obj uintptr) { purego.SyscallN(gObjectUnref, obj) }
+
+	contextSetBaseDir := addr(pango, "pango_context_set_base_dir")
+	l.contextSetBaseDir = func(context uintptr, dir int32) {
+		purego.SyscallN(contextSetBaseDir, context, uintptr(dir))
+	}
+
+	layoutNew := addr(pango, "pango_layout_new")
+	l.layoutNew = func(context uintptr) uintptr {
+		r, _, _ := purego.SyscallN(layoutNew, context)
+		return r
+	}
+	layoutContextChanged := addr(pango, "pango_layout_context_changed")
+	l.layoutContextChanged = func(layout uintptr) { purego.SyscallN(layoutContextChanged, layout) }
+	layoutSetAutoDir := addr(pango, "pango_layout_set_auto_dir")
+	l.layoutSetAutoDir = func(layout uintptr, auto int32) {
+		purego.SyscallN(layoutSetAutoDir, layout, uintptr(auto))
+	}
+	layoutSetFontDescription := addr(pango, "pango_layout_set_font_description")
+	l.layoutSetFontDescription = func(layout, desc uintptr) {
+		purego.SyscallN(layoutSetFontDescription, layout, desc)
+	}
+	layoutSetText := addr(pango, "pango_layout_set_text")
+	l.layoutSetText = func(layout uintptr, text *byte, length int32) {
+		purego.SyscallN(layoutSetText, layout, uintptr(unsafe.Pointer(text)), uintptr(length))
+		runtime.KeepAlive(text)
+	}
+	layoutSetAttributes := addr(pango, "pango_layout_set_attributes")
+	l.layoutSetAttributes = func(layout, attrs uintptr) {
+		purego.SyscallN(layoutSetAttributes, layout, attrs)
+	}
+	layoutSetTabs := addr(pango, "pango_layout_set_tabs")
+	l.layoutSetTabs = func(layout, tabs uintptr) {
+		purego.SyscallN(layoutSetTabs, layout, tabs)
+	}
+	layoutSetWidth := addr(pango, "pango_layout_set_width")
+	l.layoutSetWidth = func(layout uintptr, width int32) {
+		purego.SyscallN(layoutSetWidth, layout, uintptr(width))
+	}
+	layoutSetWrap := addr(pango, "pango_layout_set_wrap")
+	l.layoutSetWrap = func(layout uintptr, wrap int32) {
+		purego.SyscallN(layoutSetWrap, layout, uintptr(wrap))
+	}
+	layoutGetLineCount := addr(pango, "pango_layout_get_line_count")
+	l.layoutGetLineCount = func(layout uintptr) int32 {
+		r, _, _ := purego.SyscallN(layoutGetLineCount, layout)
+		return int32(r)
+	}
+	layoutGetLineReadonly := addr(pango, "pango_layout_get_line_readonly")
+	l.layoutGetLineReadonly = func(layout uintptr, line int32) *pangoLayoutLine {
+		r, _, _ := purego.SyscallN(layoutGetLineReadonly, layout, uintptr(line))
+		return (*pangoLayoutLine)(*(*unsafe.Pointer)(unsafe.Pointer(&r)))
+	}
+
+	attrListUnref := addr(pango, "pango_attr_list_unref")
+	l.attrListUnref = func(list uintptr) { purego.SyscallN(attrListUnref, list) }
+
+	tabArrayNew := addr(pango, "pango_tab_array_new")
+	l.tabArrayNew = func(size, pixels int32) uintptr {
+		r, _, _ := purego.SyscallN(tabArrayNew, uintptr(size), uintptr(pixels))
+		return r
+	}
+	tabArraySetTab := addr(pango, "pango_tab_array_set_tab")
+	l.tabArraySetTab = func(tabs uintptr, index, align, location int32) {
+		purego.SyscallN(tabArraySetTab, tabs, uintptr(index), uintptr(align), uintptr(location))
+	}
+	tabArrayFree := addr(pango, "pango_tab_array_free")
+	l.tabArrayFree = func(tabs uintptr) { purego.SyscallN(tabArrayFree, tabs) }
+}
+
 type pangoEngine struct {
 	shapeScratch
 	nativeFonts
 	fontMap uintptr
 	context uintptr
+	layout  uintptr
+	baseDir int32
+
+	// Reusable UTF-8 encoding scratch for layoutLines.
+	utf8Buf   []byte
+	utf8Index []int
 
 	descs map[Style]uintptr // font descriptions, by style
 	// fonts finds Fonts by their PangoFont, which they hold a reference
@@ -456,6 +531,9 @@ func (e *pangoEngine) applyOptions() {
 	if l.contextSetRoundPositions != nil {
 		l.contextSetRoundPositions(e.context, int32(gTrue))
 	}
+	if e.layout != 0 {
+		l.layoutContextChanged(e.layout)
+	}
 }
 
 func (e *pangoEngine) setUIFamily(family string) {
@@ -501,11 +579,20 @@ func newPango() (*pangoEngine, error) {
 		return nil, errors.New("pango_cairo_font_map_new failed")
 	}
 	e.context = l.fontMapCreateContext(e.fontMap)
+	e.baseDir = pangoDirLTR
+	l.contextSetBaseDir(e.context, pangoDirLTR)
 	pinLCDFilter()
 	// Until the app has the desktop's settings, GDK's defaults on X11
 	// without a settings daemon: grayscale antialiasing, medium hinting.
 	e.antialias, e.hintStyle = cairoAntialiasGray, cairoHintStyleMedium
 	e.applyOptions()
+	e.layout = l.layoutNew(e.context)
+	if e.layout == 0 {
+		l.gObjectUnref(e.context)
+		l.gObjectUnref(e.fontMap)
+		return nil, errors.New("pango_layout_new failed")
+	}
+	l.layoutSetAutoDir(e.layout, int32(gFalse))
 	return e, nil
 }
 
@@ -850,26 +937,67 @@ func dropKept(kept [][2]int, start, end int) bool {
 	return dropped
 }
 
+func (e *pangoEngine) resetScratch() {
+	e.shapeScratch.resetScratch()
+	if cap(e.utf8Buf) > maxScratch*4 {
+		e.utf8Buf = nil
+	} else {
+		e.utf8Buf = e.utf8Buf[:0]
+	}
+	if cap(e.utf8Index) > maxScratch*4 {
+		e.utf8Index = nil
+	} else {
+		e.utf8Index = e.utf8Index[:0]
+	}
+}
+
+func (e *pangoEngine) dropScratch() {
+	e.shapeScratch.dropScratch()
+	e.utf8Buf = nil
+	e.utf8Index = nil
+}
+
+// encodeUTF8 encodes runes into e.utf8Buf and records the rune index of
+// every byte and of the end in e.utf8Index.
+func (e *pangoEngine) encodeUTF8(runes []rune) ([]byte, []int) {
+	buf := e.utf8Buf[:0]
+	index := e.utf8Index[:0]
+	for i, r := range runes {
+		n := len(buf)
+		buf = utf8.AppendRune(buf, r)
+		for range len(buf) - n {
+			index = append(index, i)
+		}
+	}
+	index = append(index, len(runes))
+	e.utf8Buf = buf
+	e.utf8Index = index
+	return buf, index
+}
+
 // layoutLines has Pango shape text and break it into lines, not within the
 // runs of kept.
 func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width float32, rtl, wholeWords bool, kept [][2]int) []shapedLine {
 	l := &pangoLib
-	utf8, index := utf8Text(text)
+	layout := e.layout
+	if layout == 0 {
+		return nil
+	}
+	utf8Bytes, index := e.encodeUTF8(text)
 	dir := int32(pangoDirLTR)
 	if rtl {
 		dir = pangoDirRTL
 	}
-	l.contextSetBaseDir(e.context, dir)
-	layout := l.layoutNew(e.context)
-	if layout == 0 {
-		return nil
+	if dir != e.baseDir {
+		l.contextSetBaseDir(e.context, dir)
+		l.layoutContextChanged(layout)
+		e.baseDir = dir
 	}
-	defer l.gObjectUnref(layout)
-	l.layoutSetAutoDir(layout, int32(gFalse))
 	l.layoutSetFontDescription(layout, e.desc(style))
-	l.layoutSetText(layout, &utf8[0], int32(len(utf8)))
-	if attrs := e.attributes(style, spans, text, kept); attrs != 0 {
-		l.layoutSetAttributes(layout, attrs)
+	l.layoutSetText(layout, &utf8Bytes[0], int32(len(utf8Bytes)))
+	attrs := e.attributes(style, spans, text, kept)
+	l.layoutSetAttributes(layout, attrs)
+	if attrs != 0 {
 		l.attrListUnref(attrs)
 	}
 	if style.tabStop > 0 {
@@ -878,6 +1006,8 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 		l.tabArraySetTab(tabs, 0, pangoTabLeft, int32(min(math.Round(float64(style.tabStop)*pangoScale), math.MaxInt32)))
 		l.layoutSetTabs(layout, tabs)
 		l.tabArrayFree(tabs)
+	} else {
+		l.layoutSetTabs(layout, 0)
 	}
 	if width > 0 {
 		// Round up to whole Pango units: truncating can make the box a
@@ -896,10 +1026,13 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 		} else {
 			l.layoutSetWrap(layout, pangoWrapWordChar)
 		}
+	} else {
+		l.layoutSetWidth(layout, -1)
 	}
-	at := func(b int32) int { return index[max(0, min(int(b), len(utf8)))] }
+	at := func(b int32) int { return index[max(0, min(int(b), len(utf8Bytes)))] }
 	n := l.layoutGetLineCount(layout)
-	lines := make([]shapedLine, 0, n)
+	lineMark := len(e.shapeScratch.lines)
+	var lines []shapedLine
 	for i := range n {
 		line := l.layoutGetLineReadonly(layout, i)
 		if line == nil {
@@ -907,6 +1040,7 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 		}
 		sl := shapedLine{start: at(line.startIndex), end: at(line.startIndex + line.length)}
 		x := int32(0)
+		runMark := len(e.shapeScratch.runs)
 		// The runs are in visual order, each with its glyphs.
 		for r := line.runs; r != nil; r = r.next {
 			run := (*pangoGlyphItem)(r.data)
@@ -916,7 +1050,7 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 			if gs.numGlyphs > 0 {
 				infos := unsafe.Slice(gs.glyphs, gs.numGlyphs)
 				clusters := unsafe.Slice(gs.logClusters, gs.numGlyphs)
-				sr.glyphs = make([]Glyph, len(infos))
+				sr.glyphs = e.glyphRoom(len(infos))
 				for j, g := range infos {
 					cluster := at(item.offset + clusters[j])
 					// Pango empties the space ending a wrapped line; the
@@ -937,9 +1071,9 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 					x += g.width
 				}
 			}
-			sl.runs = append(sl.runs, sr)
+			sl.runs = e.addRun(runMark, sr)
 		}
-		lines = append(lines, sl)
+		lines = e.addLine(lineMark, sl)
 	}
 	return lines
 }
@@ -1532,6 +1666,9 @@ func (e *pangoEngine) register(data []byte, family string) error {
 		}
 	}
 	l.fontMapConfigChanged(e.fontMap)
+	if e.layout != 0 {
+		l.layoutContextChanged(e.layout)
+	}
 	// Fonts and descriptions found before may resolve differently now.
 	for _, d := range e.descs {
 		l.descFree(d)
@@ -1785,6 +1922,10 @@ func (e *pangoEngine) close() {
 		l.descFree(d)
 	}
 	clear(e.descs)
+	if e.layout != 0 {
+		l.gObjectUnref(e.layout)
+		e.layout = 0
+	}
 	l.gObjectUnref(e.context)
 	l.gObjectUnref(e.fontMap)
 	e.context, e.fontMap = 0, 0

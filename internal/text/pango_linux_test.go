@@ -428,3 +428,160 @@ func TestGrayscaleFontPreservesColorGlyphs(t *testing.T) {
 		t.Fatal("no emoji glyphs drawn")
 	}
 }
+
+// Reusing one PangoLayout, scratch buffers, and UTF-8 buffers across
+// mixed shaping sequences produces output identical to a fresh layout.
+func TestPangoLayoutReuse(t *testing.T) {
+	reused, err := newPango()
+	if err != nil {
+		t.Skip(err)
+	}
+	defer reused.close()
+
+	type shapeCase struct {
+		name       string
+		text       string
+		style      Style
+		spans      []Span
+		width      float32
+		rtl        bool
+		wholeWords bool
+	}
+
+	cases := []shapeCase{
+		// Wrapped (word-char and whole-word) then unwrapped.
+		{
+			name:  "wrapped_wordchar",
+			text:  "The quick brown fox jumps over the lazy dog with supercalifragilisticexpialidocious",
+			style: Style{Family: "sans-serif", Size: 14},
+			width: 90,
+		},
+		{
+			name:       "wrapped_wholewords",
+			text:       "The quick brown fox jumps over the lazy dog with supercalifragilisticexpialidocious",
+			style:      Style{Family: "sans-serif", Size: 14},
+			width:      90,
+			wholeWords: true,
+		},
+		{
+			name:  "unwrapped_after_wrapped",
+			text:  "The quick brown fox jumps over the lazy dog",
+			style: Style{Family: "sans-serif", Size: 14},
+		},
+		// With attributes (letter spacing, spans, language) then without attributes.
+		{
+			name:  "with_attributes",
+			text:  "Styled text with spacing and spans",
+			style: Style{Family: "sans-serif", Size: 14, LetterSpacing: 1.5, Lang: "en"},
+			spans: []Span{
+				{End: 6, Weight: 700, Italic: true},
+				{End: 17, Size: 18, Family: "serif"},
+				{End: 34},
+			},
+			width: 140,
+		},
+		{
+			name:  "without_attributes",
+			text:  "Plain text after styled attributes",
+			style: Style{Family: "sans-serif", Size: 14},
+		},
+		// With tab stops then without tab stops.
+		{
+			name:  "with_tab_stops",
+			text:  "col1\tcol2\tcol3",
+			style: Style{Family: "monospace", Size: 13, tabStop: 64},
+		},
+		{
+			name:  "without_tab_stops",
+			text:  "col1\tcol2\tcol3",
+			style: Style{Family: "monospace", Size: 13},
+		},
+		// LTR then RTL then LTR.
+		{
+			name:  "ltr_before_rtl",
+			text:  "Hello world 123!",
+			style: Style{Family: "sans-serif", Size: 14},
+		},
+		{
+			name:  "rtl_arabic_mixed",
+			text:  "مرحبا بالعالم Hello 123!",
+			style: Style{Family: "sans-serif", Size: 14},
+			width: 110,
+			rtl:   true,
+		},
+		{
+			name:  "ltr_after_rtl",
+			text:  "Hello world 123!",
+			style: Style{Family: "sans-serif", Size: 14},
+		},
+		// CJK kept-word fallback (multi-pass shapeLines when kept != nil and a kept word overflows).
+		{
+			name:  "cjk_kept_word_fallback",
+			text:  "これは非常に長い日本語の文章です。supercalifragilisticexpialidocious そして続きます。",
+			style: Style{Family: "sans-serif", Size: 14, Lang: "ja"},
+			width: 48,
+		},
+		{
+			name:  "plain_after_cjk_fallback",
+			text:  "Back to plain single-line text",
+			style: Style{Family: "sans-serif", Size: 14},
+		},
+	}
+
+	assertLinesEqual := func(t *testing.T, got, want []shapedLine) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("line count = %d, want %d", len(got), len(want))
+		}
+		for i := range want {
+			gl, wl := got[i], want[i]
+			if gl.start != wl.start || gl.end != wl.end || gl.mark != wl.mark {
+				t.Errorf("line %d range/mark = (%d..%d, mark %d), want (%d..%d, mark %d)",
+					i, gl.start, gl.end, gl.mark, wl.start, wl.end, wl.mark)
+			}
+			if len(gl.runs) != len(wl.runs) {
+				t.Fatalf("line %d run count = %d, want %d", i, len(gl.runs), len(wl.runs))
+			}
+			for j := range wl.runs {
+				gr, wr := gl.runs[j], wl.runs[j]
+				if gr.start != wr.start || gr.end != wr.end {
+					t.Errorf("line %d run %d range = %d..%d, want %d..%d", i, j, gr.start, gr.end, wr.start, wr.end)
+				}
+				if (gr.font == nil) != (wr.font == nil) {
+					t.Fatalf("line %d run %d font nil mismatch", i, j)
+				}
+				if gr.font != nil && (gr.font.Size != wr.font.Size || gr.font.Ascent != wr.font.Ascent || gr.font.Descent != wr.font.Descent) {
+					t.Errorf("line %d run %d font metrics = (%g, %g, %g), want (%g, %g, %g)",
+						i, j, gr.font.Size, gr.font.Ascent, gr.font.Descent, wr.font.Size, wr.font.Ascent, wr.font.Descent)
+				}
+				if len(gr.glyphs) != len(wr.glyphs) {
+					t.Fatalf("line %d run %d glyph count = %d, want %d", i, j, len(gr.glyphs), len(wr.glyphs))
+				}
+				for k := range wr.glyphs {
+					gg, wg := gr.glyphs[k], wr.glyphs[k]
+					if gg.ID != wg.ID || gg.X != wg.X || gg.Y != wg.Y || gg.Advance != wg.Advance || gg.Cluster != wg.Cluster || gg.RTL != wg.RTL {
+						t.Errorf("line %d run %d glyph %d = %+v, want %+v", i, j, k, gg, wg)
+					}
+				}
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reused.resetScratch()
+			runes := []rune(tc.text)
+			got := reused.shape(runes, tc.style, tc.spans, tc.width, tc.rtl, tc.wholeWords)
+
+			fresh, err := newPango()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fresh.close()
+			want := fresh.shape(runes, tc.style, tc.spans, tc.width, tc.rtl, tc.wholeWords)
+
+			assertLinesEqual(t, got, want)
+		})
+	}
+}
+
