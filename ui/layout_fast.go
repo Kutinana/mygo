@@ -533,7 +533,7 @@ func (e *engine) contentHeightFast(id nodeID, m *layMeta, cw float32) (h float32
 				}
 				chVal = clampH(cs, cm.h, inf)
 			}
-		} else if cn.hpass != 0 && cn.hConst && cm.flags&lmHasMinMaxH == 0 {
+		} else if hpassValid(cn.hpass) && cn.hConst && cm.flags&lmHasMinMaxH == 0 {
 			chVal = cn.hh
 		} else {
 			if cm.flags&lmHasMinMaxH != 0 {
@@ -571,7 +571,7 @@ func (e *engine) naturalHeightConst(id nodeID, s *cstyle, m *layMeta, w, cb floa
 	if n.kind == kindBox && n.first == 0 && n.flags&flagVirtual == 0 && m.flags&lmGrid == 0 && (e.ext[id] == nil || e.measurer(id) == nil) {
 		return m.padT + m.padB, true
 	}
-	if n.hpass != 0 && (n.hw == w || n.hConst) {
+	if hpassValid(n.hpass) && (n.hw == w || n.hConst) {
 		return n.hh, n.hConst
 	}
 	if e.altHeight != nil {
@@ -583,7 +583,7 @@ func (e *engine) naturalHeightConst(id nodeID, s *cstyle, m *layMeta, w, cb floa
 	ch, cConst := e.contentHeightWithConst(id, s, m, max(w-m.padL-m.padR, 0))
 	h := ch + m.padT + m.padB
 	n = &e.nodes[id]
-	if !cConst && n.hpass != 0 {
+	if !cConst && hpassValid(n.hpass) {
 		if e.altHeight == nil {
 			e.altHeight = map[nodeID]altHeight{}
 		}
@@ -980,7 +980,7 @@ func (e *engine) streamColumn(id nodeID, m *layMeta, align style.Alignment, cw, 
 		if cm.flags&(lmFixedH|lmHasMinMaxH|lmHasBasis|lmHasAspect|lmHasGrow|lmYieldGrow) == lmFixedH {
 			h, hIndep = cm.h, true
 		} else if cm.flags&(lmFixedH|lmPctH|lmHasMinMaxH|lmHasBasis|lmHasAspect|lmHasGrow|lmYieldGrow) == 0 &&
-			cn.hpass != 0 && (cn.hw == w || cn.hConst) {
+			hpassValid(cn.hpass) && (cn.hw == w || cn.hConst) {
 			// Inline hConst / cached naturalHeight hit — ZERO function calls!
 			h = max(cn.hh, cm.padT+cm.padB)
 		} else {
@@ -1633,7 +1633,7 @@ func (e *engine) fastCol(id nodeID, m *layMeta, align, justify style.Alignment, 
 		if !hasBasis {
 			if owns {
 				fk.base = own
-			} else if cn.hpass != 0 && (cn.hw == fk.cross || cn.hConst) {
+			} else if hpassValid(cn.hpass) && (cn.hw == fk.cross || cn.hConst) {
 				fk.base = cn.hh
 			} else {
 				fk.base, _ = e.naturalHeightConst(c, &styles[cn.rstyle&styleSlotMask], cm, fk.cross, ch)
