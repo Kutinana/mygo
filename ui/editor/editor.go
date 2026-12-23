@@ -523,6 +523,8 @@ func (ed *editor) resetForBuffer() {
 	ed.folds, ed.autoclosed, ed.marked, ed.diags = nil, nil, nil, nil
 	ed.view.inlays, ed.suggestion = nil, ""
 	ed.view.repls, ed.view.replCross = nil, nil
+	ed.view.replCrossIdx = ed.view.replCrossIdx[:0]
+	ed.view.contents = 0
 	ed.view.lineStyles, ed.view.stylesDirty = nil, true
 	ed.view.replsChanged()
 	ed.view.blocks, ed.view.blocksStale = nil, true

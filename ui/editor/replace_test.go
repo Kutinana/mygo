@@ -833,3 +833,227 @@ func TestReplacementsHiddenFollowEdits(t *testing.T) {
 		}
 	}
 }
+
+// assertCrossIdxExact verifies that v.replCrossIdx is strictly sorted and
+// contains the exact set of indices where v.replCross[i] is true.
+func assertCrossIdxExact(t *testing.T, v *view) {
+	t.Helper()
+	if len(v.replCross) != len(v.repls) {
+		t.Fatalf("len(replCross)=%d != len(repls)=%d", len(v.replCross), len(v.repls))
+	}
+	var want []int
+	for i, c := range v.replCross {
+		if c {
+			want = append(want, i)
+		}
+	}
+	if !slices.Equal(v.replCrossIdx, want) {
+		t.Fatalf("replCrossIdx=%v, want %v", v.replCrossIdx, want)
+	}
+}
+
+// moveRepls skips the prefix before cs[0].oldStart, preserves v.contents,
+// v.replHiddenOK, v.replVersion, and unaffected cached line layouts across
+// non-crossing edits, and updates them when replacements are touched or deleted.
+func TestReplacementsMoveIncrementalInvariants(t *testing.T) {
+	var b strings.Builder
+	var rs []Replacement
+	for i := range 20 {
+		at := b.Len()
+		b.WriteString("a**b\n")
+		if i%5 == 0 {
+			rs = append(rs, box(at+1, at+3, 16, "W"))
+		} else {
+			rs = append(rs, hide(at+1, at+3))
+		}
+	}
+	ct := newEditorTest(t, "", b.String())
+	ct.st.SetReplacements(rs)
+	ct.tt.Frame()
+	v := &ct.st.ed.view
+	v.replacedLines()
+	assertCrossIdxExact(t, v)
+	if v.contents != 4 {
+		t.Fatalf("contents=%d, want 4", v.contents)
+	}
+	if !v.replHiddenOK {
+		t.Fatal("replHiddenOK should be true after replacedLines")
+	}
+
+	// Mark a prefix replacement's Start/End snapshot and cache lines before and after the edit.
+	before0 := v.repls[0]
+	l0, l10, l15 := v.line(0), v.line(10), v.line(15)
+	l15StartBefore := l15.start
+	l15RepBefore := l15.reps[0]
+	ver := v.replVersion
+
+	// Non-crossing edit on line 10 (after line 10's replacement): prefix untouched,
+	// contents/replHiddenOK/replVersion preserved, unaffected line layouts preserved.
+	editAt := v.text.LineStart(10) + 4
+	ct.st.Buffer.Edit(Edit{Start: editAt, End: editAt, Text: "xyz"})
+	ct.st.ed.sync()
+	assertCrossIdxExact(t, v)
+	if v.repls[0].Start != before0.Start || v.repls[0].End != before0.End {
+		t.Fatalf("prefix replacement changed: got %+v, want %+v", v.repls[0], before0)
+	}
+	if v.contents != 4 {
+		t.Fatalf("contents=%d after non-crossing edit, want 4", v.contents)
+	}
+	if !v.replHiddenOK {
+		t.Fatal("replHiddenOK cleared by non-crossing edit")
+	}
+	if v.replVersion != ver {
+		t.Fatalf("replVersion changed from %d to %d on non-crossing edit", ver, v.replVersion)
+	}
+	if v.line(0) != l0 {
+		t.Fatal("cached line before edit was dropped")
+	}
+	if v.line(10) == l10 {
+		t.Fatal("edited line was not invalidated")
+	}
+	if got := v.line(15); got != l15 {
+		t.Fatal("cached line after same-line edit was dropped")
+	} else if got.start != l15StartBefore+3 || got.reps[0].Start != l15RepBefore.Start+3 || got.reps[0].End != l15RepBefore.End+3 {
+		t.Fatalf("cached line after edit not shifted: start=%d (want %d), rep=%+v", got.start, l15StartBefore+3, got.reps[0])
+	}
+
+	// Deleting a Content replacement decrements v.contents and bumps v.replVersion.
+	delStart, delEnd := v.repls[5].Start, v.repls[5].End
+	ct.st.Buffer.Edit(Edit{Start: delStart, End: delEnd, Text: ""})
+	ct.st.ed.sync()
+	assertCrossIdxExact(t, v)
+	if v.contents != 3 {
+		t.Fatalf("contents=%d after deleting a content replacement, want 3", v.contents)
+	}
+	if v.replHiddenOK {
+		t.Fatal("replHiddenOK should be false after deleting a replacement")
+	}
+	if v.replVersion == ver {
+		t.Fatal("replVersion should increment after deleting a replacement")
+	}
+}
+
+// Pre-sorted canonical SetReplacements input bypasses sorting, allocates
+// nothing when unchanged, updates only changed lines when partially modified,
+// and still handles non-canonical input accurately.
+func TestSetReplacementsCanonicalFastPath(t *testing.T) {
+	var b strings.Builder
+	var rs []Replacement
+	for range 200 {
+		at := b.Len()
+		b.WriteString("a**b\n")
+		rs = append(rs, hide(at+1, at+3))
+	}
+	ct := newEditorTest(t, "", b.String())
+	ct.st.SetReplacements(rs)
+	ct.tt.Frame()
+	v := &ct.st.ed.view
+	v.replacedLines()
+	assertCrossIdxExact(t, v)
+
+	ver := v.replVersion
+	l0, l1 := v.line(0), v.line(1)
+	allocs := testing.AllocsPerRun(20, func() {
+		ct.st.ed.setReplacements(rs)
+	})
+	if allocs != 0 {
+		t.Fatalf("unchanged canonical setReplacements allocated %v times, want 0", allocs)
+	}
+	if v.replVersion != ver || !v.replHiddenOK {
+		t.Fatalf("unchanged canonical setReplacements invalidated state: ver=%d/%d hiddenOK=%v", v.replVersion, ver, v.replHiddenOK)
+	}
+	if v.line(0) != l0 || v.line(1) != l1 {
+		t.Fatal("unchanged canonical setReplacements dropped cached line layouts")
+	}
+
+	// Canonical input with one modified replacement preserves unaffected lines.
+	rs2 := slices.Clone(rs)
+	rs2[1].Text = "•"
+	ct.st.SetReplacements(rs2)
+	assertCrossIdxExact(t, v)
+	if v.line(0) != l0 {
+		t.Fatal("unaffected line 0 dropped on canonical update")
+	}
+	if v.line(1) == l1 || v.line(1).disp != "a•b" {
+		t.Fatalf("line 1 shows %q, want %q", v.line(1).disp, "a•b")
+	}
+	if v.replVersion == ver {
+		t.Fatal("changed canonical setReplacements did not bump replVersion")
+	}
+
+	// Non-canonical input (unsorted, overlapping, empty, out-of-bounds) still normalizes identically.
+	ct.st.SetReplacements([]Replacement{
+		{Start: 10, End: 10},
+		{Start: 6, End: 8, Text: "B"},
+		{Start: 1, End: 3, Text: "A"},
+		{Start: 2, End: 4, Text: "overlap"},
+		{Start: -5, End: 0},
+	})
+	assertCrossIdxExact(t, v)
+	got := ct.st.Replacements()
+	if len(got) != 2 || got[0].Text != "A" || got[1].Text != "B" {
+		t.Fatalf("non-canonical normalization gave %+v", got)
+	}
+}
+
+// SetReplacementsIn updates a byte range without disturbing replacements or
+// cached line layouts outside the range.
+func TestSetReplacementsIn(t *testing.T) {
+	ct := newEditorTest(t, "", "a**b\nc**d\ne**f\ng**h\n")
+	t0 := ct.st.ed.view.text
+	rs := []Replacement{
+		hide(t0.LineStart(0)+1, t0.LineStart(0)+3),
+		box(t0.LineStart(1)+1, t0.LineStart(1)+3, 16, "L1"),
+		hide(t0.LineStart(2)+1, t0.LineStart(2)+3),
+		box(t0.LineStart(3)+1, t0.LineStart(3)+3, 16, "L3"),
+	}
+	ct.st.SetReplacements(rs)
+	ct.tt.Frame()
+	v := &ct.st.ed.view
+	v.replacedLines()
+	assertCrossIdxExact(t, v)
+	if v.contents != 2 {
+		t.Fatalf("contents=%d, want 2", v.contents)
+	}
+
+	l0, l1, l2, l3 := v.line(0), v.line(1), v.line(2), v.line(3)
+	ver := v.replVersion
+
+	// Unchanged range patch is a zero-alloc no-op.
+	sameL1 := []Replacement{rs[1]}
+	allocs := testing.AllocsPerRun(20, func() {
+		ct.st.ed.setReplacementsIn(t0.LineStart(1), t0.LineEnd(1), sameL1)
+	})
+	if allocs != 0 {
+		t.Fatalf("unchanged setReplacementsIn allocated %v times, want 0", allocs)
+	}
+	if v.replVersion != ver || !v.replHiddenOK {
+		t.Fatal("unchanged setReplacementsIn invalidated state")
+	}
+
+	// Remove line 1's box replacement: contents drops to 1, only line 1 invalidated.
+	ct.st.SetReplacementsIn(t0.LineStart(1), t0.LineEnd(1), nil)
+	assertCrossIdxExact(t, v)
+	if v.contents != 1 {
+		t.Fatalf("contents=%d after removing line 1 box, want 1", v.contents)
+	}
+	if v.line(0) != l0 || v.line(2) != l2 || v.line(3) != l3 {
+		t.Fatal("SetReplacementsIn invalidated unaffected lines")
+	}
+	if v.line(1) == l1 || v.line(1).disp != "c**d" {
+		t.Fatalf("line 1 shows %q, want %q", v.line(1).disp, "c**d")
+	}
+
+	// Insert a new replacement on line 1 (plus an overlapping out-of-range one that must be filtered out).
+	ct.st.SetReplacementsIn(t0.LineStart(1), t0.LineEnd(1), []Replacement{
+		{Start: t0.LineStart(1) + 1, End: t0.LineStart(1) + 3, Text: "X"},
+		{Start: t0.LineStart(0), End: t0.LineStart(0) + 2, Text: "bad"},
+	})
+	assertCrossIdxExact(t, v)
+	if v.line(1).disp != "cXd" {
+		t.Fatalf("line 1 shows %q, want %q", v.line(1).disp, "cXd")
+	}
+	if len(v.repls) != 4 || v.repls[0].Start != rs[0].Start || v.repls[1].Text != "X" {
+		t.Fatalf("unexpected replacements after patch: %+v", v.repls)
+	}
+}

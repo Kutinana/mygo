@@ -575,6 +575,15 @@ func (st *State) SetReplacements(rs []Replacement) {
 	st.ed.setReplacements(rs)
 }
 
+// SetReplacementsIn replaces the replacements overlapping bytes start to end
+// with rs, leaving replacements outside that range untouched. Empty ranges,
+// overlapping ranges, and ranges overlapping surviving replacements outside
+// [start, end) are left out.
+func (st *State) SetReplacementsIn(start, end int, rs []Replacement) {
+	st.ensure()
+	st.ed.setReplacementsIn(start, end, rs)
+}
+
 // Replacements returns the replacements shown, where the edits since
 // moved them.
 func (st *State) Replacements() []Replacement { return slices.Clone(st.ed.view.repls) }
