@@ -1898,10 +1898,37 @@ func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 
 // TestCommandClickLinkSafeToOpen: the default system fallback opens only links
 // accepted by ui.SafeToOpen, never showing unsafe OSC 8 or printed links as
-// clickable when Options.OpenLink is nil, while allowing Options.OpenLink to
-// handle custom schemes explicitly.
+// clickable when Options.OpenLink is nil, while preserving complete printed
+// file:// and ftp:// URLs (and custom OSC 8 schemes) for Options.OpenLink.
 func TestCommandClickLinkSafeToOpen(t *testing.T) {
 	loadLib(t)
+	const (
+		fileURL = "file:///tmp/notes.txt"
+		ftpURL  = "ftp://example.org/readme.txt"
+	)
+
+	assertFullURLHover := func(t *testing.T, term *Terminal, tt *tester, row int, want string, cols ...int) {
+		t.Helper()
+		wantSpan := linkSpan{row, 0, len(want), row}
+		startPt := pt(cellCenter(term, 0, row))
+		endPt := pt(cellCenter(term, len(want)-1, row))
+		for _, col := range cols {
+			x, y := cellCenter(term, col, row)
+			tt.Move(x, y)
+			tt.HoldModifiers(ui.Cmd)
+			if h := term.v.hover; h != wantSpan {
+				t.Errorf("row %d col %d: hovered %+v, want %+v", row, col, h, wantSpan)
+			}
+			if c := tt.Cursor(); c != style.CursorPointer {
+				t.Errorf("row %d col %d: cursor is %v, want CursorPointer", row, col, c)
+			}
+			if link, path, at := term.HoveredLink(); link != want || path || !at.Contains(startPt) || !at.Contains(endPt) {
+				t.Errorf("row %d col %d: HoveredLink = (%q, %v, %+v), want (%q, false, span covering %v..%v)", row, col, link, path, at, want, startPt, endPt)
+			}
+			tt.HoldModifiers(0)
+		}
+	}
+
 	t.Run("without OpenLink", func(t *testing.T) {
 		term, err := New(Options{Conn: newPipe()})
 		if err != nil {
@@ -1913,32 +1940,43 @@ func TestCommandClickLinkSafeToOpen(t *testing.T) {
 			"\x1b]8;;\\\\example.invalid\\share\\marker.exe\x1b\\docs\x1b]8;;\x1b\\",
 			"\x1b]8;;calc\x1b\\run\x1b]8;;\x1b\\",
 			"\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\",
-			"file:///tmp/mygo-printed-marker",
-			"ftp://example.com/file",
+			fileURL,
+			ftpURL,
 			"https://example.com/safe",
+			"http://example.com/safe",
 			"mailto:me@example.com",
 		}, "\r\n")
 		term.Feed([]byte(payload))
 		tt := newTester(func() { show(term) }, 400, 300)
 		tt.Frame()
 
+		unsafeCols := map[int][]int{
+			0: {1},
+			1: {1},
+			2: {1},
+			3: {1},
+			4: {1, len(fileURL) - 3}, // scheme and filename
+			5: {1, len(ftpURL) - 3},  // scheme and filename
+		}
 		for row := 0; row < 6; row++ {
-			x, y := cellCenter(term, 1, row)
-			tt.Move(x, y)
-			tt.HoldModifiers(ui.Cmd)
-			if term.v.hover.on() {
-				t.Errorf("row %d: unsafe link hovered as %+v", row, term.v.hover)
-			}
-			if c := tt.Cursor(); c != style.CursorText {
-				t.Errorf("row %d: cursor is %v over unsafe link, want CursorText", row, c)
-			}
-			if link, _, _ := term.HoveredLink(); link != "" {
-				t.Errorf("row %d: HoveredLink = %q, want empty", row, link)
-			}
-			tt.HoldModifiers(0)
-			tt.ClickAtWith(ui.Cmd, x, y)
-			if term.v.linkPress {
-				t.Errorf("row %d: stale linkPress left set after clicking unsafe link", row)
+			for _, col := range unsafeCols[row] {
+				x, y := cellCenter(term, col, row)
+				tt.Move(x, y)
+				tt.HoldModifiers(ui.Cmd)
+				if term.v.hover.on() {
+					t.Errorf("row %d col %d: unsafe link hovered as %+v", row, col, term.v.hover)
+				}
+				if c := tt.Cursor(); c != style.CursorText {
+					t.Errorf("row %d col %d: cursor is %v over unsafe link, want CursorText", row, col, c)
+				}
+				if link, _, _ := term.HoveredLink(); link != "" {
+					t.Errorf("row %d col %d: HoveredLink = %q, want empty", row, col, link)
+				}
+				tt.HoldModifiers(0)
+				tt.ClickAtWith(ui.Cmd, x, y)
+				if term.v.linkPress {
+					t.Errorf("row %d col %d: stale linkPress left set after clicking unsafe link", row, col)
+				}
 			}
 		}
 
@@ -1947,7 +1985,8 @@ func TestCommandClickLinkSafeToOpen(t *testing.T) {
 			want string
 		}{
 			{6, "https://example.com/safe"},
-			{7, "mailto:me@example.com"},
+			{7, "http://example.com/safe"},
+			{8, "mailto:me@example.com"},
 		}
 		for _, sr := range safeRows {
 			x, y := cellCenter(term, 1, sr.row)
@@ -1970,7 +2009,7 @@ func TestCommandClickLinkSafeToOpen(t *testing.T) {
 		}
 
 		got := tt.OpenedURLs()
-		want := []string{"https://example.com/safe", "mailto:me@example.com"}
+		want := []string{"https://example.com/safe", "http://example.com/safe", "mailto:me@example.com"}
 		if !slices.Equal(got, want) {
 			t.Errorf("OpenedURLs() = %q, want %q", got, want)
 		}
@@ -1981,45 +2020,142 @@ func TestCommandClickLinkSafeToOpen(t *testing.T) {
 		}
 	})
 
-	t.Run("with OpenLink", func(t *testing.T) {
+	t.Run("with accepting OpenLink", func(t *testing.T) {
 		var seen []string
 		term, err := New(Options{Conn: newPipe(), OpenLink: func(link string) bool {
 			seen = append(seen, link)
-			return strings.HasPrefix(link, "vscode://")
+			return true
 		}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer term.Close()
 		payload := strings.Join([]string{
-			"\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\",
-			"\x1b]8;;file:///tmp/mygo-security-marker\x1b\\secret\x1b]8;;\x1b\\",
-			"\x1b]8;;\\\\example.invalid\\share\\marker.exe\x1b\\unc\x1b]8;;\x1b\\",
+			fileURL,
+			ftpURL,
 			"https://example.com/safe",
+			"http://example.com/safe",
+			"mailto:me@example.com",
+			"\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\",
 		}, "\r\n")
 		term.Feed([]byte(payload))
 		tt := newTester(func() { show(term) }, 400, 300)
 		tt.Frame()
 
-		for row := 0; row < 4; row++ {
-			x, y := cellCenter(term, 1, row)
+		assertFullURLHover(t, term, tt, 0, fileURL, 1, len(fileURL)-3)
+		assertFullURLHover(t, term, tt, 1, ftpURL, 1, len(ftpURL)-3)
+
+		clicks := []struct {
+			row int
+			col int
+		}{
+			{0, 1},
+			{0, len(fileURL) - 3},
+			{1, 1},
+			{1, len(ftpURL) - 3},
+			{2, 1},
+			{3, 1},
+			{4, 1},
+			{5, 1},
+		}
+		for _, cl := range clicks {
+			x, y := cellCenter(term, cl.col, cl.row)
 			tt.ClickAtWith(ui.Cmd, x, y)
 			if term.v.linkPress {
-				t.Errorf("row %d: stale linkPress left set after click", row)
+				t.Errorf("row %d col %d: stale linkPress left set after click", cl.row, cl.col)
 			}
 		}
 
 		wantSeen := []string{
-			"vscode://file/a.go",
-			"file:///tmp/mygo-security-marker",
-			`\\example.invalid\share\marker.exe`,
+			fileURL,
+			fileURL,
+			ftpURL,
+			ftpURL,
 			"https://example.com/safe",
+			"http://example.com/safe",
+			"mailto:me@example.com",
+			"vscode://file/a.go",
 		}
 		if !slices.Equal(seen, wantSeen) {
 			t.Errorf("OpenLink saw %q, want %q", seen, wantSeen)
 		}
-		if got := tt.OpenedURLs(); !slices.Equal(got, []string{"https://example.com/safe"}) {
-			t.Errorf("OpenedURLs() = %q, want [https://example.com/safe]", got)
+		if got := tt.OpenedURLs(); len(got) != 0 {
+			t.Errorf("OpenedURLs() = %q, want empty when OpenLink accepts", got)
+		}
+	})
+
+	t.Run("with declining OpenLink", func(t *testing.T) {
+		var seen []string
+		term, err := New(Options{Conn: newPipe(), OpenLink: func(link string) bool {
+			seen = append(seen, link)
+			return false
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer term.Close()
+		payload := strings.Join([]string{
+			fileURL,
+			ftpURL,
+			"\x1b]8;;vscode://file/a.go\x1b\\edit\x1b]8;;\x1b\\",
+			"\x1b]8;;file:///tmp/mygo-security-marker\x1b\\secret\x1b]8;;\x1b\\",
+			"\x1b]8;;\\\\example.invalid\\share\\marker.exe\x1b\\unc\x1b]8;;\x1b\\",
+			"https://example.com/safe",
+			"http://example.com/safe",
+			"mailto:me@example.com",
+		}, "\r\n")
+		term.Feed([]byte(payload))
+		tt := newTester(func() { show(term) }, 400, 300)
+		tt.Frame()
+
+		assertFullURLHover(t, term, tt, 0, fileURL, 1, len(fileURL)-3)
+		assertFullURLHover(t, term, tt, 1, ftpURL, 1, len(ftpURL)-3)
+
+		clicks := []struct {
+			row int
+			col int
+		}{
+			{0, 1},
+			{0, len(fileURL) - 3},
+			{1, 1},
+			{1, len(ftpURL) - 3},
+			{2, 1},
+			{3, 1},
+			{4, 1},
+			{5, 1},
+			{6, 1},
+			{7, 1},
+		}
+		for _, cl := range clicks {
+			x, y := cellCenter(term, cl.col, cl.row)
+			tt.ClickAtWith(ui.Cmd, x, y)
+			if term.v.linkPress {
+				t.Errorf("row %d col %d: stale linkPress left set after click", cl.row, cl.col)
+			}
+		}
+
+		wantSeen := []string{
+			fileURL,
+			fileURL,
+			ftpURL,
+			ftpURL,
+			"vscode://file/a.go",
+			"file:///tmp/mygo-security-marker",
+			`\\example.invalid\share\marker.exe`,
+			"https://example.com/safe",
+			"http://example.com/safe",
+			"mailto:me@example.com",
+		}
+		if !slices.Equal(seen, wantSeen) {
+			t.Errorf("OpenLink saw %q, want %q", seen, wantSeen)
+		}
+		wantOpened := []string{
+			"https://example.com/safe",
+			"http://example.com/safe",
+			"mailto:me@example.com",
+		}
+		if got := tt.OpenedURLs(); !slices.Equal(got, wantOpened) {
+			t.Errorf("OpenedURLs() = %q, want %q", got, wantOpened)
 		}
 	})
 }

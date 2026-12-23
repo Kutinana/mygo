@@ -1951,6 +1951,9 @@ func (v *view) linkAt(col, row int) (link string, path bool, at linkSpan) {
 		}
 	}
 	i := row*v.cols + col
+	// Recognize printed URLs (including file:// and ftp://) before path
+	// matching so Options.OpenLink receives the full URL span; without a
+	// callback, links rejected by ui.SafeToOpen stay non-interactive.
 	if url, a, b := urlAt(text, cols, i); url != "" {
 		if t.opts.OpenLink == nil && !ui.SafeToOpen(url) {
 			return "", false, linkSpan{}
