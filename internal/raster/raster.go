@@ -1039,6 +1039,26 @@ func dash(r scene.Rect, w [4]float32, px, py float32) float32 {
 	return clamp01(0.5 - edge)
 }
 
+func clampFloor(v float32, lo, hi int) int {
+	if float64(v) <= float64(lo) {
+		return lo
+	}
+	if float64(v) >= float64(hi) {
+		return hi
+	}
+	return int(math.Floor(float64(v)))
+}
+
+func clampCeil(v float32, lo, hi int) int {
+	if float64(v) <= float64(lo) {
+		return lo
+	}
+	if float64(v) >= float64(hi) {
+		return hi
+	}
+	return int(math.Ceil(float64(v)))
+}
+
 func (r *renderer) fill(op *scene.Op) {
 	if op.Rect.Empty() {
 		return
@@ -1061,7 +1081,32 @@ func (r *renderer) fill(op *scene.Op) {
 		inner = newShape(scene.InnerRadii(op.Rect, radii, bw))
 	}
 	hasFill, solid := pt.visible(), pt.solid()
+	canBorderSpan := hasBorder && !op.Dashed && bp == nil && (!hasFill || solid || border[3] >= 1)
+	var borderFill [4]float32
+	if canBorderSpan {
+		if !hasFill || border[3] >= 1 {
+			borderFill = border
+		} else {
+			k := 1 - border[3]
+			for i := range borderFill {
+				borderFill[i] = pt.c1[i]*k + border[i]
+			}
+		}
+	}
 	x0, y0, x1, y1 := r.pixelBounds(op.Rect)
+	innerEmpty := inner.r.Empty()
+	var innerFloorX, innerCeilX int
+	var contX [4]int
+	if canBorderSpan && !innerEmpty {
+		innerFloorX = clampFloor(inner.r.X, x0, x1)
+		innerCeilX = clampCeil(inner.r.X+inner.r.W, x0, x1)
+		if inner.continuous {
+			contX[0] = clampCeil(inner.r.X+inner.corners[0].e, x0, x1)
+			contX[1] = clampFloor(inner.r.X+inner.r.W-inner.corners[1].e, x0, x1)
+			contX[2] = clampFloor(inner.r.X+inner.r.W-inner.corners[2].e, x0, x1)
+			contX[3] = clampCeil(inner.r.X+inner.corners[3].e, x0, x1)
+		}
+	}
 	for y := y0; y < y1; y++ {
 		row := r.dst.Pix[y*r.dst.Stride:]
 		py := float32(y) + 0.5
@@ -1070,23 +1115,78 @@ func (r *renderer) fill(op *scene.Op) {
 		il, ih := ol, oh
 		if hasBorder {
 			il, ih = 0, 0
-			if !inner.r.Empty() {
+			if !innerEmpty {
 				il, ih = solidSpan(&inner, float32(y), float32(y+1))
 			}
 		}
 		// The middle run, inside the clips, the shape and its border, is
 		// plain fill.
-		sl, sh := max(il, cl, x0), min(ih, ch, x1)
+		sol, soh := max(ol, cl, x0), min(oh, ch, x1)
+		sl, sh := max(il, sol), min(ih, soh)
 		if sl < sh && hasFill && solid {
 			blendSpan(row, sl, sh, pt.c1, 1)
 		}
-		for x := x0; x < x1; x++ {
+		var lbl, lbh, rbl, rbh int
+		if canBorderSpan && sol < soh {
+			clx, chx := sol, soh
+			if !innerEmpty && inner.continuous {
+				if c := inner.corners[0]; c.r > 0 && py < inner.r.Y+c.e {
+					clx = max(clx, contX[0])
+				}
+				if c := inner.corners[3]; c.r > 0 && py > inner.r.Y+inner.r.H-c.e {
+					clx = max(clx, contX[3])
+				}
+				if c := inner.corners[1]; c.r > 0 && py < inner.r.Y+c.e {
+					chx = min(chx, contX[1])
+				}
+				if c := inner.corners[2]; c.r > 0 && py > inner.r.Y+inner.r.H-c.e {
+					chx = min(chx, contX[2])
+				}
+			}
+			if clx < chx {
+				if innerEmpty || float32(y+1) <= inner.r.Y || float32(y) >= inner.r.Y+inner.r.H {
+					lbl, lbh = clx, chx
+					blendSpan(row, lbl, lbh, borderFill, 1)
+				} else {
+					lbl, lbh = clx, min(chx, innerFloorX)
+					if lbl < lbh {
+						blendSpan(row, lbl, lbh, borderFill, 1)
+					}
+					rbl, rbh = max(clx, innerCeilX), chx
+					if rbl < rbh {
+						blendSpan(row, rbl, rbh, borderFill, 1)
+					}
+				}
+			}
+		}
+		pos := x0
+		if lbl < lbh && lbl == pos {
+			pos = lbh
+		}
+		if (!hasFill || solid) && sl < sh && sl == pos {
+			pos = sh
+		}
+		if rbl < rbh && rbl == pos {
+			pos = rbh
+		}
+		if pos >= x1 {
+			continue
+		}
+		for x := pos; x < x1; x++ {
+			if x >= lbl && x < lbh {
+				x = lbh - 1
+				continue
+			}
 			if x >= sl && x < sh {
 				if !hasFill || solid {
 					x = sh - 1 // past the run, which is done
 					continue
 				}
 				blend(row[4*x:4*x+4], pt.at(float32(x)+0.5, py), 1)
+				continue
+			}
+			if x >= rbl && x < rbh {
+				x = rbh - 1
 				continue
 			}
 			px := float32(x) + 0.5
@@ -1114,7 +1214,7 @@ func (r *renderer) fill(op *scene.Op) {
 				continue
 			}
 			ic := float32(0)
-			if !inner.r.Empty() {
+			if !innerEmpty {
 				ic = coverage(&inner, px, py)
 			}
 			bc := oc - ic
