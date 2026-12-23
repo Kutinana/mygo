@@ -83,8 +83,9 @@ type view struct {
 	rowsRepls            uint64
 	blocksStale          bool
 
-	lines  lineCache
-	shaped shapeCache
+	lines        lineCache
+	bracketLines bracketLineCache
+	shaped       shapeCache
 	// laidOut counts the lines laid out anew, for tests' budgets.
 	laidOut int
 	widths  charWidths
@@ -523,6 +524,7 @@ func (v *view) setBuffer(b *Buffer) {
 	v.text, v.version = b.snapshot()
 	v.hl = nil
 	v.lines.m = nil
+	v.bracketLines.reset()
 	v.measured.reset()
 	v.heights.setLines(v.text.LineCount())
 	v.heights.wraps.reset(v.text.LineCount(), v.wrap)
@@ -552,6 +554,7 @@ func (v *view) sync(moved func(cs []change)) bool {
 	// laid out, as moving the caret into view does between frames.
 	v.followHighlighter()
 	if !ok {
+		v.bracketLines.reset()
 		// Too far behind the buffer's log to follow its edits: the
 		// changes of the lines between the text it had and the text.
 		cs := changesBetween(old, text)
@@ -589,6 +592,7 @@ func (v *view) sync(moved func(cs []change)) bool {
 		v.moveBlocks(cs)
 		v.moveLineStyles(cs)
 		v.moveLines(cs)
+		v.moveBracketLines(cs)
 		if moved != nil {
 			moved(cs)
 		}
@@ -644,6 +648,71 @@ func (v *view) moveLines(cs []change) {
 	v.lines.m = moved
 }
 
+// moveBracketLines keeps cached per-line bracket summaries in step with
+// the changes of a version, dropping edited lines and shifting surviving
+// ones. Custom non-tokenHighlighter highlighters invalidate all entries
+// at or after the first edited line since their state cannot be verified
+// per line via stateOf.
+func (v *view) moveBracketLines(cs []change) {
+	m := v.bracketLines.m
+	if len(m) == 0 || len(cs) == 0 {
+		return
+	}
+	if _, isToken := v.hl.(*tokenHighlighter); v.hl != nil && !isToken {
+		first := cs[0].oldLine
+		for n := range m {
+			if n >= first {
+				v.bracketLines.delete(n)
+			}
+		}
+		return
+	}
+	shifts := false
+	for _, c := range cs {
+		if c.oldLine != c.newLine || c.oldEndLine != c.newEndLine {
+			shifts = true
+			break
+		}
+	}
+	if !shifts {
+		for _, c := range cs {
+			end := c.oldEndLine
+			if c.keepsEndLine {
+				end--
+			}
+			for line := c.oldLine; line <= end; line++ {
+				v.bracketLines.delete(line)
+			}
+		}
+		return
+	}
+	moved := make(map[int]lineBracketSummary, len(m))
+	bytes := 0
+	for n, e := range m {
+		to, keep := n, true
+		for _, c := range cs {
+			if n < c.oldLine {
+				break
+			}
+			if n <= c.oldEndLine {
+				if n == c.oldEndLine && c.keepsEndLine {
+					to = c.newEndLine
+				} else {
+					keep = false
+				}
+				break
+			}
+			to = n + (c.newEndLine - c.oldEndLine)
+		}
+		if keep {
+			moved[to] = e
+			bytes += summaryBytes(e.brackets)
+		}
+	}
+	v.bracketLines.m = moved
+	v.bracketLines.bytes = bytes
+}
+
 // settleLines puts the lines laid out that edits moved where they now
 // start, and drops any whose text is no longer theirs.
 func (v *view) settleLines() {
@@ -684,6 +753,7 @@ func (v *view) followHighlighter() Highlighter {
 		// go, and what was found of its brackets.
 		v.hl = hl
 		v.lines.m = nil
+		v.bracketLines.reset()
 		v.hlGen++
 		if v.styled {
 			// Its tokens may show in other faces, of other widths.
