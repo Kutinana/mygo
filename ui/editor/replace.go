@@ -63,29 +63,65 @@ const objectChar = "￼"
 func (ed *editor) setReplacements(rs []Replacement) {
 	v := &ed.view
 	n := v.text.Len()
-	in := v.replScratch[:0]
-	for _, r := range rs {
-		r.Start, r.End = max(0, min(r.Start, n)), max(0, min(r.End, n))
-		if r.End > r.Start {
-			in = append(in, r)
-		}
-	}
-	slices.SortStableFunc(in, func(a, b Replacement) int { return a.Start - b.Start })
-	out := in[:0]
-	for _, r := range in {
-		if k := len(out); k > 0 && r.Start < out[k-1].End {
-			continue
-		}
-		out = append(out, r)
-	}
-	clear(in[len(out):])
 	old, oldCross := v.repls, v.replCross
+
+	// Single-pass check for already clamped, non-empty, sorted,
+	// non-overlapping input, and layout equality with the current slice.
+	canonical := true
+	same := len(rs) == len(old)
+	sameMeta := same
+	prevEnd := 0
+	for i := range rs {
+		r := &rs[i]
+		if r.Start < prevEnd || r.Start >= r.End || r.End > n {
+			canonical = false
+			same = false
+			break
+		}
+		prevEnd = r.End
+		if same {
+			if !old[i].sameLayout(*r) {
+				same = false
+				sameMeta = false
+			} else if sameMeta && (r.Content != nil || old[i].Interactive != r.Interactive || old[i].Label != r.Label) {
+				sameMeta = false
+			}
+		}
+	}
+	if canonical && same {
+		if !sameMeta {
+			copy(v.repls, rs)
+		}
+		return
+	}
+
+	var out []Replacement
+	if canonical {
+		out = append(v.replScratch[:0], rs...)
+	} else {
+		in := v.replScratch[:0]
+		for _, r := range rs {
+			r.Start, r.End = max(0, min(r.Start, n)), max(0, min(r.End, n))
+			if r.End > r.Start {
+				in = append(in, r)
+			}
+		}
+		slices.SortStableFunc(in, func(a, b Replacement) int { return a.Start - b.Start })
+		out = in[:0]
+		for _, r := range in {
+			if k := len(out); k > 0 && r.Start < out[k-1].End {
+				continue
+			}
+			out = append(out, r)
+		}
+		clear(in[len(out):])
+	}
+
 	// A range the last ones held holds the same bytes, and crosses lines
 	// or not as it did.
 	cross := slices.Grow(v.crossScratch[:0], len(out))[:len(out)]
-	for k := range cross {
-		cross[k] = true
-	}
+	crossIdx := v.crossIdxScratch[:0]
+	contents := 0
 	// The lines of the replacements that are not in both, or not alike.
 	changed := false
 	for i, j := 0, 0; i < len(old) || j < len(out); {
@@ -97,6 +133,11 @@ func (ed *editor) setReplacements(rs []Replacement) {
 		case i >= len(old) || out[j].Start < old[i].Start:
 			changed = true
 			v.forgetLines(out[j].Start, out[j].End)
+			cross[j] = true
+			crossIdx = append(crossIdx, j)
+			if out[j].Content != nil {
+				contents++
+			}
 			j++
 		default:
 			if !old[i].sameLayout(out[j]) {
@@ -104,8 +145,16 @@ func (ed *editor) setReplacements(rs []Replacement) {
 				v.forgetLines(old[i].Start, old[i].End)
 				v.forgetLines(out[j].Start, out[j].End)
 			}
+			c := true
 			if old[i].End == out[j].End {
-				cross[j] = oldCross[i]
+				c = oldCross[i]
+			}
+			cross[j] = c
+			if c {
+				crossIdx = append(crossIdx, j)
+			}
+			if out[j].Content != nil {
+				contents++
 			}
 			i++
 			j++
@@ -115,9 +164,33 @@ func (ed *editor) setReplacements(rs []Replacement) {
 	clear(old)
 	v.repls, v.replScratch = out, old[:0]
 	v.replCross, v.crossScratch = cross, oldCross[:0]
+	v.replCrossIdx, v.crossIdxScratch = crossIdx, v.replCrossIdx[:0]
+	v.contents = contents
 	if changed {
 		v.replsChanged()
 	}
+}
+
+// spliceCrossIdx updates the sorted v.replCrossIdx slice after replacing
+// indices [lo, hi) with newLen items whose crossing indices are midCross.
+func (v *view) spliceCrossIdx(lo, hi, newLen int, midCross []int) {
+	old := v.replCrossIdx
+	shift := newLen - (hi - lo)
+	if len(old) == 0 && len(midCross) == 0 {
+		return
+	}
+	cLo := sort.SearchInts(old, lo)
+	cHi := cLo + sort.SearchInts(old[cLo:], hi)
+	if cLo == cHi && len(midCross) == 0 && shift == 0 {
+		return
+	}
+	dst := v.crossIdxScratch[:0]
+	dst = append(dst, old[:cLo]...)
+	dst = append(dst, midCross...)
+	for _, idx := range old[cHi:] {
+		dst = append(dst, idx+shift)
+	}
+	v.replCrossIdx, v.crossIdxScratch = dst, old[:0]
 }
 
 // forgetLines lays out again the lines holding bytes a to b, and measures
@@ -146,42 +219,158 @@ func (v *view) forgetLines(a, b int) {
 	v.replHiddenOK = false
 }
 
-// replsChanged notes that the replacements changed or moved.
+// replsChanged notes that replacement layout, content widgets, or line-hiding
+// state changed.
 func (v *view) replsChanged() {
 	v.replVersion++
 	v.replHiddenOK = false
-	v.contents = 0
-	for i := range v.repls {
-		if v.repls[i].Content != nil {
-			v.contents++
+}
+
+// mapOffsetAt maps off through cs using an advancing cursor ci (the first
+// index in cs with cs[ci].oldStart > off). It matches mapOffset(off, cs, b)
+// when called with monotonically non-decreasing offsets.
+func mapOffsetAt(off int, cs []change, ci int, b bias) (int, int) {
+	for ci < len(cs) && cs[ci].oldStart <= off {
+		ci++
+	}
+	if ci == 0 {
+		return off, ci
+	}
+	j := ci
+	if b == biasLeft {
+		for j > 1 && cs[j-2].oldStart == off {
+			j--
 		}
 	}
+	ch := cs[j-1]
+	if ch.loaded {
+		return ch.newStart, ci
+	}
+	switch {
+	case off > ch.oldEnd || off == ch.oldEnd && ch.oldEnd > ch.oldStart:
+		return off + ch.newEnd - ch.oldEnd, ci
+	case off == ch.oldStart && b == biasLeft:
+		return ch.newStart, ci
+	case off == ch.oldStart && ch.oldStart == ch.oldEnd:
+		return ch.newEnd, ci
+	case b == biasLeft:
+		return ch.newStart, ci
+	}
+	return ch.newEnd, ci
 }
 
 // moveRepls moves the replacements through changes of the text, as
 // selections move: the text inserted at their edges left out. Those whose
 // text was deleted go.
 func (v *view) moveRepls(cs []change) {
-	if len(v.repls) == 0 {
+	if len(v.repls) == 0 || len(cs) == 0 {
 		return
 	}
-	out := v.repls[:0]
-	c := 0
-	for i, r := range v.repls {
-		// Only a change reaching inside it changes the bytes it holds.
-		for c < len(cs) && cs[c].oldEnd <= r.Start {
-			c++
+	firstStart := cs[0].oldStart
+	last := cs[len(cs)-1]
+	lastEnd := last.oldEnd
+	delta := last.newEnd - lastEnd
+
+	// Skip all replacements strictly before the first change.
+	prefix := sort.Search(len(v.repls), func(i int) bool { return v.repls[i].End > firstStart })
+
+	outLen := prefix
+	ci, tc := 0, 0
+	var midCross []int
+	anyTouched := false
+	removed := 0
+	i := prefix
+	for ; i < len(v.repls); i++ {
+		r := v.repls[i]
+		if !last.loaded && r.Start >= lastEnd {
+			break
 		}
-		touched := c < len(cs) && cs[c].oldStart < r.End
-		r.Start, r.End = mapOffset(r.Start, cs, biasRight), mapOffset(r.End, cs, biasLeft)
+		// Only a change reaching inside it changes the bytes it holds.
+		for tc < len(cs) && cs[tc].oldEnd <= r.Start {
+			tc++
+		}
+		touched := tc < len(cs) && cs[tc].oldStart < r.End
+		if touched {
+			anyTouched = true
+		}
+		r.Start, ci = mapOffsetAt(r.Start, cs, ci, biasRight)
+		r.End, ci = mapOffsetAt(r.End, cs, ci, biasLeft)
 		if r.End > r.Start {
-			v.replCross[len(out)] = v.replCross[i] || touched
-			out = append(out, r)
+			cross := v.replCross[i] || touched
+			v.replCross[outLen] = cross
+			if cross {
+				midCross = append(midCross, outLen)
+			}
+			v.repls[outLen] = r
+			outLen++
+		} else {
+			removed++
+			if r.Content != nil {
+				v.contents--
+			}
 		}
 	}
-	clear(v.repls[len(out):])
-	v.repls, v.replCross = out, v.replCross[:len(out)]
-	v.replsChanged()
+	suffixStart := i
+
+	// Shift all replacements strictly after the last change by the net byte
+	// delta without re-evaluating replCross.
+	if suffixStart < len(v.repls) {
+		if removed > 0 {
+			for j := suffixStart; j < len(v.repls); j++ {
+				r := v.repls[j]
+				r.Start += delta
+				r.End += delta
+				v.repls[outLen] = r
+				v.replCross[outLen] = v.replCross[j]
+				outLen++
+			}
+		} else if delta != 0 {
+			for j := suffixStart; j < len(v.repls); j++ {
+				v.repls[j].Start += delta
+				v.repls[j].End += delta
+			}
+			outLen = len(v.repls)
+		} else {
+			outLen = len(v.repls)
+		}
+	}
+
+	if outLen < len(v.repls) {
+		clear(v.repls[outLen:])
+		v.repls, v.replCross = v.repls[:outLen], v.replCross[:outLen]
+	}
+
+	v.spliceCrossIdx(prefix, suffixStart, suffixStart-prefix-removed, midCross)
+
+	// Only invalidate line-hiding / block-row state if replacements were
+	// removed or touched, if line counts changed, or if a crossing
+	// replacement starts on an edited line (which can toggle whole-line hiding).
+	hidingChanged := removed > 0 || anyTouched
+	if !hidingChanged && len(v.replCrossIdx) > 0 {
+		lineCount := v.text.LineCount()
+		for j := range cs {
+			c := &cs[j]
+			if c.loaded || c.oldLine != c.oldEndLine || c.newLine != c.newEndLine {
+				hidingChanged = true
+				break
+			}
+			if c.newLine < 0 || c.newLine >= lineCount {
+				hidingChanged = true
+				break
+			}
+			ls, le := v.text.LineStart(c.newLine), v.text.LineEnd(c.newLine)
+			k := sort.Search(len(v.replCrossIdx), func(k int) bool {
+				return v.repls[v.replCrossIdx[k]].Start >= ls
+			})
+			if k < len(v.replCrossIdx) && v.repls[v.replCrossIdx[k]].Start <= le {
+				hidingChanged = true
+				break
+			}
+		}
+	}
+	if hidingChanged {
+		v.replsChanged()
+	}
 }
 
 // replsIn returns the replacements meeting the line from byte a to its
@@ -205,9 +394,12 @@ func (v *view) replacedLines() []lineSpan {
 	}
 	v.replHiddenOK = true
 	v.replHidden = v.replHidden[:0]
+	if len(v.replCrossIdx) == 0 {
+		return v.replHidden
+	}
 	t := &v.text
-	for i := range v.repls {
-		// Most stay within a line, known without looking in the text.
+	out := v.replCrossIdx[:0]
+	for _, i := range v.replCrossIdx {
 		if !v.replCross[i] {
 			continue
 		}
@@ -217,6 +409,7 @@ func (v *view) replacedLines() []lineSpan {
 			v.replCross[i] = false
 			continue
 		}
+		out = append(out, i)
 		first := a
 		if r.Start > t.LineStart(a) || r.shown() != "" {
 			first++
@@ -231,6 +424,7 @@ func (v *view) replacedLines() []lineSpan {
 		}
 		v.replHidden = append(v.replHidden, lineSpan{first, last})
 	}
+	v.replCrossIdx = out
 	return v.replHidden
 }
 

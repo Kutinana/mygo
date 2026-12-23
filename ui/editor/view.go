@@ -63,9 +63,10 @@ type view struct {
 	// replCross tells, by replacement, whether it may cross lines: true
 	// until replacedLines looks, and again once a change reaches inside
 	// it, so that an edit looks up the lines of those alone.
-	replCross, crossScratch []bool
-	replHidden              []lineSpan
-	replHiddenOK            bool
+	replCross, crossScratch       []bool
+	replCrossIdx, crossIdxScratch []int
+	replHidden                    []lineSpan
+	replHiddenOK                  bool
 	contents                int
 	// replVersion changes only when replacement layout or source changes.
 	replVersion uint64
@@ -538,11 +539,11 @@ func (v *view) sync(moved func(cs []change)) bool {
 	}
 	old := v.text
 	v.text, v.version = text, version
-	v.lines.m = nil
 	// The highlighter hears of the edits before a line of the text is
 	// laid out, as moving the caret into view does between frames.
 	v.followHighlighter()
 	if !ok {
+		v.lines.m = nil
 		// Too far behind the buffer's log to follow its edits: the
 		// changes of the lines between the text it had and the text.
 		cs := changesBetween(old, text)
@@ -573,6 +574,7 @@ func (v *view) sync(moved func(cs []change)) bool {
 			v.measured.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
 			v.wrapAt = min(v.wrapAt, c.newLine)
 		}
+		v.syncLines(cs)
 		for i := range v.inlays {
 			v.inlays[i].at = mapOffset(v.inlays[i].at, cs, biasRight)
 		}
@@ -583,12 +585,153 @@ func (v *view) sync(moved func(cs []change)) bool {
 			moved(cs)
 		}
 	}
+	if len(changes) > 1 && len(v.replCrossIdx) > 0 {
+		v.replsChanged()
+	}
 	v.settleBlocks()
 	v.settleLineStyles()
 	v.measured.trim(text.LineCount())
 	v.heights.setLines(text.LineCount())
 	v.heights.dirty = true
 	return true
+}
+
+// syncLines preserves cached line layouts unaffected by cs, updating the
+// line numbers and byte offsets of lines that shifted and dropping lines
+// whose text or replacements were touched.
+func (v *view) syncLines(cs []change) {
+	if len(v.lines.m) == 0 || len(cs) == 0 {
+		return
+	}
+	sameLines := true
+	for i := range cs {
+		c := &cs[i]
+		if c.loaded {
+			v.lines.m = nil
+			return
+		}
+		if c.oldLine != c.oldEndLine || c.newLine != c.newEndLine {
+			sameLines = false
+		}
+	}
+	firstOldLine, lastOldLine := cs[0].oldLine, cs[len(cs)-1].oldEndLine
+	firstOldStart, lastOldEnd := cs[0].oldStart, cs[len(cs)-1].oldEnd
+	lastByteDelta := cs[len(cs)-1].newEnd - lastOldEnd
+	hasHL := v.hl != nil
+
+	repsOverlap := func(reps []Replacement) bool {
+		for i := range reps {
+			r := &reps[i]
+			if r.End <= firstOldStart || r.Start >= lastOldEnd {
+				continue
+			}
+			for j := range cs {
+				if r.Start < cs[j].oldEnd && r.End > cs[j].oldStart {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if sameLines {
+		for k, l := range v.lines.m {
+			if v.lines.frame-l.used > 1 {
+				delete(v.lines.m, k)
+				continue
+			}
+			switch {
+			case k < firstOldLine:
+				if len(l.reps) > 0 && repsOverlap(l.reps) {
+					delete(v.lines.m, k)
+					continue
+				}
+				if hasHL {
+					l.exact = false
+				}
+			case k > lastOldLine:
+				if len(l.reps) > 0 && repsOverlap(l.reps) {
+					delete(v.lines.m, k)
+					continue
+				}
+				if lastByteDelta != 0 {
+					l.start += lastByteDelta
+					for i := range l.reps {
+						l.reps[i].Start += lastByteDelta
+						l.reps[i].End += lastByteDelta
+					}
+				}
+				if hasHL {
+					l.exact = false
+				}
+			default:
+				hit, byteDelta := false, 0
+				for i := range cs {
+					c := &cs[i]
+					if k < c.oldLine {
+						break
+					}
+					if k <= c.oldEndLine && !(k == c.oldEndLine && c.keepsEndLine) {
+						hit = true
+						break
+					}
+					byteDelta = c.newEnd - c.oldEnd
+				}
+				if hit || len(l.reps) > 0 && repsOverlap(l.reps) {
+					delete(v.lines.m, k)
+					continue
+				}
+				if byteDelta != 0 {
+					l.start += byteDelta
+					for i := range l.reps {
+						l.reps[i].Start += byteDelta
+						l.reps[i].End += byteDelta
+					}
+				}
+				if hasHL {
+					l.exact = false
+				}
+			}
+		}
+		return
+	}
+
+	next := make(map[int]*lineLayout, len(v.lines.m))
+	for k, l := range v.lines.m {
+		if v.lines.frame-l.used > 1 {
+			continue
+		}
+		hit, lineDelta, byteDelta := false, 0, 0
+		for i := range cs {
+			c := &cs[i]
+			if k < c.oldLine {
+				break
+			}
+			if k <= c.oldEndLine && !(k == c.oldEndLine && c.keepsEndLine) {
+				hit = true
+				break
+			}
+			lineDelta = c.newEndLine - c.oldEndLine
+			byteDelta = c.newEnd - c.oldEnd
+		}
+		if hit || len(l.reps) > 0 && repsOverlap(l.reps) {
+			continue
+		}
+		newK := k + lineDelta
+		l.n = newK
+		if byteDelta != 0 {
+			l.start += byteDelta
+			for i := range l.reps {
+				l.reps[i].Start += byteDelta
+				l.reps[i].End += byteDelta
+			}
+		}
+		if hasHL {
+			l.exact = false
+		}
+		next[newK] = l
+	}
+	v.lines.m = next
 }
 
 // advanceSyntax has the buffer's highlighter work toward the tokens of
