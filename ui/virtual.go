@@ -1215,7 +1215,7 @@ func (v *virtual[T, K]) layout(full bool) {
 	// A container as high as its rows lays out again when they change
 	// height: measured within the room it had, as a flex container
 	// measures it before it measures it at the height it gives it.
-	if v.content != before && n.hpass != 0 {
+	if v.content != before && hpassValid(n.hpass) {
 		_, t, _, b := st.edges()
 		// Only where its box may change: one taller than it was and is
 		// both times, shrunk to the room it has, stays as it is.

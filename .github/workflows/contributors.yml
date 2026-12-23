@@ -2,12 +2,10 @@ name: Contributors
 
 # The history the website's /contributors page draws: scripts/contributors.ts
 # writes it from main's whole history, and this publishes it on the
-# contributors branch, which the page fetches. Every day, and by hand. The
+# contributors branch, which the page fetches. Run it on demand. The
 # branch holds one commit, replaced each time, so that a file rewritten
 # daily doesn't pile up in the repository.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:

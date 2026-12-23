@@ -740,7 +740,8 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 		return false
 	}
 	cn := e.n(c)
-	if !cn.laid || cn.dirty&dirtyLayout != 0 || cn.dirty&(dirtyLayout<<16) == 0 || cn.flags&(flagHidden|flagExiting|flagMoving|flagEntering|flagCollapsing) != 0 {
+	deferredChild := cn.deferred && cn.hpass == hpassStale
+	if !cn.laid || (cn.dirty&dirtyLayout != 0 && !deferredChild) || cn.dirty&(dirtyLayout<<16) == 0 || cn.flags&(flagHidden|flagExiting|flagMoving|flagEntering|flagCollapsing) != 0 {
 		return false
 	}
 	cs := e.style(c)
@@ -749,8 +750,24 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 	}
 	arrangedChild := false
 	chainCleared := false
+	childClip, childClipped := e.layClip, e.layClipped
+	if n.flags&(flagPosed|flagMoving) != 0 {
+		childClipped = false
+	} else if sx, sy := s.scrolls(); sx || sy {
+		vc := s.clipTo(Rect{0, 0, w, h})
+		if childClipped {
+			vc = childClip.Intersect(vc)
+		}
+		if x := e.ext[id]; x != nil {
+			vc.X += x.scrollX
+			vc.Y += x.scrollY
+		}
+		childClip, childClipped = vc, true
+	} else if s.clips() && childClipped {
+		childClip = childClip.Intersect(s.clipTo(Rect{0, 0, w, h}))
+	}
 	if cs.outOfFlow() {
-		if cs.Attach != 0 {
+		if deferredChild || cs.Attach != 0 {
 			return false
 		}
 		bt, br, bb, bl := s.borders()
@@ -821,12 +838,26 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 			chainCleared = true
 			outer := e.arranging
 			e.arranging = id
-			if e.tryFastArrange(c, cn.w, cn.h, true, depth+1) {
+			const deferMargin = 128
+			offClip := childClipped &&
+				(cn.x+cn.w <= childClip.X-deferMargin || cn.x >= childClip.X+childClip.W+deferMargin ||
+					cn.y+cn.h <= childClip.Y-deferMargin || cn.y >= childClip.Y+childClip.H+deferMargin) &&
+				e.canDefer(c)
+			if !offClip {
+				prevClip, prevClipped := e.layClip, e.layClipped
+				if childClipped {
+					e.layClip, e.layClipped = Rect{childClip.X - cn.x, childClip.Y - cn.y, childClip.W, childClip.H}, true
+				} else {
+					e.layClipped = false
+				}
+				arrangedChild = e.tryFastArrange(c, cn.w, cn.h, true, depth+1)
+				e.layClip, e.layClipped = prevClip, prevClipped
+			}
+			if arrangedChild {
 				e.arranging = outer
-				arrangedChild = true
 			} else {
 				cn = e.n(c)
-				sameH := !mainFixed && cn.hpass != 0 && cn.hpass != e.pass && cn.hw == cn.w
+				sameH := !mainFixed && cn.hpass == hpassStale && cn.hw == cn.w
 				if sameH {
 					oldH := cn.hh
 					if newH := e.naturalHeight(c, cs, cn.w, ch); newH != oldH {
@@ -853,22 +884,29 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 			delete(e.altHeight, id)
 		}
 	}
-	if !needSameHeight || n.hw != w {
-		if n.hpass != e.pass {
-			n.hpass = 0
+	if needSameHeight && n.hw == w {
+		if n.hpass == hpassStale {
+			n.hpass = e.pass
 		}
+	} else if n.hpass != e.pass {
+		n.hpass = 0
 	}
-	if !arrangedChild {
+	if !arrangedChild && (childClipped || !deferredChild) {
 		cn = e.n(c)
 		outer := e.arranging
-		wasClip := e.layClipped
+		prevClip, prevClipped := e.layClip, e.layClipped
 		prevWI, prevHI := e.layWIndep, e.layHIndep
 		e.arranging = id
-		e.layClipped = false
 		e.layWIndep, e.layHIndep = cn.tight, cn.tight
-		e.arrange(c, cn.w, cn.h)
+		if childClipped {
+			e.layClip, e.layClipped = childClip, true
+			e.arrangeClipped(c, cn.x, cn.y, cn.w, cn.h)
+		} else {
+			e.layClipped = false
+			e.arrange(c, cn.w, cn.h)
+		}
 		e.layWIndep, e.layHIndep = prevWI, prevHI
-		e.layClipped = wasClip
+		e.layClip, e.layClipped = prevClip, prevClipped
 		e.arranging = outer
 	}
 	if e.n(c).flags&flagOverflows != 0 {

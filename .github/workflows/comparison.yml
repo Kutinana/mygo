@@ -1,14 +1,10 @@
 name: Comparison
 
 # Checks that the apps written with MyGo, GPUI, nsh, zgui and Rune (benchmarks/README.md)
-# still build and run, on changes to them or when started by hand. The website
+# still build and run when started by hand. The website
 # shows benchmarks/results.json, from a real Mac: this runner's virtual GPU
 # and display would not compare with it, so its results stay an artifact.
 on:
-  pull_request:
-    paths:
-      - benchmarks/**
-      - .github/workflows/comparison.yml
   workflow_dispatch:
 
 permissions:

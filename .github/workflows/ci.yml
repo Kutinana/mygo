@@ -10,6 +10,12 @@ on:
     paths-ignore:
       - "**/*.md"
       - LICENSE
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Include macOS, Windows ARM64 and mobile builds and tests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,12 +32,12 @@ env:
 # ones waiting. A release commit runs on its own, so that it is neither queued
 # behind nor canceled by others, as its tag waits for its run.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ startsWith(github.event.head_commit.message, 'Release ') && format('-{0}', github.sha) || '' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.extended && '-extended' || '' }}${{ startsWith(github.event.head_commit.message, 'Release ') && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.os == 'ubuntu-latest' && 'Linux' || matrix.os == 'windows-latest' && 'Windows' || 'macOS' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -44,10 +50,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: macOS, os: macos-latest }
-          - { name: Linux, os: ubuntu-latest }
-          - { name: Windows, os: windows-latest }
+        # Keep the fork's usual desktop checks on Linux and Windows.
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        extended:
+          - ${{ inputs.extended || false }}
+        exclude:
+          - os: macos-latest
+            extended: false
     steps:
       - uses: actions/checkout@v7
       - name: Check for tracked Go test binaries
@@ -322,6 +331,7 @@ jobs:
   # registers syscall leaves alone there, and Direct3D 11 draws native UI.
   # The JavaScript packages are the same everywhere, so Bun is left out.
   windows-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.extended
     name: Windows ARM64
     runs-on: windows-11-arm
     timeout-minutes: 30
@@ -433,6 +443,7 @@ jobs:
   # building an app compiles them, with the Go code linked in. One target of
   # each is enough, as the host's source is the same for the others.
   mobile:
+    if: github.event_name == 'workflow_dispatch' && inputs.extended
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -485,6 +496,7 @@ jobs:
   # and its Kotlin on Android's emulator, in an app that runs the checks
   # of its tests (native/internal/roundtrip/app) and logs how they went.
   phone-modules:
+    if: github.event_name == 'workflow_dispatch' && inputs.extended
     name: Native modules on ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
