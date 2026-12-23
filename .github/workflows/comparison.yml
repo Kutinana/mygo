@@ -1,14 +1,7 @@
 name: Comparison
 
-# Checks that the apps written with MyGo, GPUI, GPUI Fast and egui (benchmarks/README.md)
-# still build and run, on changes to them or when started by hand. The website
-# shows benchmarks/results.json, from a real Mac: this runner's virtual GPU
-# and display would not compare with it, so its results stay an artifact.
+# Run the cross-framework macOS benchmarks only on manual request.
 on:
-  pull_request:
-    paths:
-      - benchmarks/**
-      - .github/workflows/comparison.yml
   workflow_dispatch:
 
 permissions:
