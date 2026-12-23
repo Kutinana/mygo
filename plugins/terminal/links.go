@@ -9,7 +9,8 @@ import (
 )
 
 // urlPattern finds the URLs programs print as text, which a Command+click
-// opens as it does hyperlinks. A URL sends what is not ASCII encoded, so it
+// opens as it does hyperlinks (with view enforcing ui.SafeToOpen on the
+// default system fallback). A URL sends what is not ASCII encoded, so it
 // ends at the first such character: the CJK text or full-width punctuation
 // that often follows one without a space.
 var urlPattern = regexp.MustCompile(`(?:(?:https?|ftp|file)://|mailto:)[^\s"'<>` + "`" + `\x00-\x1f\x7f-\x{10ffff}]+`)

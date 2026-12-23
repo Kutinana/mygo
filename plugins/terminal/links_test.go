@@ -6,19 +6,23 @@ import (
 )
 
 func TestURLAt(t *testing.T) {
-	row := "see https://example.com/a_(b)?q=1. and (http://x.org/y), mailto:me@x.org!"
+	row := "see https://example.com/a_(b)?q=1. and (http://x.org/y), mailto:me@x.org! file:///tmp/notes.txt ftp://example.org/readme.txt"
 	text := []rune(row)
 	cols := make([]int, len(text))
 	for i := range cols {
 		cols[i] = i
 	}
 	for col, want := range map[int]string{
-		0:  "",
-		4:  "https://example.com/a_(b)?q=1",
-		20: "https://example.com/a_(b)?q=1",
-		33: "", // the period after it
-		40: "http://x.org/y",
-		58: "mailto:me@x.org",
+		0:   "",
+		4:   "https://example.com/a_(b)?q=1",
+		20:  "https://example.com/a_(b)?q=1",
+		33:  "", // the period after it
+		40:  "http://x.org/y",
+		58:  "mailto:me@x.org",
+		74:  "file:///tmp/notes.txt",        // file:// scheme
+		90:  "file:///tmp/notes.txt",        // file:// filename
+		96:  "ftp://example.org/readme.txt", // ftp:// scheme
+		118: "ftp://example.org/readme.txt", // ftp:// filename
 	} {
 		if got, _, _ := urlAt(text, cols, col); got != want {
 			t.Errorf("urlAt(%d) = %q, want %q", col, got, want)
@@ -107,13 +111,26 @@ func TestPathAtSpan(t *testing.T) {
 }
 
 func TestURLAtSpan(t *testing.T) {
-	text := []rune("go to https://x.org/a. now")
-	cols := make([]int, len(text))
-	for i := range cols {
-		cols[i] = i
-	}
-	if url, x0, x1 := urlAt(text, cols, 10); url != "https://x.org/a" || x0 != 6 || x1 != 21 {
-		t.Errorf("urlAt = %q %d..%d, want https://x.org/a 6..21", url, x0, x1)
+	for _, c := range []struct {
+		row  string
+		want string
+	}{
+		{"go to https://x.org/a. now", "https://x.org/a"},
+		{"open file:///tmp/notes.txt now", "file:///tmp/notes.txt"},
+		{"fetch ftp://example.org/readme.txt.", "ftp://example.org/readme.txt"},
+	} {
+		text := []rune(c.row)
+		cols := make([]int, len(text))
+		for i := range cols {
+			cols[i] = i
+		}
+		start := len([]rune(c.row[:strings.Index(c.row, c.want)]))
+		end := start + len([]rune(c.want))
+		for _, col := range []int{start, start + 1, end - 1} {
+			if url, x0, x1 := urlAt(text, cols, col); url != c.want || x0 != start || x1 != end {
+				t.Errorf("urlAt(%q, %d) = %q %d..%d, want %q %d..%d", c.row, col, url, x0, x1, c.want, start, end)
+			}
+		}
 	}
 }
 

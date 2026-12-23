@@ -254,7 +254,8 @@ type Options struct {
 	// included; a relative one is the program's, as of Dir. It runs on
 	// the main thread and reports whether it opened the link; a hyperlink
 	// or a URL it leaves, or every one when it is nil, opens with the
-	// system (Context.OpenURL), and a path it leaves does nothing.
+	// system (Context.OpenURL) only when ui.SafeToOpen accepts it, and a
+	// path it leaves does nothing.
 	OpenLink func(link string) bool
 	// OnPaste sees a paste of the clipboard (ActionPaste's keys, a Paste
 	// menu item, a secondary click with RightClickPaste) before the

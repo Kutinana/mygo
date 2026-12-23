@@ -136,6 +136,8 @@ The terminal does what terminal apps do:
 - **Links**: Command+click (Control+click elsewhere) opens a hyperlink a
   program printed (OSC 8), or a URL printed as text, even while a program
   takes the mouse; the pointer is a hand over them while Command is held.
+  Without `OpenLink`, only links accepted by `ui.SafeToOpen` (`http`,
+  `https`, and `mailto`) are interactive and open with the system.
 - The terminal comes before the app's shortcuts: a key goes to `OnKey`,
   the keybinds and the program, and only the keys they leave go on to the
   window's shortcuts (`ui.Shortcut`). Command keys on macOS other than
@@ -318,8 +320,11 @@ term, err := terminal.New(terminal.Options{
   no space around it), the place in the file as `path:line:col` however
   it was printed, and without the quotes: a relative path is the
   program's, as of `Dir`. It reports whether it opened the
-  link; a hyperlink or a URL it leaves opens with the system, as every one
-  does without `OpenLink`. An app opens a remote shell's paths in a
+  link; a hyperlink or a URL it leaves opens with the system
+  (`Context.OpenURL`) only when `ui.SafeToOpen` accepts it (`http`,
+  `https`, and `mailto`), as safe ones do without `OpenLink`, while
+  other links stay non-interactive without `OpenLink` and paths it leaves
+  do nothing. An app opens a remote shell's paths in a
   preview of its own this way, rather than the system opening them
   locally.
 - `OnPaste` sees a paste of the clipboard, by the keys, a Paste menu item
