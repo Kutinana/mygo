@@ -112,6 +112,15 @@ type node struct {
 // dirtyKidMany marks a node with more than one child needing layout.
 const dirtyKidMany = ^nodeID(0)
 
+// hpassStale marks a node whose cached height is invalidated by a dirty
+// descendant while preserving its prior (hw, hh) baseline for tryFastArrange.
+const hpassStale = ^uint32(0)
+
+// hpassValid reports whether p is a valid cached height pass (neither 0 nor stale).
+func hpassValid(p uint32) bool {
+	return p != 0 && p != hpassStale
+}
+
 // Flags of a node.
 const (
 	flagFocusable uint16 = 1 << iota
@@ -811,8 +820,12 @@ func (e *engine) mark(id nodeID, bits uint32) {
 			continue
 		}
 		if lay != 0 {
-			if pn.ipass != 0 || pn.hpass != 0 {
-				pn.ipass, pn.hpass, pn.hConst = 0, 0, false
+			if pn.ipass != 0 || hpassValid(pn.hpass) {
+				pn.ipass = 0
+				if hpassValid(pn.hpass) {
+					pn.hpass = hpassStale
+				}
+				pn.hConst = false
 				if e.altHeight != nil {
 					delete(e.altHeight, p)
 				}
@@ -830,10 +843,14 @@ func (e *engine) mark(id nodeID, bits uint32) {
 			if lay != 0 {
 				for q := pn.parent; q != 0; q = e.nodes[q].parent {
 					qn := &e.nodes[q]
-					if qn.ipass == 0 && qn.hpass == 0 {
+					if qn.ipass == 0 && !hpassValid(qn.hpass) {
 						break
 					}
-					qn.ipass, qn.hpass, qn.hConst = 0, 0, false
+					qn.ipass = 0
+					if hpassValid(qn.hpass) {
+						qn.hpass = hpassStale
+					}
+					qn.hConst = false
 					if e.altHeight != nil {
 						delete(e.altHeight, q)
 					}
