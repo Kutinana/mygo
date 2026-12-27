@@ -74,6 +74,7 @@ type accessProps struct {
 	// has says which of the fields below were given.
 	has                 uint16
 	value               string
+	placeholder         string
 	min, max, now, step float64
 	level               int
 	current             AccessCurrent
@@ -89,6 +90,7 @@ type accessProps struct {
 // What an accessProps gives.
 const (
 	propValue uint16 = 1 << iota
+	propPlaceholder
 	propRange
 	propStep
 	propLevel
@@ -107,6 +109,9 @@ func (a *accessProps) describe(n *platform.AccessNode) {
 	n.States = n.States&^a.set | a.on
 	if a.has&propValue != 0 {
 		n.Value = a.value
+	}
+	if a.has&propPlaceholder != 0 {
+		n.Placeholder = a.placeholder
 	}
 	if a.has&propRange != 0 {
 		n.Min, n.Max, n.Now = a.min, a.max, a.now
@@ -164,10 +169,10 @@ func (a *accessProps) cursor() style.CursorShape {
 // propsOf returns the accessProps of id, made on first use.
 func (e *engine) propsOf(id nodeID) *accessProps {
 	x := e.x(id)
-	a, _ := x.props.(*accessProps)
+	a, _ := x.acc.props.(*accessProps)
 	if a == nil {
 		a = &accessProps{}
-		x.props = a
+		x.accOf().props = a
 	}
 	return a
 }
@@ -235,7 +240,10 @@ func (el Element) Busy[V BoolValue](v V) Element {
 			el.state(platform.AccessBusy, on)
 			if on {
 				// The pointer finds it, to show its cursor.
-				e.n(id).flags |= flagHovers
+				if e.n(id).flags&flagHovers == 0 {
+					e.n(id).flags |= flagHovers
+					e.hitDirty = true
+				}
 			}
 			if e.within(e.hovered, id) {
 				e.updateCursor()
@@ -267,6 +275,31 @@ func (el Element) Multiselectable[V BoolValue](v V) Element {
 // it itself.
 func (el Element) Multiline(on bool) Element {
 	return el.state(platform.AccessMultiline, on)
+}
+
+// Placeholder tells assistive technology what an empty text field of your
+// own shows, one with a TextInputClient or RoleTextField, as ARIA's
+// aria-placeholder: the field draws it itself. It takes a string, or a
+// function, signal or memo giving one, which it follows. On MyGo's own
+// fields, as a TextInput or a TokenField, it shows in the field, as their
+// own Placeholder does. The last call says what shows, as Label's does.
+func (el Element) Placeholder[V StringValue](v V) Element {
+	id := el.node()
+	if id == 0 {
+		return el
+	}
+	x := el.c.e.x(id)
+	set := x.acc.setPlaceholder
+	if ed, ok := x.widget.(*textEdit); ok {
+		set = ed.setPlaceholder
+	}
+	if set == nil {
+		set = func(s string) {
+			el.prop(func(a *accessProps) { a.placeholder, a.has = s, a.has|propPlaceholder })
+		}
+	}
+	bindLastPlaceholder(el, v, set)
+	return el
 }
 
 // Orientation tells assistive technology which way the element runs, as
@@ -319,6 +352,11 @@ func (el Element) Value[V StringValue](v V) Element {
 //	ui.Box().Style(gauge).Draw(drawGauge).Role(ui.RoleMeter).Label("Battery").Range(0, 100, level)
 func (el Element) Range[V FloatValue](lo, hi float64, now V) Element {
 	if id := el.node(); id != 0 {
+		// Replacing a widget's reported range changes its units, so its own
+		// absolute setter no longer matches what assistive technology sends.
+		if x := el.c.e.ext[id]; x != nil {
+			x.acc.setRange = nil
+		}
 		bindFloat(now, func(v float64) {
 			if el.node() != 0 {
 				el.prop(func(a *accessProps) { a.min, a.max, a.now, a.has = lo, hi, v, a.has|propRange })

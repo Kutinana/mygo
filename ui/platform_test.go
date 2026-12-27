@@ -62,6 +62,53 @@ func TestDragRegionAt(t *testing.T) {
 	}
 }
 
+// SurfaceScrollsAt tells a native sheet host whether a vertical drag at p
+// belongs to a scrollable or vertically draggable element of the content.
+func TestSurfaceScrollsAt(t *testing.T) {
+	refreshing := NewSignal(false)
+	var list Element
+	tt := NewTester(func() {
+		Column().Style(style.Width(300), style.Height(400)).Children(func() {
+			Box().Style(style.Width(300), style.Height(60), style.NoShrink(true))
+			list = ScrollView().Style(style.Width(300), style.Height(140), style.NoShrink(true)).Children(func() {
+				Box().Style(style.Width(300), style.Height(600), style.NoShrink(true))
+			})
+			ScrollView().Style(style.Width(300), style.Height(100), style.NoShrink(true)).
+				PullToRefresh(refreshing, func() {}).Children(func() {
+				Box().Style(style.Width(300), style.Height(400), style.NoShrink(true))
+			})
+			Box().Style(style.Width(300), style.Height(100), style.NoShrink(true)).
+				DragAxis(style.Vertical).OnPointer(func(PointerEvent) {})
+		})
+	}, 300, 400)
+
+	// Plain non-scrollable header: sheet drags in either direction.
+	if tt.SurfaceScrollsAt(Point{150, 30}, 20) || tt.SurfaceScrollsAt(Point{150, 30}, -20) {
+		t.Error("non-scrollable header claimed vertical drag")
+	}
+	// ScrollView at its top: dragging up scrolls content, dragging down lets sheet dismiss.
+	if !tt.SurfaceScrollsAt(Point{150, 120}, -20) {
+		t.Error("ScrollView at top did not claim upward drag")
+	}
+	if tt.SurfaceScrollsAt(Point{150, 120}, 20) {
+		t.Error("ScrollView at top claimed downward drag")
+	}
+	// Scroll the list down; now dragging down also scrolls the list back up.
+	list.ScrollTo(0, 80)
+	tt.Frame()
+	if !tt.SurfaceScrollsAt(Point{150, 120}, 20) {
+		t.Error("scrolled ScrollView did not claim downward drag")
+	}
+	// PullToRefresh list at top claims downward drag.
+	if !tt.SurfaceScrollsAt(Point{150, 240}, 20) {
+		t.Error("PullToRefresh ScrollView did not claim downward drag")
+	}
+	// Explicit vertical draggable claims both directions.
+	if !tt.SurfaceScrollsAt(Point{150, 350}, 20) || !tt.SurfaceScrollsAt(Point{150, 350}, -20) {
+		t.Error("vertical draggable did not claim vertical drag")
+	}
+}
+
 // A DragWindow handle's double click goes to the window, which maximizes,
 // unless the view takes it with OnWindowDoubleClick; a single press still
 // moves the window either way.
@@ -86,6 +133,22 @@ func TestWindowDoubleClick(t *testing.T) {
 		if doubles != want || tt.TitleBarDoubleClicks() != wantWindow || tt.WindowDrags() != 1 {
 			t.Errorf("takes=%v: the view saw %d double clicks, the window %d, moves %d", takes, doubles, tt.TitleBarDoubleClicks(), tt.WindowDrags())
 		}
+	}
+}
+
+func TestWindowDragKeepsFocus(t *testing.T) {
+	tt := NewTester(func() {
+		Column().Children(func() {
+			Box().Style(style.Width(200), style.Height(30)).DragWindow()
+			TextInput(NewSignal("")).Label("Command").Focus()
+		})
+	}, 200, 100)
+	t.Cleanup(tt.Close)
+	tt.SetFocused(false)
+	tt.SetFocused(true)
+	tt.ClickAt(Point{X: 50, Y: 15})
+	if tt.WindowDrags() != 1 || !tt.Focused("Command") {
+		t.Fatal("title-bar press should start a window drag and keep input focus")
 	}
 }
 
@@ -507,5 +570,19 @@ func TestDragInScrollsNearEdges(t *testing.T) {
 	}
 	if tt.FrameRequested() {
 		t.Error("a frame is asked for once the drop ended the drag")
+	}
+}
+
+func TestNativeGlassUpdatesPlacement(t *testing.T) {
+	var el Element
+	tt := newTesterWith(func(h *testHost) { h.plat.glass = true }, func() {
+		el = Box().Style(style.Width(80), style.Height(40)).NativeGlass(NativeGlassSpec{})
+	}, 160, 100)
+	defer tt.Close()
+	el.NativeGlass(NativeGlassSpec{Style: 1, Tint: style.RGB(42, 20, 10)})
+	tt.Frame()
+	g := tt.h.plat.glassPlaced
+	if len(g) != 1 || g[0].Style != 1 || g[0].Tint == nil || g[0].Tint.R != 42 {
+		t.Fatalf("glass placements: %+v", g)
 	}
 }

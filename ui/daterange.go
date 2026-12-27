@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/i18n"
+	"github.com/egoist/mygo/internal/civil"
 	"github.com/egoist/mygo/style"
 )
 
@@ -61,9 +62,9 @@ func rangeLooks() *rangeLook {
 			arrows: style.Of(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Direction(style.Horizontal), style.Justify(style.SpaceBetween)),
 			slot:   style.Of(style.Width(32), style.Height(28), style.NoShrink(true)),
 			cell:   style.Of(style.Width(32), style.Height(28)),
-			hover: style.Of(style.Width(32), style.Height(28), style.Radius(6),
+			hover: style.Of(style.Width(32), style.Height(28), themedRadius(6),
 				style.Hover(style.Background(style.Palette.SurfaceHover))),
-			mark: style.Of(style.Width(32), style.Height(28), style.Radius(6), style.Align(style.Center), style.Justify(style.Center)),
+			mark: style.Of(style.Width(32), style.Height(28), themedRadius(6), style.Align(style.Center), style.Justify(style.Center)),
 		}
 	})
 }
@@ -102,7 +103,7 @@ const noDay = -1 << 62
 //	ui.RangeCalendar(stay).Months(2).Label("Stay")
 func RangeCalendar(r *Signal[DateRange]) *RangeCalendarElement {
 	c := cur()
-	rc := &rangeCal{months: NewSignal(1)}
+	rc := &rangeCal{months: NewSignal(1).OwnedWrite()} // Months sets it in the view
 	el := rangeCalendarView(c, r, rc)
 	rc.changed = func() { c.e.userChanged(el.id) }
 	return &RangeCalendarElement{Element: el, rc: rc}
@@ -268,7 +269,7 @@ func rangeCalendarView(c *Context, r *Signal[DateRange], rc *rangeCal) Element {
 						if n == s[1] || col == 6 || dayOf(n+1).Day() == 1 {
 							r1 = 6
 						}
-						readChanges(&e.dirSig)
+						e.readDirection(id)
 						if e.rtlAt(id) {
 							r0, r1 = r1, r0
 						}
@@ -330,7 +331,7 @@ func rangeCalendarView(c *Context, r *Signal[DateRange], rc *rangeCal) Element {
 func rangeEnd(old time.Time, n int64) time.Time {
 	if old.IsZero() {
 		y, m, d := dayOf(n).Date()
-		return time.Date(y, m, d, 0, 0, 0, 0, time.Local)
+		return civil.Time(y, m, d, 0, 0, 0, 0, time.Local)
 	}
 	return withDay(old, dayOf(n))
 }
@@ -365,7 +366,9 @@ func DateRangeInput(r *Signal[DateRange]) Element {
 			v = ""
 		}
 		if e.n(id).flags&flagRemoved == 0 {
-			e.x(id).value = v
+			if x := e.x(id); v != "" || x.acc != &emptyAcc {
+				x.accOf().value = v
+			}
 			e.mark(id, dirtyAccess)
 		}
 	})

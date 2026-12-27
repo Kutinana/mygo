@@ -64,7 +64,10 @@ type sideView interface {
 
 func (v *virtual[T, K]) sideView() (float32, bool) { return v.w, v.e.rtlAt(v.id) }
 
-func (v *virtual[T, K]) sideMoved() { v.e.mark(v.id, dirtyWindow|dirtyPaint|dirtyAccess) }
+func (v *virtual[T, K]) sideMoved() {
+	v.e.flashBars(v.id)
+	v.e.mark(v.id, dirtyWindow|dirtyPaint|dirtyAccess)
+}
 
 func (s *sideScroll) scrollBy(v sideView, dx float32) bool { return s.by(v, dx) }
 
@@ -83,8 +86,8 @@ func (s *sideScroll) follow(e *engine, w float32, rtl bool) {
 		}
 		s.with[k] = el
 		k++
-		if x := e.x(id); x.scrollX != shift {
-			x.scrollX = shift
+		if x := e.x(id); x.scroll.scrollX != shift {
+			x.scrollOf().scrollX = shift
 			e.mark(id, dirtyPaint|dirtyAccess)
 		}
 	}
@@ -301,7 +304,7 @@ func (l *ListElement[T, K]) KeepFocus() *ListElement[T, K] {
 // SelectionTextColor says otherwise. Set it before the list shows.
 func (l *ListElement[T, K]) SelectionColor(c style.Color) *ListElement[T, K] {
 	l.selBg = c
-	l.setRowStyle(l.rowStyle)
+	l.setRowStyle()
 	return l
 }
 
@@ -311,7 +314,7 @@ func (l *ListElement[T, K]) SelectionColor(c style.Color) *ListElement[T, K] {
 // Set it before the list shows.
 func (l *ListElement[T, K]) SelectionTextColor(c style.Color) *ListElement[T, K] {
 	l.selText = c
-	l.setRowStyle(l.rowStyle)
+	l.setRowStyle()
 	return l
 }
 

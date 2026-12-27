@@ -24,6 +24,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -69,8 +70,22 @@ func File(filename string, source []byte) (Result, error) {
 // Files migrates files, sharing what the files of a package declare: the
 // functions and methods taking a *ui.Context, whose callers drop it.
 func Files(sources map[string][]byte) (map[string]Result, error) {
+	return ModuleFiles(sources, "", "")
+}
+
+// ModuleFiles also knows the exported components of packages in sources
+// by their import paths. root is the directory of the module's go.mod.
+func ModuleFiles(sources map[string][]byte, root, module string) (map[string]Result, error) {
+	if root != "" && module != "" {
+		var err error
+		root, err = filepath.Abs(root)
+		if err != nil {
+			return nil, err
+		}
+	}
 	fs := token.NewFileSet()
 	files := map[string]*ast.File{}
+	components := map[string]*packageFacts{}
 	var names []string
 	for name := range sources {
 		names = append(names, name)
@@ -96,18 +111,39 @@ func Files(sources map[string][]byte) (map[string]Result, error) {
 		if alias == "" {
 			continue
 		}
+		export := root != "" && module != "" && f.Name.Name != "main" && !strings.HasSuffix(name, "_test.go")
+		if export && facts.components == nil {
+			dir, err := filepath.Abs(filepath.Dir(name))
+			if err != nil {
+				return nil, err
+			}
+			rel, err := filepath.Rel(root, dir)
+			if err != nil {
+				return nil, err
+			}
+			if filepath.IsLocal(rel) {
+				facts.name = f.Name.Name
+				facts.components = map[string]int{}
+				components[path.Join(module, filepath.ToSlash(rel))] = facts
+			}
+		}
 		for _, decl := range f.Decls {
 			d, ok := decl.(*ast.FuncDecl)
 			if !ok {
 				continue
 			}
+			ctxIdx := -1
 			if i := contextParam(d.Type, alias); i >= 0 {
 				if cf, ok := newContextFunc(d.Type, i, alias); ok {
 					facts.funcs[d.Name.Name] = cf
+					ctxIdx = i
 				}
 			}
 			if r := d.Type.Results; r != nil && len(r.List) == 1 && len(r.List[0].Names) <= 1 && isElementType(r.List[0].Type, alias) {
 				facts.elements[d.Name.Name] = true
+				if export && facts.components != nil && d.Recv == nil && d.Name.IsExported() && isPlainElement(r.List[0].Type, alias) {
+					facts.components[d.Name.Name] = ctxIdx
+				}
 			}
 		}
 	}
@@ -118,7 +154,8 @@ func Files(sources map[string][]byte) (map[string]Result, error) {
 		alias := importName(f, uiPath)
 		if alias == "" || alias == "_" {
 			if !moved {
-				results[name] = Result{Source: sources[name]}
+				// The TODOs of a file a run before left without ui.
+				results[name] = Result{Source: sources[name], Notes: collectNotes(sources[name])}
 				continue
 			}
 			var buf bytes.Buffer
@@ -134,6 +171,18 @@ func Files(sources map[string][]byte) (map[string]Result, error) {
 		}
 		facts := takes[filepath.Dir(name)+"\x00"+f.Name.Name]
 		m := newMigration(fs, f, alias, facts)
+		for _, im := range f.Imports {
+			p, _ := strconv.Unquote(im.Path.Value)
+			if pkg := components[p]; pkg != nil && len(pkg.components) != 0 {
+				local := pkg.name
+				if im.Name != nil {
+					local = im.Name.Name
+				}
+				if local != "_" && local != "." {
+					m.components[local] = pkg.components
+				}
+			}
+		}
 		m.run()
 		src, notes, err := m.print()
 		if err != nil {
@@ -222,6 +271,10 @@ func nativeUpdater(f *ast.File) bool {
 
 // packageFacts are what a package's files share.
 type packageFacts struct {
+	name string
+	// components gives the context parameter index (-1 for none) of
+	// exported functions returning ui.Element, excluding methods.
+	components map[string]int
 	// funcs are the package's functions and methods taking a
 	// *ui.Context, by name.
 	funcs map[string]contextFunc
@@ -361,6 +414,8 @@ type migration struct {
 	f     *ast.File
 	ui    string
 	facts *packageFacts
+	// components are indexed by local import name, then function.
+	components map[string]map[string]int
 	// style is the name the file imports package style with, chosen as
 	// it is first needed.
 	style     string
@@ -409,9 +464,8 @@ type migration struct {
 	// transforms are the selectors ui.Transform renamed ui.Matrix, whose
 	// empty literal was the identity.
 	transforms map[*ast.SelectorExpr]bool
-	// richtext and glass are the names the file imports those packages
-	// with, or "".
-	richtext, glass string
+	// Names the file imports these packages with, or "".
+	richtext, glass, terminal string
 	// mygo is the name the file imports package mygo with, or "".
 	mygo string
 }
@@ -422,7 +476,7 @@ func newMigration(fs *token.FileSet, f *ast.File, alias string, facts *packageFa
 		facts.addFields(f, alias)
 	}
 	m := &migration{
-		fs: fs, f: f, ui: alias, facts: facts,
+		fs: fs, f: f, ui: alias, facts: facts, components: map[string]map[string]int{},
 		ctx: map[*ast.Object]bool{}, current: map[*ast.BlockStmt]string{}, given: map[*ast.Object]bool{},
 		todos: map[ast.Stmt][]string{}, declTodos: map[ast.Decl][]string{}, parents: map[ast.Node]ast.Node{},
 		elements: map[*ast.Object]bool{}, themes: map[*ast.Object]bool{},
@@ -431,6 +485,7 @@ func newMigration(fs *token.FileSet, f *ast.File, alias string, facts *packageFa
 	}
 	m.richtext = importName(f, uiPath+"/richtext")
 	m.glass = importName(f, "github.com/egoist/mygo/plugins/glass")
+	m.terminal = importName(f, "github.com/egoist/mygo/plugins/terminal")
 	m.mygo = importName(f, "github.com/egoist/mygo")
 	m.style = importName(f, stylePath)
 	m.usedBefore = importUses(f)
@@ -515,6 +570,7 @@ func (m *migration) styleName() string {
 // todo leaves a TODO before the statement holding n, or before the
 // declaration holding it when no statement does (a parameter's type).
 func (m *migration) todo(n ast.Node, text string) {
+	text = oneLine(text)
 	stmt := m.statement(n)
 	if stmt == nil {
 		m.declTODO(n, text)
@@ -526,6 +582,34 @@ func (m *migration) todo(n ast.Node, text string) {
 		}
 	}
 	m.todos[stmt] = append(m.todos[stmt], text)
+}
+
+// oneLine folds the lines of the code a TODO quotes, as a func literal
+// printed on several, into one, since a TODO is a line comment:
+// func() float32 {\n\treturn 4\n}() becomes func() float32 { return 4 }(),
+// and the statements of a body are joined with "; ".
+func oneLine(text string) string {
+	if !strings.Contains(text, "\n") {
+		return text
+	}
+	var b strings.Builder
+	for i, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if i > 0 && b.Len() > 0 {
+			prev := b.String()
+			if strings.HasSuffix(prev, "{") || strings.HasSuffix(prev, "(") || strings.HasSuffix(prev, ",") ||
+				strings.HasPrefix(line, "}") || strings.HasPrefix(line, ")") {
+				b.WriteByte(' ')
+			} else {
+				b.WriteString("; ")
+			}
+		}
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 // todoOnce is todo, once per text in a declaration of the top level.
@@ -578,10 +662,8 @@ func (m *migration) declTODO(n ast.Node, text string) {
 	if decl == nil {
 		return
 	}
-	for _, t := range m.declTodos[decl] {
-		if t == text {
-			return
-		}
+	if slices.Contains(m.declTodos[decl], text) {
+		return
 	}
 	m.declTodos[decl] = append(m.declTodos[decl], text)
 }
@@ -613,6 +695,26 @@ func (m *migration) isUI(e ast.Expr, name string) bool {
 	}
 	id, ok := sel.X.(*ast.Ident)
 	return ok && id.Name == m.ui && id.Obj == nil && (name == "" || sel.Sel.Name == name)
+}
+
+// component looks up an imported component unless a local shadows the import.
+func (m *migration) component(e ast.Expr) (int, bool) {
+	if sel, ok := e.(*ast.SelectorExpr); ok {
+		if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil {
+			i, found := m.components[id.Name][sel.Sel.Name]
+			return i, found
+		}
+	}
+	return 0, false
+}
+
+func (m *migration) isTerminalView(e ast.Expr) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "View" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Obj == nil && id.Name == m.terminal
 }
 
 // isContext reports whether e is a removed context parameter.
@@ -1037,7 +1139,6 @@ var goneHints = map[string]string{
 	"FocusedValue":        "ui.FocusedValue is gone: el.FocusBind(sig, value) sets the signal as the element takes the focus; read the signal",
 	"Drop":                "ui.Drop is gone: use el.OnDrop(func(v T, at ui.Point) { … })",
 	"DragOver":            "ui.DragOver is gone: use el.OnDragOver(func(v T, over bool) { … })",
-	"TextLayout":          "ui.TextLayout is gone: lay text out with ui.ShapeText(s, style, width) (p.ShapeText in a Draw) and paint it with p.Text(l, x, y, color)",
 	"TextLine":            "ui.TextLine is gone: lay text out with ui.ShapeText and read its Lines",
 	"MaskImage":           "ui.MaskImage is gone: a Mask's Image is a Gradient (ui.LinearGradient{…})",
 	"NewTextShadow":       "ui.NewTextShadow(x, y, blur, color) is the attribute ui.TextShadow(x, y, blur, color) in 1.0, given to Style",
@@ -1086,6 +1187,7 @@ var readerMethods = map[string]string{
 
 // changedHints say how names of the old ui that 1.0 has work now.
 var changedHints = map[string]string{
+	"TextLayout":  "a *ui.TextLayout is made by ui.ShapeText(s, style, width) (p.ShapeText in a Draw) and painted with p.Text(l, x, y, color); its Width, Height and Lines are fields, Caret and CaretAt return (x, y, h), IndexAt and PositionAt take (x, y), and its offsets count runes, not UTF-16 units",
 	"ScrollState": "a ui.ScrollState is made with ui.NewScrollState() and bound with .TrackScroll(state); read its X(), Y(), MaxX() and MaxY(), and scroll with state.ScrollTo(x, y) (math.MaxFloat32 is the end)",
 }
 
@@ -1152,7 +1254,7 @@ var methodHints = map[string]string{
 	"Highlighted":          "Highlighted is gone: a menu item's .OnHighlight(fn), a combobox's Highlighted()",
 	"HandleTextInput":      "HandleTextInput is gone: el.TextInputClient(client), or el.TextClient(tc)",
 	"TextCaret":            "TextCaret is gone: the text client reports its caret (el.TextInputClient, el.TextClient)",
-	"InputMethod":          "InputMethod is gone: el.TextInputClient(client), or el.TextClient(tc)",
+	"InputMethod":          "InputMethod is a method of *ui.TextInputElement and *ui.TextAreaElement: call it on what ui.TextInput / ui.TextArea returns (before Style); an editor of its own: el.TextInputClient(client), whose NoInputMethod keeps input methods out",
 	"ReplaceText":          "ReplaceText is a method of *ui.TextInputElement and *ui.TextAreaElement: call it on what ui.TextInput / ui.TextArea returns (before Style)",
 	"Composing":            "Composing is a method of *ui.TextInputElement and *ui.TextAreaElement: call it on what ui.TextInput / ui.TextArea returns (before Style)",
 	"ItemKey":              "ItemKey is gone: a collection's key is its second argument (ui.List(items, key, row))",
@@ -1214,7 +1316,7 @@ func (m *migration) isElementMaker(name string) bool {
 		return true
 	}
 	switch name {
-	case "ScrollBoth", "ScrollHorizontal", "Outline", "Modal", "ToastBase":
+	case "ScrollBoth", "ScrollHorizontal", "Outline", "Modal", "ToastBase", "terminal.View", "ui.Element":
 		return true
 	}
 	return false
@@ -1254,6 +1356,43 @@ func (m *migration) dropThemes() {
 		b.List = kept
 		return true
 	})
+}
+
+// textf turns ui.Text(fmt.Sprintf(f, args...)) into ui.Textf(f, args...).
+func textf(call *ast.CallExpr) {
+	if len(call.Args) != 1 {
+		return
+	}
+	inner, ok := call.Args[0].(*ast.CallExpr)
+	if !ok || len(inner.Args) == 0 || inner.Ellipsis.IsValid() {
+		return
+	}
+	if s, ok := inner.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "Sprintf" {
+		if id, ok := s.X.(*ast.Ident); ok && id.Name == "fmt" && id.Obj == nil {
+			sel := call.Fun.(*ast.SelectorExpr)
+			sel.Sel = &ast.Ident{Name: "Textf", NamePos: sel.Sel.Pos()}
+			call.Args = inner.Args
+		}
+	}
+}
+
+// fromCurrent reports whether e is a variable declared as ui.Current(),
+// as the migration declares one in place of a context parameter.
+func (m *migration) fromCurrent(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	if !ok || id.Obj == nil {
+		return false
+	}
+	as, ok := id.Obj.Decl.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != len(as.Rhs) {
+		return false
+	}
+	for i, l := range as.Lhs {
+		if l, ok := l.(*ast.Ident); ok && l.Obj == id.Obj {
+			return m.isCurrent(as.Rhs[i])
+		}
+	}
+	return false
 }
 
 // isCurrent reports whether e is ui.Current().
@@ -1487,13 +1626,24 @@ func (m *migration) rewriteSelector(sel *ast.SelectorExpr) ast.Expr {
 	return sel
 }
 
-func (m *migration) rewriteCall(call *ast.CallExpr) (out ast.Expr) {
-	fun := call.Fun
-	if ix, ok := fun.(*ast.IndexExpr); ok {
-		fun = ix.X
+// callee is the function a call calls, without the type arguments written
+// out: one (ui.NewMemo[int]) or several (ui.NewAsync[string, []string]).
+func callee(fun ast.Expr) ast.Expr {
+	switch ix := fun.(type) {
+	case *ast.IndexExpr:
+		return ix.X
+	case *ast.IndexListExpr:
+		return ix.X
 	}
-	// A function of ui: drop the context argument.
-	if m.isUI(fun, "") && len(call.Args) > 0 {
+	return fun
+}
+
+func (m *migration) rewriteCall(call *ast.CallExpr) (out ast.Expr) {
+	fun := callee(call.Fun)
+	// Drop the context, keeping its key on the element.
+	ui := m.isUI(fun, "")
+	index, component := m.component(fun)
+	if len(call.Args) > 0 && (ui || m.isTerminalView(fun) || component && index == 0) {
 		first := call.Args[0]
 		switch {
 		case m.isContext(first):
@@ -1509,22 +1659,17 @@ func (m *migration) rewriteCall(call *ast.CallExpr) (out ast.Expr) {
 				}
 			}()
 		}
+		if !ui {
+			return call
+		}
 		name := fun.(*ast.SelectorExpr).Sel.Name
 		if name == "RichText" {
 			return m.richText(call)
 		}
-		// ui.Text(fmt.Sprintf(f, args...)) → ui.Textf(f, args...).
-		if name == "Text" && len(call.Args) == 1 {
-			if inner, ok := call.Args[0].(*ast.CallExpr); ok && len(inner.Args) > 0 && !inner.Ellipsis.IsValid() {
-				if s, ok := inner.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "Sprintf" {
-					if id, ok := s.X.(*ast.Ident); ok && id.Name == "fmt" && id.Obj == nil {
-						fun.(*ast.SelectorExpr).Sel = &ast.Ident{Name: "Textf", NamePos: fun.(*ast.SelectorExpr).Sel.Pos()}
-						call.Args = inner.Args
-					}
-				}
-			}
+		if name == "Text" {
+			textf(call)
 		}
-		m.pointerArgs(call)
+		m.pointerArgs(call, name)
 		if (name == "ShapeText" || name == "ShapeRichText" || name == "ShapeRichTextWith") && len(call.Args) >= 2 {
 			// The font a text is laid out in is a ui.Style in 1.0.
 			if st, ok := m.fontStyle(call.Args[1]); ok {
@@ -1614,14 +1759,9 @@ var pointerHints = map[string]string{
 	"Breadcrumbs":  "ui.Breadcrumbs takes a function in 1.0, not a pointer: ui.Breadcrumbs(items, func(i int) { … }) runs it with the crumb chosen",
 }
 
-// pointerArgs leaves a TODO at a call of ui given a pointer: 1.0's
-// widgets bind signals.
-func (m *migration) pointerArgs(call *ast.CallExpr) {
-	fun := call.Fun
-	if ix, ok := fun.(*ast.IndexExpr); ok {
-		fun = ix.X
-	}
-	name := fun.(*ast.SelectorExpr).Sel.Name
+// pointerArgs leaves a TODO at a call of ui's function name given a
+// pointer: 1.0's widgets bind signals.
+func (m *migration) pointerArgs(call *ast.CallExpr, name string) {
 	if pointerFuncs[name] {
 		return
 	}
@@ -1768,8 +1908,12 @@ func (m *migration) partsType(e ast.Expr) string {
 			return t.(*ast.SelectorExpr).Sel.Name
 		}
 	}
-	if name := m.baseRoot(e); strings.HasSuffix(name, "Base") {
-		return strings.TrimSuffix(name, "Base") + "Parts"
+	name := m.baseRoot(e)
+	if t := partsFuncs[name]; t != "" {
+		return t
+	}
+	if before, ok := strings.CutSuffix(name, "Base"); ok {
+		return before + "Parts"
 	}
 	return ""
 }
@@ -1877,7 +2021,7 @@ func (m *migration) leftovers() {
 			if root := m.rootName(sel.X); uiNames[root] && !elementFuncs[root] {
 				return true // a value of ui, as ui.Rotation(45).Around(x, y)
 			}
-			if partsMethods[sel.Sel.Name] && strings.HasSuffix(m.baseRoot(sel.X), "Base") {
+			if partsMethods[sel.Sel.Name] && m.partsType(sel.X) != "" {
 				return true // of a base's parts, as TabsParts.Tab
 			}
 			name := sel.Sel.Name
@@ -1925,7 +2069,7 @@ func (m *migration) changedCall(call *ast.CallExpr) {
 		}
 		return
 	}
-	if name == "Invalidate" && len(call.Args) == 0 && m.old && m.mygo != "" && !m.rootedAtUI(sel.X) {
+	if name == "Invalidate" && len(call.Args) == 0 && m.old && m.mygo != "" && !m.rootedAtUI(sel.X) && !m.fromCurrent(sel.X) {
 		// Most likely a *mygo.Window's, which ran the view again before
 		// 1.0 and only repaints now.
 		m.todoOnce(call, "w.Invalidate() only repaints in 1.0, and runs no view again: keep what the view shows in signals, and set them (from a goroutine, in c.Post or w.Update)")
@@ -1988,10 +2132,7 @@ func (m *migration) inHandler(n ast.Node) bool {
 		if !ok {
 			continue
 		}
-		fun := call.Fun
-		if ix, ok := fun.(*ast.IndexExpr); ok {
-			fun = ix.X // ui.Watch[int]
-		}
+		fun := callee(call.Fun) // ui.Watch[int]
 		if sel, ok := fun.(*ast.SelectorExpr); ok {
 			if strings.HasPrefix(sel.Sel.Name, "On") || sel.Sel.Name == "Post" || sel.Sel.Name == "After" || m.isUI(sel, "Shortcut") {
 				return true
@@ -2006,7 +2147,7 @@ func (m *migration) inHandler(n ast.Node) bool {
 
 // afterFrame are the functions of ui that run those given them as state
 // changes, which the old ui had not: what is in them was written for 1.0.
-var afterFrame = map[string]bool{"Effect": true, "Watch": true, "WatchFunc": true, "Dynamic": true, "DynamicOn": true}
+var afterFrame = map[string]bool{"Effect": true, "Watch": true, "WatchFunc": true, "Dynamic": true, "DynamicOn": true, "DynamicOnFunc": true}
 
 // takesEvent reports whether a function has a parameter that is one of
 // ui's events, as ui.KeyEvent: it runs as one comes, not every frame.
@@ -2281,10 +2422,7 @@ func (m *migration) makesElements(n ast.Node) bool {
 			return true
 		}
 		if call, ok := x.(*ast.CallExpr); ok {
-			fun := call.Fun
-			if ix, ok := fun.(*ast.IndexExpr); ok {
-				fun = ix.X
-			}
+			fun := callee(call.Fun)
 			if sel, ok := fun.(*ast.SelectorExpr); ok && m.isUI(sel, "") && sel.Sel.Name != "Current" && token.IsExported(sel.Sel.Name) {
 				if r := sel.Sel.Name[0]; r >= 'A' && r <= 'Z' && !styleNames[sel.Sel.Name] {
 					found = true

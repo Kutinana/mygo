@@ -27,13 +27,13 @@ which `go tool mygo` runs at the version it pins.
 The CLI is a Go program, which Go runs too, without installing it:
 
 ```sh
-go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.6 init my-app
+go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.17 init my-app
 ```
 
 `go install` puts `mygo` on your `PATH`:
 
 ```sh
-go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.6
+go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.17
 ```
 
 Either way, building apps needs Go, which compiles them.
@@ -59,16 +59,37 @@ icon. The module has the CLI as a [tool](https://go.dev/doc/modules/managing-dep
 so `go tool mygo dev` and `go tool mygo build` run the version it pins,
 without Bun. See [native UI](getting-started.md#native-ui).
 
-Both templates include the `mygo-maintenance` agent skill in
-`.agents/skills/mygo-maintenance/`, with guidance on element lifetimes,
-stable identity, threading, and testing when maintaining the app.
+Both templates include the `mygo-skills` agent skill, in
+`.agents/skills/mygo-skills/` for Codex and the agents that read skills
+there, and in `.claude/skills/mygo-skills/` for Claude Code. It has
+agents load MyGo's guidance from the CLI the project pins
+([mygo skills](#mygo-skills)): maintaining the app (element lifetimes,
+stable identity, threading, testing, upgrades), native modules, and
+driving the running app.
 
 | Flag | |
 |---|---|
 | `-template` | `web`, a TypeScript frontend (the default), or `native`, native UI in Go |
 | `-name` | the app's name (default: the directory's name) |
-| `-module` | the Go module path (default: the directory's name) |
+| `-module` | the Go module path (default: the app's name in lower case with hyphens, as `my-app`, and `-app` after a name Go has taken, as `time-app`) |
 | `-mygo` | a checkout of MyGo to use, through a `replace` directive, instead of the released module; the scripts then run the checkout's CLI with `go run`; run `bun install && bun run build` in the checkout first, for the web template |
+
+## mygo skills
+
+```sh
+mygo skills
+mygo skills get <name>
+```
+
+Lists the guides for agents this version of the CLI carries, each with
+when to use it, or prints one: `automation` (drive a running app, the
+guide of `mygo-automation`), `maintenance` (maintain a MyGo app: element
+lifetimes, stable identity, threading, testing, upgrades) and
+`native-modules` (write and change native modules). The project's
+`mygo-skills` skill tells agents to run it with the CLI the project pins,
+`go tool mygo skills` or `go run github.com/egoist/mygo/cmd/mygo skills`
+in the module, so the guidance follows the app's MyGo version without
+copies to refresh.
 
 ## mygo install-skills
 
@@ -76,16 +97,14 @@ stable identity, threading, and testing when maintaining the app.
 mygo install-skills [dir]
 ```
 
-Installs or updates the agent skills bundled with the CLI version you run
-in an existing project's `.agents/skills/`. The directory defaults to the
-current directory; no project configuration, Go build, or frontend tools
-are needed. New projects receive these skills through `mygo init` too.
-
-The command overwrites bundled files such as
-`mygo-maintenance/SKILL.md` and `mygo-maintenance/agents/openai.yaml`,
-including local edits to those files. Other skills and extra custom files
-are preserved. Upgrade the CLI, then run the command again to refresh its
-guidance.
+Installs or updates the `mygo-skills` skill in an existing project's
+`.agents/skills/` and `.claude/skills/`, and removes the copies of the
+`mygo-maintenance` and `mygo-native-modules` guides that earlier
+versions installed, which
+`mygo skills` serves now. The directory defaults to the current directory;
+no project configuration, Go build, or frontend tools are needed. New
+projects receive the skill through `mygo init` too. Other skills and extra
+custom files are kept.
 
 ## mygo vet
 
@@ -188,6 +207,11 @@ says so: ad hoc signatures change with every build, and macOS takes each
 one for another app. `-sign` uses another identity, which a provisioning
 profile needs, and `-sign -` signs ad hoc.
 
+The app also serves its frontend to web browsers while mygo dev runs, at
+the address it prints after the dev server's, with the runtime its windows'
+pages have: see [in a browser](frontend.md#in-a-browser). Rebuilds reload
+the tabs. Phones' development apps do not.
+
 With `-web`, mygo dev develops an app of [native UI in browsers](ui/browsers.md)
 instead: it compiles the app to WebAssembly, serves it at
 `http://localhost:5174` (or the next free port), opens it, and rebuilds it as
@@ -203,6 +227,8 @@ compiles. `o` opens the page again.
 | `-port` | with `-web`, the port to serve the app at, or the next free one (default: 5174) |
 | `-open` | with `-web`, opens the app in the browser (default: true) |
 | `-lang` | runs the app in a language, such as `de` or `zh-Hant`, or a pseudo locale, `en-XA` or `ar-XB`, without changing the language it keeps; see [trying a language](i18n.md#trying-a-language) |
+| `-browser` | also serves the app's frontend to web browsers, with its Go methods (default: true) |
+| `-browser-port` | the port browsers open (default: a free one, kept while mygo dev runs) |
 | `-background` | starts the app, and again after each rebuild, without bringing it to the front: its windows show without the focus until you click one, so the editor keeps it as you save (a maximized window on Windows still takes it), and on macOS and Windows behind the app you are in rather than over it |
 
 ## mygo build
@@ -292,9 +318,10 @@ or zig, for every platform, writes the files to publish into
 `.mygo/native/release` of the module, named after their SHA-256, and
 their names, URLs and SHA-256 into `mygo-plugin.json`. Swift builds on a
 Mac, universal, as a `.tar.gz` with the frameworks it brings
-(`darwin-universal`). Platforms that do not build here (Rust's and
-Swift's macOS libraries off a Mac) are listed at the end and left as they
-were. Flags go before the directory. `mygo dev` and `mygo build` build the
+(`darwin-universal`), which needs Xcode: the Command Line Tools build
+this Mac's architecture alone, with `-target host`. Platforms that do
+not build here (Rust's and Swift's macOS libraries off a Mac) are listed
+at the end and left as they were. Flags go before the directory. `mygo dev` and `mygo build` build the
 modules and libraries of the app's own packages themselves; this
 publishes those of a package for the apps of others, and for machines
 without the languages' tools.
@@ -371,8 +398,13 @@ to the configuration.
 |---|---|
 | `-o` | the directory to write the keys to (default: `mygo/update-keys` in the user's configuration directory) |
 | `-force` | replaces existing keys |
+| `-algorithm` | the algorithm of the keys: `ed25519` (default), or a [post-quantum](updates.md#post-quantum-signatures) one such as `ml-dsa-65` or `slh-dsa-sha2-128s`, whose pair is `mygo-update-<algorithm>.key` and `.pub`, for `updates.publicKeys`; repeat it for several |
 
 ## mygo doctor
+
+```sh
+mygo doctor [--json]
+```
 
 Checks the development machine: Go, Bun and the webview of the platform,
 which projects with a web frontend need (on Linux GTK 4 too, and not
@@ -380,6 +412,23 @@ WebKitGTK in a project whose `linux.webview` is `false`), and the tools of optio
 features: NSIS for Windows installers (which `mygo build` downloads on
 Windows), `signtool` or `osslsigncode` for signing Windows apps, `gh` for
 `-upload`, and Developer ID identities for signing macOS apps.
+
+Use `--json` in CI or editor integrations. It writes one JSON object to
+standard output. The object has `schemaVersion` (currently `1`),
+`platform` (`GOOS`), `arch` (`GOARCH`), `ok` (whether all required checks
+passed), and a `checks` array. Each check has a `name` that matches its
+text report label, a `status` and a human-readable `detail`.
+
+| Status | Meaning |
+|---|---|
+| `pass` | The check passed. |
+| `fail` | A required check failed. |
+| `warn` | A mobile development check reported a problem. |
+| `skip` | The check was inapplicable or an optional tool was missing. |
+
+Use `ok` and `status` for decisions in scripts. A failed required check
+still produces the full report and exits with status 1. The command exits
+with status 0 when all required checks pass, even with warnings or skips.
 
 ## mygo version
 
@@ -391,12 +440,15 @@ Prints the version of the CLI.
 |---|---|
 | `CGO_ENABLED` | `0` by default when unset or empty; set to `1` for app dependencies that need cgo, including in `mygo dev`, `mygo build` and `mygo generate` |
 | `MYGO_LDFLAGS` | more `-ldflags` for the builds of `mygo build`, after its own, such as `-X example.com/app/internal/crash.DSN=…` or `-buildid=`; split at spaces outside quotes, as `go build -ldflags` splits them |
-| `GOFLAGS` | Go's flags; `mygo build` adds the tags of its `-tags=…` to its own, such as `-tags=mygo_nowebview` for a Windows app [without WebView2](ui/windows.md#no-webview) |
+| `MYGO_SWIFT_FLAGS` | more flags for the `swift build` and `swift package` that the CLI runs for native modules and libraries, after its own, such as `--disable-sandbox` where SwiftPM runs inside another sandbox (an agent's, or a CI's), which it cannot sandbox its builds in; split at spaces |
+| `GOFLAGS` | Go's flags; `mygo build` adds the tags of its `-tags=…` to its own, such as `-tags=mygo_nowebview` for an app [without a webview](ui/windows.md#no-webview) |
 | `MYGO_INSPECTOR` | `1` keeps the [inspector of native UI](ui/inspector.md) in production builds of `mygo build`, which leave it out |
 | `MYGO_UPDATER_PRIVATE_KEY` | the secret key that signs updates, for `mygo build` |
+| `MYGO_UPDATER_PRIVATE_KEY_<ALGORITHM>` | the secret key of a [post-quantum](updates.md#post-quantum-signatures) algorithm of `updates.publicKeys`, as `MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65` |
 | `MYGO_WINDOWS_CERTIFICATE_PASSWORD` | the password of `windows.certificate`, for `mygo build` |
 | `MYGO_CLI_BINARY` | a build of the CLI for the `mygo-cli` package to run |
 | `MYGO_ENV` | `production` makes an app behave like a production build, e.g. without the web inspector |
+| `MYGO_NATIVE_CACHE` | where the CLI keeps the [builds of native modules and libraries](native-modules.md#build-run-and-test), an absolute directory over the user's cache, or `off` to build them each run |
 | `MYGO_NATIVE_<NAME>` | the file of the [native library](native-modules.md#where-libraries-are-found) `<name>` (in upper case, with `_` for other characters than letters and digits) that package `ffi` loads, over the others |
 | `MYGO_LOCALE` | the language the app runs in, over the one it keeps, which `mygo dev -lang` sets |
 

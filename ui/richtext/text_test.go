@@ -77,17 +77,23 @@ func checkInvariants(t *testing.T, at Text) {
 	}
 	seqEach(at.seq(), 0, func(i int, p *richPara) bool {
 		sum := 0
-		for k, r := range p.runs {
+		var prev attrRun
+		seqEach(p.runs, 0, func(k int, r *attrRun) bool {
 			if r.n <= 0 {
 				t.Fatalf("paragraph %d: empty run", i)
 			}
-			if k > 0 && p.runs[k-1].a == r.a && r.a.Attachment == nil {
+			if k > 0 && prev.a == r.a && r.a.Attachment == nil {
 				t.Fatalf("paragraph %d: runs %d and %d not joined", i, k-1, k)
 			}
 			sum += r.n
-		}
+			prev = *r
+			return true
+		})
 		if want := len([]rune(lines[i])); p.n != want || sum != want+1 {
 			t.Fatalf("paragraph %d: n %d, runs %d, line %q", i, p.n, sum, lines[i])
+		}
+		if got := seqWeight(p.runs); got != sum {
+			t.Fatalf("paragraph %d: seq weight %d, want %d", i, got, sum)
 		}
 		return true
 	})
@@ -346,13 +352,13 @@ func TestAttributedTextSliceReplace(t *testing.T) {
 		a := rnd.IntN(n + 1)
 		z := a + rnd.IntN(n-a+1)
 		// Putting a slice back where it came from changes nothing.
-		if got := at.Replace(a, z, at.Slice(a, z)); got.String() != at.String() || !runsEqual(got, at) {
+		if got := at.Replace(a, z, at.Slice(a, z)); got.String() != at.String() || !sameRuns(got, at) {
 			t.Fatalf("seed %d: %q [%d, %d)", seed, at.String(), a, z)
 		}
 	}
 }
 
-func runsEqual(a, b Text) bool {
+func sameRuns(a, b Text) bool {
 	ma, mb := naiveOf(a), naiveOf(b)
 	if len(ma) != len(mb) {
 		return false
@@ -363,4 +369,47 @@ func runsEqual(a, b Text) bool {
 		}
 	}
 	return true
+}
+
+// Embedded newlines split a paragraph without carrying its ID to
+// the next one. Explicit empty paragraphs still add their own breaks.
+func TestTextOfMixedBreaks(t *testing.T) {
+	got := TextOf(Paragraph{}, Paragraph{Style: ParagraphStyle{ID: "title", Heading: 1}, Runs: []Run{
+		{Text: "甲\n\n", Attributes: Attributes{Weight: 700}}, {Text: "乙\n", Attributes: Attributes{Italic: true}},
+	}}, Paragraph{})
+	checkInvariants(t, got)
+	if got.String() != "\n甲\n\n乙\n\n" || got.ParagraphCount() != 6 {
+		t.Fatalf("got %q (%d paragraphs)", got.String(), got.ParagraphCount())
+	}
+	if got.ParagraphStyleAt(1).ID != "title" || got.ParagraphStyleAt(4).ID != "" || !got.AttributesAt(4).Italic {
+		t.Fatal("lost paragraph or run boundaries")
+	}
+}
+
+// Replacing text must not rewrite paragraph IDs or styles in a source
+// shared with another document or an undo snapshot.
+func TestReplaceKeepsSourceParagraphs(t *testing.T) {
+	src := TextOf(
+		Paragraph{Style: ParagraphStyle{ID: "a"}, Runs: []Run{{Text: "one"}}},
+		Paragraph{Style: ParagraphStyle{ID: "b"}, Runs: []Run{{Text: "two", Attributes: Attributes{Italic: true}}}},
+		Paragraph{Style: ParagraphStyle{ID: "c"}, Runs: []Run{{Text: "three"}}},
+	)
+	ids := [3]uint64{}
+	for i := range ids {
+		ids[i] = seqAt(src.seq(), i).id
+	}
+	got := NewText("[]").Replace(1, 1, src)
+	checkInvariants(t, got)
+	if got.String() != "[one\ntwo\nthree]" || !got.AttributesAt(5).Italic || got.ParagraphStyleAt(5).ID != "" {
+		t.Fatal("incorrect inserted text or style")
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		p := seqAt(src.seq(), i)
+		if p.id != ids[i] || p.style.ID != want {
+			t.Fatalf("source paragraph %d changed", i)
+		}
+	}
+	if src.String() != "one\ntwo\nthree" || !src.AttributesAt(4).Italic {
+		t.Fatal("source text changed")
+	}
 }

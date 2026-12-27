@@ -5,8 +5,10 @@
 `ui.MenuButton` makes a button showing a label and a down arrow that
 opens a menu below it on a click, or on Enter, Space, Down or Up while
 focused. The build function runs each time the menu opens, reading the
-app's current state without following it (`Peek` for signals); each
-item's `OnClick` runs after the menu closes:
+app's current state (`Peek` for signals: the system's menus don't change
+as they show, and a drawn menu
+[follows](context-menu.md#following-the-apps-state) what it reads with
+`Get`); each item's `OnClick` runs after the menu closes:
 
 ```go
 sortBy := ui.NewSignal("Name")
@@ -68,6 +70,13 @@ To draw every `Menu` and `ContextMenu` of a window in the window without
 changing individual call sites, call
 `c.SetMenuPresentation(ui.PopoverMenus)` (see
 [every menu of a window](context-menu.md#every-menu-of-a-window)).
+
+`c.PopoverMenuOpen()` reports whether a menu shows drawn in the window,
+whichever element it is of: an app showing controls on the row under the
+pointer keeps them there until the menu opened from the row closes. A
+binding, memo or effect reading it runs again as that changes. The menus
+the system shows do not count. To know of one button's menu alone, give it
+`Open` (see [below](#placement-opening-and-styling)).
 
 A drawn menu opens below the button (or above it where the window lacks
 room), closes when the button is clicked again, and uses the same
@@ -141,6 +150,10 @@ m.Popup(func(panel ui.Element) {
 	})
 })
 ```
+
+`Element.MenuBase(open)` attaches the same menu to an element the app
+made, keeping its look: a [split button](split-button.md#built-by-the-app)
+arrow, or any other element that opens an app-built menu.
 
 `Submenu`, made in the menu's `Popup`, returns the parts of a submenu:
 its `Trigger` is an item of the menu that opens it beside it as the

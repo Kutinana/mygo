@@ -28,15 +28,15 @@ func TestDraggableCaught(t *testing.T) {
 		})
 	}, 400, 200)
 	tt.Frame()
-	shown := func() float32 { return tt.e.ext[3].motion.drag.x }
+	shown := func() float32 { return tt.e.ext[3].more.motion.drag.x }
 	settle := func() {
-		for i := 0; i < 300; i++ {
+		for range 300 {
 			tt.Advance(16 * time.Millisecond)
 		}
 	}
 	// Set, it goes to 200; caught on the way, it holds there.
 	off.Set(Point{X: 200})
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		tt.Advance(16 * time.Millisecond)
 	}
 	at := shown()

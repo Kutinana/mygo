@@ -59,6 +59,39 @@ func TestPassThrough(t *testing.T) {
 	}
 }
 
+// TestPassThroughMountedWarm checks that an element made passing the
+// pointer through, over one whose tooltip shows at once as another just
+// showed, hands the hover on as the frame lays it out, not in the body
+// making it: the tooltip's write is not the body's.
+func TestPassThroughMountedWarm(t *testing.T) {
+	cover := style.Of(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Width(160), style.Height(30))
+	blocks := NewSignal(true)
+	tt := NewTester(func() {
+		Box().Style(cover).Children(func() {
+			Button("target").Tooltip("the target tooltip")
+		})
+		Show(blocks, func() {
+			Button("cover").Style(cover).PassThrough(false)
+		}, func() {
+			Button("cover").Style(cover).PassThrough(true)
+		})
+		Box().Style(style.Position(style.Absolute), style.Left(0), style.Top(50), style.Width(160), style.Height(30)).Children(func() {
+			Button("warm source").Tooltip("the warm source tooltip")
+		})
+	}, 200, 120)
+	tt.Hover("warm source")
+	tt.Advance(2 * time.Second)
+	tt.MoveTo(Point{X: 20, Y: 20})
+	blocks.Set(false)
+	tt.Frame()
+	if !tt.HasText("the target tooltip") {
+		t.Fatalf("once the cover passes the pointer through, the window shows %q", tt.Texts())
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("the hover moving is reported as the body's write: %v", w)
+	}
+}
+
 // TestHitTest checks that an element takes the pointer where its HitTest
 // says, and what is under it elsewhere: a ring's hole.
 func TestHitTest(t *testing.T) {
@@ -357,7 +390,7 @@ func TestModal(t *testing.T) {
 	if behind != 0 {
 		t.Fatal("a click reached the button behind the modal")
 	}
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Label == "Behind" {
 			t.Fatal("assistive technology sees what is behind the modal")
 		}
@@ -388,6 +421,16 @@ func TestPointerDevice(t *testing.T) {
 	tt.Release(Point{10, 10})
 	if len(got) < 2 || got[0].Pointer != PointerPen || got[0].Pressure != 0.8 || got[len(got)-1].Pressure != 0 {
 		t.Fatalf("a pen press: %+v; want PointerPen at 0.8, then 0 as it lifts", got)
+	}
+	// A real in-contact zero-pressure sample must survive when PressureKnown is set,
+	// while an unknown zero while down still defaults to Pointer Events' 0.5.
+	got = nil
+	tt.e.event(platform.SurfaceEvent{Kind: platform.PointerDown, X: 10, Y: 10, Button: 0, Clicks: 1, Pointer: platform.PointerPen, Pressure: 0, PressureKnown: true})
+	tt.e.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 12, Y: 10, Pointer: platform.PointerPen, Pressure: 0, PressureKnown: true})
+	tt.e.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 14, Y: 10, Pointer: platform.PointerPen, Pressure: 0})
+	tt.e.event(platform.SurfaceEvent{Kind: platform.PointerUp, X: 14, Y: 10, Button: 0, Clicks: 1, Pointer: platform.PointerPen, Pressure: 0, PressureKnown: true})
+	if len(got) < 3 || got[0].Pressure != 0 || got[1].Pressure != 0 || got[2].Pressure != 0.5 {
+		t.Fatalf("zero-pressure pen: %+v; want press=0, known move=0, unknown move=0.5", got)
 	}
 }
 

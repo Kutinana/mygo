@@ -252,14 +252,15 @@ func TestMaskLayersAreKept(t *testing.T) {
 	}
 	one.Set(true)
 	tt.Frame()
-	if l := tt.e.ext[el.node()].mask.(*maskState).layers; len(l) != 1 {
+	if l := tt.e.ext[el.node()].more.mask.(*maskState).layers; len(l) != 1 {
 		t.Errorf("one mask after layers left %d", len(l))
 	}
 	var paint, image bool
-	for _, op := range tt.h.last.Ops {
+	for i := range tt.h.last.Ops {
+		op := &tt.h.last.Ops[i]
 		if op.Kind == scene.OpPushClip {
 			paint = paint || op.Paint == scene.PaintConic
-			image = image || op.Image != nil
+			image = image || tt.h.last.ImageOf(op) != nil
 		}
 	}
 	if !paint || image {
@@ -383,5 +384,36 @@ func TestPosedClipPath(t *testing.T) {
 	}, 300, 120, 1)
 	if c := img.RGBAAt(200, 50); !redPx(c) {
 		t.Errorf("inside the posed element: %v, want the red it clips", c)
+	}
+}
+
+// Stale clip masks are swept at most once a paint: entries from the
+// previous paint survive one sweep, a second miss in the same paint
+// does not sweep again, and the next paint's sweep takes them.
+func TestKeptMaskSweepsOncePerPaint(t *testing.T) {
+	e := &engine{paints: 2}
+	ps := e.pathState()
+	ps.clips = map[uint64]*pathClip{1: {used: 0}, 2: {used: 1}}
+	if e.keptMask(99) != nil {
+		t.Fatal("keptMask of a missing key returned an image")
+	}
+	if _, ok := ps.clips[1]; ok {
+		t.Error("stale entry survived the first sweep")
+	}
+	if _, ok := ps.clips[2]; !ok {
+		t.Error("previous paint's entry swept early")
+	}
+	ps.clips[3] = &pathClip{used: 0}
+	e.keptMask(98)
+	if _, ok := ps.clips[3]; !ok {
+		t.Error("a second sweep in one paint deleted entry 3")
+	}
+	e.paints = 3
+	e.keptMask(97)
+	if _, ok := ps.clips[3]; ok {
+		t.Error("stale entry survived the next paint's sweep")
+	}
+	if _, ok := ps.clips[2]; ok {
+		t.Error("previous paint's entry survived the next paint's sweep")
 	}
 }

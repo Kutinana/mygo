@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"math"
+
 	"github.com/egoist/mygo/internal/gamut"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -11,20 +13,41 @@ import (
 // its Theme.
 type Theme struct {
 	Background style.Color
-	Text       style.Color
+	// Transparent leaves Background unpainted, so that what the app draws
+	// behind the editor shows through: a picture, an animation, the
+	// window's material. Background is then the color to expect there, which
+	// the tints of a diff's lines are made for: they show as they do over
+	// it, and let through what differs from it. What covers scrolled text,
+	// as the pinned scope headers, stays filled with Background.
+	Transparent bool
+	Text        style.Color
 	// LineNumber colors the numbers of the gutter, ActiveLineNumber those
 	// of the lines with a caret.
 	LineNumber       style.Color
 	ActiveLineNumber style.Color
 	// ActiveLine highlights the lines with a caret.
 	ActiveLine style.Color
+	// ActiveLineGutter fills the gutter of each line with a caret in View.
+	// DiffView keeps its diff gutter styling. NoActiveLine controls the text
+	// area separately. Zero leaves the gutter unfilled.
+	ActiveLineGutter style.Color
+	// GutterBorder draws a one-DIP separator inside the gutter's right edge
+	// in place of the outermost indent guide. It is at least one device
+	// pixel wide. Zero hides it.
+	GutterBorder style.Color
 	// Selection highlights selected text while the editor has the focus,
 	// InactiveSelection while it does not.
 	Selection         style.Color
 	InactiveSelection style.Color
 	Cursor            style.Color
+	// StickyBorder separates the scope headers pinned to the top of the
+	// view from the text.
+	StickyBorder style.Color
 	// MatchingBracket outlines the brackets around the caret.
 	MatchingBracket style.Color
+	// Brackets colors the brackets by how deep their pairs nest, starting
+	// over past the fourth, in an editor with BracketColors.
+	Brackets [4]style.Color
 	// Match highlights the matches of the find bar, CurrentMatch the one
 	// chosen; Occurrence other occurrences of the selected text.
 	Match        style.Color
@@ -37,7 +60,8 @@ type Theme struct {
 	ActiveIndentGuide style.Color
 	WrapGuide         style.Color
 	Whitespace        style.Color
-	// Error, Warning, Info and Hint color diagnostics of each severity.
+	// Error, Warning, Info and Hint color diagnostics of each severity;
+	// Warning boxes invisible characters too (State.NoInvisibleCharacters).
 	Error, Warning, Info, Hint style.Color
 	// Added, Deleted and Modified are the colors of changes, which tint
 	// the lines of diffs, their gutters and the words changed in them.
@@ -46,11 +70,26 @@ type Theme struct {
 	Tokens [tokenKinds]TokenStyle
 }
 
-// TokenStyle is how a kind of token shows.
+// TokenStyle is how a kind of token shows. Zero fields inherit the line's font
+// and draw no decoration.
 type TokenStyle struct {
-	Color  style.Color
-	Italic bool
-	Bold   bool
+	Color         style.Color
+	Italic        bool
+	Bold          bool
+	Underline     bool
+	Strikethrough bool
+	// Font overrides the font family for this token (for example, monospace for
+	// inline code in proportional prose). Empty keeps the line's font family.
+	Font string
+	// SizeScale scales the line's font size for this token (for example, 0.78
+	// for superscripts and subscripts). Zero or negative keeps 1.0. Rows keep
+	// the line's height, so text scaled above 1 can reach into the rows next
+	// to it: a LineStyle's Font makes a whole line larger.
+	SizeScale float32
+	// BaselineShift raises glyphs that many DIPs above the baseline, or lowers
+	// them when negative, as ui.Span.BaselineShift does. It does not change row
+	// height; pair with SizeScale < 1 to stay within the line's leading.
+	BaselineShift float32
 }
 
 // DefaultTheme returns the code theme for a window's theme: its
@@ -67,12 +106,14 @@ func DefaultTheme(t *ui.Theme) *Theme {
 		Whitespace:  t.TextMuted.Alpha(0.45),
 	}
 	ct.ActiveLineNumber = t.Text
+	ct.StickyBorder = mixLab(t.Background, t.Text, 0.25)
 	ct.InactiveSelection = t.Selection.Alpha(0.55)
 	ct.ActiveIndentGuide = t.TextMuted.Alpha(0.6)
 	tok := func(k TokenKind, hex string) { ct.Tokens[k].Color = style.Hex(hex) }
 	if t.Dark {
 		ct.ActiveLine = style.RGBA(255, 255, 255, 0.045)
 		ct.MatchingBracket = style.RGBA(255, 255, 255, 0.35)
+		ct.Brackets = [4]style.Color{style.Hex("#e5c07b"), style.Hex("#e06c9f"), style.Hex("#61afef"), style.Hex("#98c379")}
 		ct.Match = style.RGBA(255, 210, 60, 0.22)
 		ct.CurrentMatch = style.RGBA(255, 160, 40, 0.5)
 		ct.Occurrence = style.RGBA(255, 255, 255, 0.1)
@@ -101,6 +142,7 @@ func DefaultTheme(t *ui.Theme) *Theme {
 	} else {
 		ct.ActiveLine = style.RGBA(0, 0, 0, 0.035)
 		ct.MatchingBracket = style.RGBA(0, 0, 0, 0.3)
+		ct.Brackets = [4]style.Color{style.Hex("#8a6d00"), style.Hex("#c2185b"), style.Hex("#1565c0"), style.Hex("#2e7d32")}
 		ct.Match = style.RGBA(255, 200, 0, 0.3)
 		ct.CurrentMatch = style.RGBA(255, 140, 0, 0.45)
 		ct.Occurrence = style.RGBA(0, 0, 0, 0.07)
@@ -133,27 +175,37 @@ func DefaultTheme(t *ui.Theme) *Theme {
 	return ct
 }
 
-// resolve fills the zero colors of ct from the default theme for t.
+// resolve fills the zero colors of ct from the default theme for t, and
+// resolves the colors of the theme (style.Palette, style.LightDark) for
+// t: the editor mixes and measures them, which needs their R, G and B.
+// It runs again when t changes.
 func (ct *Theme) resolve(t *ui.Theme) *Theme {
 	def := DefaultTheme(t)
 	if ct == nil {
-		return def
+		ct = def
 	}
 	out := *ct
 	fill := func(c *style.Color, d style.Color) {
 		if *c == (style.Color{}) {
 			*c = d
 		}
+		*c = t.Resolve(*c)
 	}
 	fill(&out.Background, def.Background)
 	fill(&out.Text, def.Text)
 	fill(&out.LineNumber, def.LineNumber)
 	fill(&out.ActiveLineNumber, def.ActiveLineNumber)
 	fill(&out.ActiveLine, def.ActiveLine)
+	out.ActiveLineGutter = t.Resolve(out.ActiveLineGutter)
+	out.GutterBorder = t.Resolve(out.GutterBorder)
+	fill(&out.StickyBorder, def.StickyBorder)
 	fill(&out.Selection, def.Selection)
 	fill(&out.InactiveSelection, def.InactiveSelection)
 	fill(&out.Cursor, def.Cursor)
 	fill(&out.MatchingBracket, def.MatchingBracket)
+	for i := range out.Brackets {
+		fill(&out.Brackets[i], def.Brackets[i])
+	}
 	fill(&out.Match, def.Match)
 	fill(&out.CurrentMatch, def.CurrentMatch)
 	fill(&out.Occurrence, def.Occurrence)
@@ -201,6 +253,45 @@ func mixLab(a, b style.Color, t float32) style.Color {
 	return style.RGBA(enc(r), enc(g), enc(bb), (float32(a.A)*(1-t)+float32(b.A)*t)/255)
 }
 
+// baseBackground returns Background, or white when it is clear, as the
+// background diff tints and separators mix against.
+func (ct *Theme) baseBackground() style.Color {
+	if ct.Background.A == 0 {
+		return style.RGB(255, 255, 255)
+	}
+	return ct.Background
+}
+
+// tint returns c, an opaque color to fill a part of the background with, as
+// the editor paints it: when Transparent, the least opaque color that is c
+// over Background.
+func (ct *Theme) tint(c style.Color) style.Color {
+	bg := ct.baseBackground()
+	if !ct.Transparent || bg.A < 255 || c.A < 255 {
+		return c
+	}
+	var a float32
+	from, to := [3]uint8{bg.R, bg.G, bg.B}, [3]uint8{c.R, c.G, c.B}
+	for i := range from {
+		// The share of the way to black or white that the channel goes.
+		b, d := float32(from[i]), float32(to[i])-float32(from[i])
+		if d > 0 {
+			a = max(a, d/(255-b))
+		} else if d < 0 {
+			a = max(a, -d/b)
+		}
+	}
+	if a == 0 {
+		return style.Transparent
+	}
+	a = min(float32(math.Ceil(float64(a*255)))/255, 1)
+	at := func(i int) uint8 {
+		b := float32(from[i])
+		return uint8(max(0, min(b+(float32(to[i])-b)/a, 255)) + 0.5)
+	}
+	return style.RGBA(at(0), at(1), at(2), a)
+}
+
 // diffColors are the tints of changes over a background.
 type diffColors struct {
 	addedLine, deletedLine     style.Color // the background of changed lines
@@ -214,13 +305,10 @@ func (ct *Theme) diff(dark bool) diffColors {
 	if dark {
 		line, gutter, word = 0.2, 0.15, 0.2
 	}
-	bg := ct.Background
-	if bg.A == 0 {
-		bg = style.RGB(255, 255, 255)
-	}
+	bg := ct.baseBackground()
 	return diffColors{
-		addedLine: mixLab(bg, ct.Added, line), deletedLine: mixLab(bg, ct.Deleted, line),
-		addedGutter: mixLab(bg, ct.Added, gutter), deletedGutter: mixLab(bg, ct.Deleted, gutter),
+		addedLine: ct.tint(mixLab(bg, ct.Added, line)), deletedLine: ct.tint(mixLab(bg, ct.Deleted, line)),
+		addedGutter: ct.tint(mixLab(bg, ct.Added, gutter)), deletedGutter: ct.tint(mixLab(bg, ct.Deleted, gutter)),
 		addedWord: ct.Added.Alpha(word), deletedWord: ct.Deleted.Alpha(word),
 		added: ct.Added, deleted: ct.Deleted, modified: ct.Modified,
 	}

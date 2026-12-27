@@ -2,7 +2,7 @@
 
 <!-- preview menu-button 120 -->
 
-`ui.MenuButton` 创建一个显示标签和向下箭头的按钮，单击它，或在它具有焦点时按 Enter、Space、Down 或 Up，会在下方打开一个菜单。构建函数在每次菜单打开时运行，读取应用的当前状态但不跟随它（信号用 `Peek`）；每个菜单项的 `OnClick` 在菜单关闭后运行：
+`ui.MenuButton` 创建一个显示标签和向下箭头的按钮，单击它，或在它具有焦点时按 Enter、Space、Down 或 Up，会在下方打开一个菜单。构建函数在每次菜单打开时运行，读取应用的当前状态（信号用 `Peek`：系统菜单在显示期间不会变化，而绘制的菜单会[跟随](context-menu.md#跟随应用的状态)它用 `Get` 读取的内容）；每个菜单项的 `OnClick` 在菜单关闭后运行：
 
 ```go
 sortBy := ui.NewSignal("Name")
@@ -55,6 +55,8 @@ ui.Row().PopoverMenu(menu).Children(func() {
 
 要在窗口中绘制该窗口的每个 `Menu` 和 `ContextMenu`，而不逐个修改调用处，调用 `c.SetMenuPresentation(ui.PopoverMenus)`（见[窗口的每个菜单](context-menu.md#窗口的每个菜单)）。
 
+`c.PopoverMenuOpen()` 报告窗口中是否显示着绘制的菜单，无论它属于哪个元素：在指针下的行上显示控件的应用，可以让这些控件一直显示到从该行打开的菜单关闭。读取它的绑定、memo 或 effect 在它改变时重新运行。系统显示的菜单不计算在内。只需知道某一个按钮的菜单时，给它 `Open`（见[下文](#位置打开和样式)）。
+
 绘制的菜单在按钮下方打开（窗口空间不足时在上方），再次单击按钮时关闭，键盘导航与 `PopoverMenu` 相同：Up、Down、Home、End、Page Up、Page Down 和键入字符在菜单项之间移动；Right 和 Left 打开和关闭子菜单；Enter 和 Space 选择；Escape、Tab 和在外部按下会关闭菜单，并把焦点还给按钮。
 
 按下按钮、移到某个菜单项再松开，可以一个手势选择该项，与系统的菜单按钮一样。
@@ -102,6 +104,8 @@ m.Popup(func(panel ui.Element) {
 	})
 })
 ```
+
+`Element.MenuBase(open)` 可以把同一个菜单挂到应用构建的元素上，并保留它的外观：例如[拆分按钮](split-button.md#由应用构建)的箭头，或任何其他打开应用构建菜单的元素。
 
 `Submenu` 在菜单的 `Popup` 中创建，返回子菜单的各个部分：它的 `Trigger` 是菜单中的一项，指针移到它上面或单击它时，会在旁边打开子菜单；按 Right、Enter 或 Space 时也会打开，焦点位于子菜单的第一项。Left 和 Escape 关闭子菜单，焦点回到它的菜单项；选择其中一项会关闭所有菜单。指针朝子菜单移动时经过菜单的其他项，子菜单保持打开，与 macOS 的菜单一样。
 

@@ -31,6 +31,26 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
+func TestTraySelectorKeepsExplicitZero(t *testing.T) {
+	c := &cmd{a: &args{vals: map[string]string{"index": "0"}}}
+	params, err := c.traySelector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := params["index"]; !ok || got != 0 {
+		t.Fatalf("explicit --index 0: %v", params)
+	}
+
+	c.a.vals = map[string]string{}
+	params, err = c.traySelector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := params["index"]; ok {
+		t.Fatalf("omitted --index: %v", params)
+	}
+}
+
 // fakeApp answers the socket's requests as an app does, with a window of
 // native UI (1) and one showing a page (2).
 type fakeApp struct {
@@ -149,11 +169,14 @@ func (f *fakeApp) accept(t *testing.T, l net.Listener) {
 					}
 					json.Unmarshal(sc.Bytes(), &req)
 					res, perr := f.answer(req.Method, req.Params)
-					line, _ := json.Marshal(map[string]any{"id": req.ID, "result": res, "error": perr})
+					resp := map[string]any{"id": req.ID, "result": res}
 					if perr != nil {
-						line, _ = json.Marshal(map[string]any{"id": req.ID, "error": perr})
+						resp = map[string]any{"id": req.ID, "error": perr}
 					}
-					c.Write(append(line, '\n'))
+					// As the plugin writes it, without HTML's escapes.
+					enc := json.NewEncoder(c)
+					enc.SetEscapeHTML(false)
+					enc.Encode(resp)
 				}
 			}()
 		}
@@ -221,7 +244,28 @@ func TestCommands(t *testing.T) {
 
 	c.fails(1, "no session \"default\": run mygo-automation open", "snapshot")
 	c.fails(2, "open needs --socket", "open")
+	for _, pid := range []string{"0", "-1", "abc", ""} {
+		c.fails(2, "positive process ID", "open", "--pid", pid)
+	}
+	c.fails(2, "either --pid or --socket", "open", "--pid", "1", "--socket", path)
+	c.fails(2, "usage", "list", "extra")
 	c.must("opened "+path+" (session default)\nw1 [content] \"Contacts\" focused\nw2 [page] \"Docs\" url=http://localhost/\n", "open", "--socket", path)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"tray-menu", []string{"tray-menu", "--index", "nope"}},
+		{"tray-menu negative", []string{"tray-menu", "--index", "-1"}},
+		{"tray", []string{"tray", "--index", "nope"}},
+		{"tray negative", []string{"tray", "--index", "-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := c.run(tc.args...)
+			if code != 2 || !strings.Contains(out, "--index ") {
+				t.Errorf("mygo-automation %s: exit %d\n%s", strings.Join(tc.args, " "), code, out)
+			}
+		})
+	}
 	c.must("@e2 [button] \"Add\" key=add\n@e4 [listItem] \"Ada\" key=7\n", "snapshot", "-i")
 	c.must("@e1 [heading] \"Contacts\"\n@e2 [button] \"Add\" key=add\n@e3 [list] \"People\"\n  @e4 [listItem] \"Ada\" key=7\n", "snapshot")
 
@@ -317,6 +361,26 @@ func TestWaitText(t *testing.T) {
 	c.fails(1, `timeout: window 1 does not show text "Saved" after 1ms`, "wait", "--text", "Saved", "--timeout", "1ms")
 	c.fails(1, `timeout: window 1 still shows text "Saving" after 1ms`, "wait", "--text", "Saving", "--gone", "--timeout", "1")
 	c.fails(2, "wait --gone needs", "wait", "--gone")
+}
+
+// TestEscapedKeys: a key is the same key however JSON writes it, as the
+// app, a session's file and a selector escape characters each their way.
+func TestEscapedKeys(t *testing.T) {
+	app := &fakeApp{nodes: []map[string]any{
+		{"id": "1", "role": "button", "label": "Team", "key": json.RawMessage(`"R&D"`), "actions": []string{"press"}},
+		{"id": "2", "role": "button", "label": "Coffee", "key": json.RawMessage(`"caf\u00e9"`), "actions": []string{"press"}},
+	}}
+	path := app.serve(t)
+	c := cli{t, t.TempDir()}
+	if out, code := c.run("open", "--socket", path); code != 0 {
+		t.Fatalf("open: exit %d: %s", code, out)
+	}
+	c.must("@e1 [button] \"Team\" key=\"R&D\"\n@e2 [button] \"Coffee\" key=\"café\"\n", "snapshot")
+	c.must("(no changes)\n", "diff")
+	for _, sel := range []string{"key=R&D", `key="R&D"`, `key="R\u0026D"`, "key=café"} {
+		c.must("ok\n", "press", sel)
+		c.must("ok\n", "wait", sel, "--timeout", "1")
+	}
 }
 
 // A condition can be met while a window keeps drawing. Waiting for it

@@ -11,9 +11,9 @@ import (
 
 // keyedNode returns the node given the key k.
 func keyedNode(tt *Tester, k any) nodeID {
-	for id, x := range tt.e.ext {
-		if x != nil && x.key == k && tt.e.n(nodeID(id)).flags&flagRemoved == 0 {
-			return nodeID(id)
+	for id, nk := range tt.e.keys {
+		if nk == k && tt.e.n(id).flags&flagRemoved == 0 {
+			return id
 		}
 	}
 	return 0
@@ -55,6 +55,32 @@ func TestInspectorCopiesAnElement(t *testing.T) {
 	tt.Key(Cmd, KeyC)
 	if got := tt.Clipboard(); !strings.HasPrefix(got, "<Row key=\"toolbar\">\n  <Row>") {
 		t.Errorf("Cmd+C copied\n%s", got)
+	}
+}
+
+// TestInspectorLeavesOutPointerKeys: the tree, what it copies and the find
+// bar leave out keys that are pointers, whose print is all they point to.
+func TestInspectorLeavesOutPointerKeys(t *testing.T) {
+	type task struct{ note string }
+	tasks := NewSignalFunc([]*task{{"secret"}}, nil)
+	tt, in := inspected(func() {
+		Column().Key("app").Children(func() {
+			For(tasks, func(k *task) *task { return k }, func(k *task) { Row().Key(k).Children(func() { Text("Milk") }) })
+		})
+	})
+	openInspector(tt, in)
+	if got := in.elementText(keyedNode(tt, "app")); !strings.Contains(got, "Milk") || strings.Contains(got, "secret") {
+		t.Errorf("the element copies as\n%s", got)
+	}
+	handle(func() { in.choose(keyedNode(tt, tasks.Peek()[0])) })
+	tt.Frame()
+	for _, s := range tt.Texts() {
+		if strings.Contains(s, "secret") {
+			t.Errorf("the inspector shows %q", s)
+		}
+	}
+	if got := in.findMatches("secret"); len(got) != 0 {
+		t.Errorf("secret finds %d elements", len(got))
 	}
 }
 

@@ -17,9 +17,9 @@ type SplitButtonParts struct {
 	// runs it, from a click or Enter or Space while it has the focus.
 	Button Element
 	// Arrow is the trailing segment, showing a chevron: Menu gives it
-	// the menu, or PopoverMenuButton one drawn in the window. Assistive
-	// technology names it More options until its Label names it
-	// otherwise.
+	// the system's menu, PopoverMenuButton one MyGo draws in the window,
+	// or MenuBase one the app builds. Assistive technology names it More
+	// options until its Label names it otherwise.
 	Arrow Element
 }
 
@@ -38,12 +38,12 @@ var splitLooksMade *splitLooks
 func splitLooksOf() *splitLooks {
 	return looks(&splitLooksMade, func() *splitLooks {
 		group := style.Of(
-			style.Direction(style.Horizontal), style.Align(style.Stretch), style.NoShrink(true), style.Radius(6),
+			style.Direction(style.Horizontal), style.Align(style.Stretch), style.NoShrink(true), themedRadius(6),
 			style.Background(style.Palette.Surface), style.BorderWidth(1), style.BorderColor(style.Palette.Border),
 		)
 		segment := style.Of(
 			style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.Center), style.Gap(6), style.Padding(6, 14),
-			style.Radius(5), style.NoWrap(true),
+			themedRadius(5), style.NoWrap(true),
 			style.Hover(style.Background(style.Palette.SurfaceHover)),
 			style.Pressed(style.Background(style.Palette.SurfacePressed)),
 		)
@@ -72,14 +72,22 @@ func splitLooksOf() *splitLooks {
 // is, with the face and the border its two segments share and a line
 // between them, each lighting up apart as the pointer hovers and presses
 // it. Button, its leading segment, shows label and does the action; give
-// Arrow, its trailing segment, the menu with Menu, or with
-// PopoverMenuButton for one MyGo draws in the window, which opens below
-// the arrow as a menu button's does:
+// Arrow, its trailing segment, the menu with Menu, with PopoverMenuButton
+// for one MyGo draws in the window, or with MenuBase for one the app
+// builds, which opens below the arrow as a menu button's does:
 //
 //	save := ui.SplitButton("Save")
 //	save.Button.OnClick(app.save)
 //	save.Arrow.Menu(func(m *ui.Menu) {
 //		m.Item("Save As…").OnClick(app.saveAs)
+//	})
+//
+// Or, for a menu the app builds:
+//
+//	menu := save.Arrow.MenuBase(open)
+//	menu.Popup(func(panel ui.Element) {
+//		panel.Style(panelStyle)
+//		menu.Item().Style(itemStyle).OnClick(app.saveAs).Children(func() { ui.Text("Save As…") })
 //	})
 //
 // It is one stop of Tab, and Left and Right move the focus between its
@@ -148,15 +156,15 @@ func splitButton(c *Context, label string, primary bool) SplitButtonParts {
 			icon.baseStyle(splitArrowStyle.get(), ink)
 		})
 	}
-	e.roveIn(id)
+	e.roveIn(id, roveStop)
 	arrow := p.Arrow.id
 	// Alt+Down opens the menu from Button, as on a menu button.
 	p.Button.OnKey(func(k KeyEvent) bool {
 		if k.Key != KeyDown || k.Mods != Alt {
 			return false
 		}
-		if x := e.ext[arrow]; x != nil && x.onKey != nil && e.n(arrow).flags&(flagDisabled|flagRemoved) == 0 {
-			return x.onKey(KeyEvent{Key: KeyDown})
+		if x := e.ext[arrow]; x != nil && x.more.onKey != nil && e.n(arrow).flags&(flagDisabled|flagRemoved) == 0 {
+			return x.more.onKey(KeyEvent{Key: KeyDown})
 		}
 		return false
 	})

@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -24,14 +24,25 @@ import (
 //
 // A tiling Wayland compositor that decorates windows itself gets no buttons
 // at all. Hyprland and Sway say so with the default mode of
-// org_kde_kwin_server_decoration_manager, and GTK then asks them to decorate
-// a window without decorations too. A tiling compositor, which draws no
-// buttons, wants none, whatever the button layout says: GTK reads it from
-// GNOME's settings on Wayland, and their default shows close. KWin says so
-// too, but it draws title bars, and KDE keeps the layout in step with its
-// own: there the window decorates itself and has GTK's buttons, as on
-// GNOME, rather than KWin's title bar over its page. KWin is told by
+// org_kde_kwin_server_decoration_manager. A tiling compositor, which draws
+// no buttons, wants none, whatever the button layout says: GTK reads it
+// from GNOME's settings on Wayland, and their default shows close. KWin
+// says so too, but it draws title bars, and KDE keeps the layout in step
+// with its own: there the window decorates itself and has GTK's buttons,
+// as on GNOME, rather than KWin's title bar over its page. KWin is told by
 // org_kde_kwin_server_decoration_palette_manager, which only it offers.
+//
+// Stacking compositors besides KWin prefer server-side decorations too,
+// such as Xfce's xfwl4 and labwc (#4120), but they decorate only the
+// windows that ask for it, and GTK 4 asks nothing for a window without
+// decorations: without GTK's buttons, such a window had none. They tell
+// themselves apart by what their windows can do (xdg_toplevel's
+// wm_capabilities, GTK 4.20): a window menu or minimizing, which stacking
+// window managers offer and tiling ones do not (Sway offers full screen
+// alone, Hyprland full screen and maximizing). Once a window hears of
+// either, the compositor stacks windows, and hidden title bars have GTK's
+// buttons, as on GNOME and KDE. It comes before the first configure, so a
+// window's first frame already has them.
 
 // controlsCSS clears the bars around the buttons. With TitleBarHeight, the
 // bars take that height instead of the theme's.
@@ -64,13 +75,18 @@ func (w *window) newControls() {
 }
 
 // layoutControls gives the bars the buttons of the desktop's layout: GTK
-// shows each only when the window can do it (maximize when it is
-// resizable, close when it is deletable).
+// shows maximize when the window is resizable and close when it is
+// deletable, and filterWindowButtons omits minimize and maximize when the
+// window's capabilities disable them.
 func (w *window) layoutControls() {
 	c := w.controls
 	start, end := buttonLayout()
-	if w.b.compositorDecorates {
+	if w.b.compositorTiles() {
 		start, end = "", ""
+	} else {
+		minOK, maxOK := w.IsMinimizable(), w.IsMaximizable()
+		start = filterWindowButtons(start, minOK, maxOK)
+		end = filterWindowButtons(end, minOK, maxOK)
 	}
 	for side, buttons := range [2]string{start, end} {
 		bar := c.bars[side]
@@ -112,9 +128,19 @@ func (w *window) newControlsBar(side int) (bar, controls ptr) {
 	controls = gtkWindowControlsNew(int32(side)) // GTK_PACK_START, GTK_PACK_END
 	gtkHeaderBarSetTitleWidget(bar, controls)
 	gtkWidgetAddCSSClass(bar, cs("mygo-window-controls"))
+	// The class of the window's title bar, which gtk_window_set_titlebar
+	// gives GTK's own: themes style their buttons under it. Breeze's
+	// pictures of hovered and pressed buttons outrank its rule that clears
+	// the backgrounds of hovered buttons in header bars only there, and
+	// without it the button under the pointer showed nothing (#3713).
+	// MyGo's sheet, at the application's priority, still clears the bar.
+	gtkWidgetAddCSSClass(bar, cs("titlebar"))
 	if h := w.opts.TitleBarHeight; h > 0 {
 		gtkWidgetAddCSSClass(bar, cs("mygo-sized"))
-		gtkWidgetSetSizeRequest(bar, -1, int32(h))
+		gtkWidgetAddCSSClass(bar, cs(controlsClassForHeight(h)))
+		applyControlsHeightCSS(h)
+		width, height := controlsSizeRequest(h)
+		gtkWidgetSetSizeRequest(bar, width, height)
 	}
 	const alignStart, alignEnd = 1, 2
 	align := int32(alignEnd)
@@ -137,13 +163,16 @@ func (w *window) measureControls() {
 		if bar == 0 {
 			continue
 		}
-		var minimum, width, height int32
+		var minimum, width, height, buttons int32
 		gtkWidgetMeasure(bar, gtkOrientationHorizontal, -1, &minimum, &width, nil, nil)
 		gtkWidgetMeasure(bar, gtkOrientationVertical, width, &minimum, &height, nil, nil)
+		gtkWidgetMeasure(c.buttons[side], gtkOrientationHorizontal, -1, &minimum, &buttons, nil, nil)
+		// The bar centers the buttons, its title, in its padding.
+		inset := int(max(width-buttons, 0) / 2)
 		if side == 0 {
-			room.Left = int(width)
+			room.Left, room.ControlsLeft = int(width), inset
 		} else {
-			room.Right = int(width)
+			room.Right, room.ControlsRight = int(width), inset
 		}
 		if w.opts.TitleBarHeight == 0 {
 			room.Height = max(room.Height, int(height))
@@ -188,10 +217,88 @@ func buttonLayout() (start, end string) {
 	return windowButtons(before), windowButtons(after)
 }
 
+// prefersServerDecorations reports a Wayland compositor besides KWin that
+// decorates the windows GTK does not (serverDecorates): a tiling one, or a
+// stacking one that decorates only the windows that ask for it.
+func (b *Backend) prefersServerDecorations() bool {
+	if !b.onWayland || b.onKWin || !b.hasServerDecoration {
+		return false
+	}
+	if !b.decorationsChecked {
+		b.decorationsChecked = true
+		b.compositorDecorates = serverDecorates()
+	}
+	return b.compositorDecorates
+}
+
+// compositorTiles reports a tiling compositor that decorates windows
+// itself, whose hidden title bars have no buttons: one that prefers
+// server-side decorations, and has offered no window of the app a window
+// menu or minimizing.
+func (b *Backend) compositorTiles() bool {
+	return !b.compositorStacks && b.prefersServerDecorations()
+}
+
+// GdkToplevelCapabilities that stacking window managers offer and tiling
+// ones do not: a window menu, and minimizing.
+const (
+	gdkToplevelCapabilitiesWindowMenu = 1 << 3
+	gdkToplevelCapabilitiesMinimize   = 1 << 6
+)
+
+// gdkToplevelGetCapabilities is GTK 4.20's, nil before.
+var gdkToplevelGetCapabilities func(toplevel ptr) uint32
+
+// watchCapabilities hears what the compositor lets a window's surface do,
+// where it prefers server-side decorations and has not yet shown it stacks
+// windows (compositorTiles).
+func (w *window) watchCapabilities(surface ptr) {
+	b := w.b
+	if b.compositorStacks || !b.onWayland || b.onKWin || !b.hasServerDecoration {
+		return
+	}
+	if !b.capabilitiesBound {
+		b.capabilitiesBound = true
+		if !bind(libGDK, &gdkToplevelGetCapabilities, "gdk_toplevel_get_capabilities") {
+			gdkToplevelGetCapabilities = nil
+		}
+	}
+	if gdkToplevelGetCapabilities == nil {
+		return
+	}
+	// The notify signal's handlers take the object, its GParamSpec and
+	// the user data, as connectInt's do.
+	connectInt(surface, "notify::capabilities", func(int32) {
+		if !w.closed {
+			b.capabilitiesChanged(gdkToplevelGetCapabilities(surface))
+		}
+	})
+}
+
+// capabilitiesChanged takes note of what the compositor lets a window do:
+// a window menu or minimizing tells a stacking compositor, whose hidden
+// title bars then have GTK's buttons.
+func (b *Backend) capabilitiesChanged(capabilities uint32) {
+	if b.compositorStacks || capabilities&(gdkToplevelCapabilitiesWindowMenu|gdkToplevelCapabilitiesMinimize) == 0 {
+		return
+	}
+	b.compositorStacks = true
+	if !b.prefersServerDecorations() {
+		return // the buttons were there already
+	}
+	for _, w := range b.windows {
+		if w.controls != nil && !w.closed {
+			w.layoutControls()
+		}
+	}
+	// Theme.WindowButtons too.
+	b.h.ThemeChanged()
+}
+
 // WindowButtons returns the buttons of the desktop's layout, none where a
 // tiling compositor decorates windows itself (platform.WindowButtonsBackend).
 func (b *Backend) WindowButtons() (start, end []string) {
-	if b.compositorDecorates {
+	if b.compositorTiles() {
 		return nil, nil
 	}
 	s, e := buttonLayout()
@@ -211,6 +318,22 @@ func windowButtons(side string) string {
 		case "minimize", "maximize", "close":
 			kept = append(kept, b)
 		}
+	}
+	return strings.Join(kept, ",")
+}
+
+// filterWindowButtons omits minimize or maximize from a side's button list
+// when the corresponding window capability is disabled.
+func filterWindowButtons(buttons string, minimizable, maximizable bool) string {
+	if buttons == "" || (minimizable && maximizable) {
+		return buttons
+	}
+	var kept []string
+	for b := range strings.SplitSeq(buttons, ",") {
+		if b == "minimize" && !minimizable || b == "maximize" && !maximizable {
+			continue
+		}
+		kept = append(kept, b)
 	}
 	return strings.Join(kept, ",")
 }

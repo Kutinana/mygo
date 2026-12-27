@@ -24,8 +24,8 @@ func TestDrawsVideoAsTheCPURenderer(t *testing.T) {
 	defer r.Release()
 	s := gputest.VideoScene()
 	for range 2 {
-		for _, op := range s.Ops {
-			op.Image.Changed()
+		for i := range s.Ops {
+			s.ImageOf(&s.Ops[i]).Changed()
 		}
 		pix, err := r.renderOffscreen(s)
 		if err != nil {
@@ -33,8 +33,8 @@ func TestDrawsVideoAsTheCPURenderer(t *testing.T) {
 		}
 		gputest.Compare(t, "metal-video", pix, s.Width*4, s)
 	}
-	for _, op := range s.Ops {
-		if tex := r.images[op.Image.ID()]; tex == nil || tex.chroma == 0 {
+	for i := range s.Ops {
+		if tex := r.images[s.ImageOf(&s.Ops[i]).ID()]; tex == nil || tex.chroma == 0 {
 			t.Fatal("a frame of video drew from RGBA, not its planes")
 		}
 	}
@@ -50,8 +50,8 @@ func TestDrawsVideoAsTheCPURenderer(t *testing.T) {
 		}
 	}()
 	done := map[*scene.Image]bool{}
-	for _, op := range s.Ops {
-		img := op.Image
+	for i := range s.Ops {
+		img := s.ImageOf(&s.Ops[i])
 		if done[img] {
 			continue
 		}
@@ -67,9 +67,15 @@ func TestDrawsVideoAsTheCPURenderer(t *testing.T) {
 			t.Fatal(err)
 		}
 		gputest.Compare(t, "metal-video-iosurface", pix, s.Width*4, s)
+		if len(r.video.held[r.inUse]) != 0 {
+			t.Fatal("completed offscreen draw retained old video textures")
+		}
+		for img := range done {
+			img.Changed()
+		}
 	}
-	for _, op := range s.Ops {
-		if tex := r.images[op.Image.ID()]; tex == nil || tex.cv[1] == 0 {
+	for i := range s.Ops {
+		if tex := r.images[s.ImageOf(&s.Ops[i]).ID()]; tex == nil || tex.cv[1] == 0 {
 			t.Fatal("a frame in a CVPixelBuffer was not wrapped as textures")
 		}
 	}
@@ -133,4 +139,62 @@ func pixelBuffer(t *testing.T, img *scene.Image) uintptr {
 	}
 	unlock(buf, 0)
 	return buf
+}
+
+// A removed video must not keep a full-size IOSurface until the general
+// image sweep. An idle window may never draw enough frames to reach it.
+func TestVideoTextureRetirement(t *testing.T) {
+	f, err := NewFrames()
+	if err != nil {
+		unavailable(t, err)
+	}
+	defer f.Release()
+	if err := loadCoreVideo(); err != nil {
+		t.Fatal(err)
+	}
+	s := gputest.VideoScene()
+	s.Ops = s.Ops[:2]
+	for i := range s.Ops {
+		img := s.ImageOf(&s.Ops[i])
+		b := pixelBuffer(t, img)
+		defer purego.SyscallN(cfRelease, b)
+		img.Surface.Native = b
+	}
+	draw := func(s *scene.Scene) {
+		t.Helper()
+		if err := f.Draw(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := f.r
+	draw(s)
+	a, b := s.ImageOf(&s.Ops[0]).ID(), s.ImageOf(&s.Ops[1]).ID()
+	first := r.images[a]
+	if first == nil || r.images[b] == nil {
+		t.Fatal("missing video textures")
+	}
+	one := *s
+	one.Ops = s.Ops[:1]
+	draw(&one)
+	if r.images[a] != first || r.images[b] != nil {
+		t.Error("did not keep just the visible video")
+	}
+	if len(r.video.held[r.inUse]) != 2 {
+		t.Error("removed NV12 planes must survive until the slot completes")
+	}
+	// Use the same drain as an idle window, with no following frame to
+	// revisit the slots and release any textures left in them.
+	pool(func() { r.waitLast(); r.releaseTextures() })
+	for i, held := range r.video.held {
+		if len(held) != 0 {
+			t.Errorf("idle slot %d still holds %d textures", i, len(held))
+		}
+	}
+	if r.video.cache != 0 {
+		t.Error("idle renderer still holds the CoreVideo cache")
+	}
+	draw(s)
+	if r.images[a] == nil || r.images[b] == nil {
+		t.Fatal("video did not resume after trimming")
+	}
 }

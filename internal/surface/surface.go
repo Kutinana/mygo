@@ -32,8 +32,10 @@ type Conn struct {
 	// (maximized, full screen). Each frame asks it. Main thread only.
 	ContentCorners func() float64
 	// Escape is called with an Escape that no element or shortcut of the
-	// content handled, which closes a flyout.
-	Escape func()
+	// content handled, which closes a flyout, and reports whether it did
+	// anything with it: on a touch screen, an Escape it leaves goes on to
+	// the Back key (Android's back).
+	Escape func() bool
 	// StartDataDrag connects a UI source to the core's process-local
 	// registry. local never leaves the process.
 	StartDataDrag  func(transfer.Data, any, transfer.DragOptions, float64, float64) error
@@ -111,11 +113,11 @@ type Conn struct {
 	// size it took.
 	ContentSize func(width, height float64)
 	FitWidth    func() (min, max float64)
-	// Fit, set by the content where ContentSize is, builds and lays out
-	// at once the frame the content waits to draw, if one waits, as in a
-	// hidden window, which tells ContentSize the size it takes if that
-	// changed, and reports whether it did build one. The window calls
-	// it before it shows, to show at that size.
+	// Fit, set by the content where ContentSize is, builds, lays out and
+	// presents at once the frame the content waits to draw, if one waits,
+	// as in a hidden window, which tells ContentSize the size it takes if
+	// that changed, and reports whether it did build one. The window
+	// calls it before it shows, to show at that size.
 	Fit func() bool
 
 	// Event receives the surface's events, and Focus and Blur of the
@@ -160,3 +162,10 @@ type MenuShortcuts interface {
 	// where it has none, as the backends get them.
 	Menus() (window, app *platform.Menu)
 }
+
+// Current returns the connection of the window whose view is being made,
+// or whose handler, effect, timer, posted function or frame is running (as
+// ui.Current finds its context), and nil outside them. Package ui sets it
+// as the first content attaches, so that apps without native UI leave it
+// nil. Main thread only: mygo.CurrentWindow reads it.
+var Current func() *Conn

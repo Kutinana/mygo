@@ -660,7 +660,8 @@ func (v *view) drawRow(p *ui.Painter, y int, r ui.Rect) {
 	}
 	v.drawImages(p, belowText, ox, oy, y, band)
 	cur, curColor, curText, block := v.cursorRect(ox, oy, cw, ch)
-	curHere := v.cursor.Y == y && cur.W > 0
+	// A CursorPainter paints the cursor in the root and the overlay.
+	curHere := v.cursor.Y == y && cur.W > 0 && v.painter == nil
 	if block && curHere {
 		p.Fill(cur, curColor, 0)
 	}
@@ -693,9 +694,10 @@ func (v *view) drawRow(p *ui.Painter, y int, r ui.Rect) {
 		p.Clip(ui.Rect{X: b, Y: r.Y, W: r.X + r.W - b, H: r.H}, 0, func() { text(style.Color{}) })
 	}
 	v.drawImages(p, aboveText, ox, oy, y, band)
-	if h := v.hover; h.on() && y >= h.row && y <= h.last {
-		a, b := h.cells(y, v.cols)
-		v.drawDeco(p, deco{a, b, vt.UnderlineSingle, v.linkColor(line, a, b)}, ox, ry, cw, ch, base)
+	for _, h := range v.hoverSpans {
+		if h.Row == y {
+			v.drawDeco(p, deco{h.Col0, h.Col1, vt.UnderlineSingle, v.linkColor(line, h.Col0, h.Col1)}, ox, ry, cw, ch, base)
+		}
 	}
 	if !curHere {
 		return
@@ -731,6 +733,7 @@ func (v *view) drawOverlay(p *ui.Painter, r ui.Rect) {
 	if v.scale == 0 || v.theme == nil {
 		return
 	}
+	v.paintCursor(p, CursorOver, r)
 	if v.preedit != "" && v.focused {
 		ox, oy, cw, ch, base := v.grid(r)
 		v.drawPreedit(p, ox, oy, cw, ch, base)
@@ -850,19 +853,7 @@ func (v *view) cursorRect(ox, oy, cw, ch float32) (r ui.Rect, c, text style.Colo
 	if v.blinkOff {
 		return
 	}
-	c = color(v.colors.Foreground)
-	if v.colors.HasCursor {
-		c = color(v.colors.Cursor)
-	}
-	// The terminal's colors are opaque: the theme's cursor keeps its alpha
-	// unless a program set another (OSC 12).
-	if th := v.theme.Cursor; th.A > 0 && (!v.colors.HasCursor || v.colors.Cursor == rgb(th)) {
-		c = th
-	}
-	text = color(v.colors.Background)
-	if v.theme.CursorText.A > 0 {
-		text = v.theme.CursorText
-	}
+	c, text = v.cursorColors()
 	x := cu.X
 	if cu.WideTail && x > 0 {
 		x--
@@ -889,6 +880,25 @@ func (v *view) cursorRect(ox, oy, cw, ch float32) (r ui.Rect, c, text style.Colo
 		block = true
 	}
 	return r, c, text, block
+}
+
+// cursorColors returns the cursor's color and that of the text under a
+// block.
+func (v *view) cursorColors() (c, text style.Color) {
+	c = color(v.colors.Foreground)
+	if v.colors.HasCursor {
+		c = color(v.colors.Cursor)
+	}
+	// The terminal's colors are opaque: the theme's cursor keeps its alpha
+	// unless a program set another (OSC 12).
+	if th := v.theme.Cursor; th.A > 0 && (!v.colors.HasCursor || v.colors.Cursor == rgb(th)) {
+		c = th
+	}
+	text = color(v.colors.Background)
+	if v.theme.CursorText.A > 0 {
+		text = v.theme.CursorText
+	}
+	return c, text
 }
 
 // wideAt reports whether the cell at column x of row y holds a wide
@@ -951,15 +961,19 @@ func (v *view) drawPreedit(p *ui.Painter, ox, oy, cw, ch, base float32) {
 
 // drawScrollbar shows where the viewport is in the scrollback, as a
 // scroll container's bar does (ui.Scrollbar), while the pointer is over
-// the terminal or drags the thumb; in the terminal's text color, as its
-// colors are its own.
+// the terminal or drags the thumb, or always where the desktop keeps
+// scroll bars showing (ui.Preferences); in the terminal's text color, as
+// its colors are its own.
 func (v *view) drawScrollbar(p *ui.Painter, r ui.Rect) {
 	v.barStyle = ui.ScrollbarStyle{}.Resolve(p.Theme())
-	if !v.inView && !v.barHeld {
+	if !v.inView && !v.barHeld && !p.Preferences().AlwaysShowScrollbars {
 		return
 	}
 	b := bar(v.scrollbar, r)
 	b.Style = v.barStyle
+	if ch := float32(v.cellH) / v.scale; ch > 0 {
+		b.Offset = max(b.Offset-v.pull/ch, 0) // the thumb moves by pixels too
+	}
 	p.Scrollbar(b, ui.ScrollbarState{Hovered: v.barHover, Dragging: v.barHeld, Color: color(v.colors.Foreground)})
 }
 
@@ -1020,4 +1034,58 @@ func (c *lru) front(e *lruEntry) {
 	e.prev, e.next = &c.head, c.head.next
 	c.head.next.prev = e
 	c.head.next = e
+}
+
+// beginAbove copies the row above the viewport into rsAbove, while the
+// content is pulled down to show part of it: the viewport goes a row up
+// for the copy and back. t.mu is held; endAbove finishes without it.
+func (v *view) beginAbove(term *vt.Terminal) bool {
+	if term.AltScreen() || term.Scrollbar().Offset == 0 {
+		return false
+	}
+	if v.rsAbove == nil {
+		rs, err := vt.NewRenderState()
+		if err != nil {
+			return false
+		}
+		v.rsAbove = rs
+	}
+	bottom := term.AtBottom()
+	term.ScrollBy(-1)
+	err := v.rsAbove.BeginUpdate(term)
+	if bottom {
+		term.ScrollToBottom() // following the output again
+	} else {
+		term.ScrollBy(1)
+	}
+	return err == nil
+}
+
+// endAbove builds the row above the viewport from rsAbove, and reports
+// whether it has one, and whether it changed.
+func (v *view) endAbove(cols int) (ok, changed bool) {
+	rs := v.rsAbove
+	rs.EndUpdate()
+	rs.Rows()
+	ok = rs.NextRow()
+	if ok && (!v.aboveOK || rs.RowDirty() || rs.Dirty() == vt.Full) {
+		v.buildRow(&v.above, rs, rs.RowCells(), cols)
+		changed = true
+	}
+	rs.Clean()
+	return ok, changed
+}
+
+// drawAbove paints the row above the viewport, as far as the content is
+// pulled down past the top row.
+func (v *view) drawAbove(p *ui.Painter, r ui.Rect) {
+	if !v.aboveOK || v.pull <= 0 || v.scale == 0 {
+		return
+	}
+	ox, oy, cw, ch, base := v.grid(r)
+	ry := oy - ch
+	for _, b := range v.above.bgs {
+		p.Fill(ui.Rect{X: ox + float32(b.x0)*cw, Y: ry, W: float32(b.x1-b.x0) * cw, H: ch}, b.c, 0)
+	}
+	v.drawText(p, &v.above, ox, ry, cw, ch, base, style.Color{})
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +88,7 @@ type Application struct {
 	onQuitCanceled    listeners[func()]
 	onQuit            listeners[func()]
 	onMemoryWarning   listeners[func()]
+	// saveState and keepingState are guarded by mu.
 	saveState         func() []byte
 	keepingState      bool
 	onActivate        listeners[func(bool)]
@@ -94,14 +96,20 @@ type Application struct {
 	onDidResignActive listeners[func()]
 	onOpenURL         listeners[func(string)]
 	onOpenFile        listeners[func(string)]
+	onOpenFiles       listeners[func([]string)]
 	onWindowCreated   listeners[func(*Window)]
 
-	onNotificationClick listeners[func(string)]
+	onNotificationClick  listeners[func(string)]
+	onNotificationAction listeners[func(string, string)]
 
 	// fileExtensions is the immutable set of runtime extensions. mu guards
 	// replacing it and taking a snapshot for command-line file delivery.
 	fileExtensions map[string]struct{}
 }
+
+// updatedStart, when set (updater_start.go), judges a start after an
+// update, before anything else of the app's.
+var updatedStart func()
 
 // App is the application singleton.
 var App = &Application{readyCh: make(chan struct{}), Dock: &Dock{}, JumpList: &JumpList{}}
@@ -133,6 +141,9 @@ func (a *Application) Run() error {
 	a.running = true
 	a.mu.Unlock()
 	logCrashes()
+	if updatedStart != nil {
+		updatedStart()
+	}
 	go cleanUpdateLeftovers()
 
 	b := backend()
@@ -156,6 +167,9 @@ func (a *Application) Run() error {
 		b.App().SetDockMenu(m.snapshot())
 	}
 	quitOnSignals()
+	if startDevBrowser != nil {
+		startDevBrowser()
+	}
 	// Run whatever was scheduled before the event loop existed.
 	b.Signal()
 	err := b.Run()
@@ -306,7 +320,7 @@ func (a *Application) endSession() {
 	fire1(&a.onBeforeQuit, &QuitEvent{SessionEnding: true})
 	for _, w := range Windows() {
 		if w.native != nil {
-			fire1(&w.onClose, &CloseEvent{Window: w})
+			fire1(&w.onClose, &CloseEvent{Window: w, Quitting: true})
 			w.destroy()
 		}
 	}
@@ -457,7 +471,9 @@ func (a *Application) SetMenu(m *Menu) {
 	ready := a.ready
 	a.mu.Unlock()
 	if ready {
-		onMain(func() { backend().SetApplicationMenu(m.snapshot()) })
+		// The menu set last: calls may reach the main thread in
+		// another order than they assigned.
+		onMain(func() { backend().SetApplicationMenu(a.Menu().snapshot()) })
 	}
 }
 
@@ -486,7 +502,9 @@ func (a *Application) SetActivationPolicy(p ActivationPolicy) {
 	running := a.running
 	a.mu.Unlock()
 	if running {
-		onMain(func() { backend().App().SetActivationPolicy(string(p)) })
+		// The policy set last: calls may reach the main thread in
+		// another order than they assigned.
+		onMain(func() { backend().App().SetActivationPolicy(string(a.ActivationPolicy())) })
 	}
 }
 
@@ -577,7 +595,7 @@ func (a *Application) OnWindowAllClosed(fn func()) (off func()) {
 // e.PreventDefault cancels the quit.
 //
 // When the OS ends the session (logout, restart, shutdown), on Windows
-// (WM_ENDSESSION) and macOS (applicationWillTerminate:), OnBeforeQuit,
+// (WM_ENDSESSION) and macOS (the quit Apple Event's reason), OnBeforeQuit,
 // the windows' OnClose and OnWillQuit listeners are called too, with
 // e.SessionEnding set: the quit cannot be canceled, and the process may
 // be ended as soon as the listeners and OnQuit return, so they must do
@@ -621,7 +639,9 @@ func (a *Application) OnQuit(fn func()) (off func()) { return a.onQuit.add(fn, f
 // but under mygo dev, which restarts the app as the code changes: it is called
 // every second there, for the app to come back as it was on every platform.
 func (a *Application) OnSaveState(fn func() []byte) {
+	a.mu.Lock()
 	a.saveState = fn
+	a.mu.Unlock()
 	a.keepStateInDevelopment()
 }
 
@@ -678,14 +698,32 @@ func (a *Application) OnOpenFile(fn func(path string)) (off func()) {
 	return a.onOpenFile.add(fn, false)
 }
 
-// OnNotificationClick is called with the ID of every notification of the
-// app that the user clicks, after its OnClick listeners: also one of an
-// earlier run, which no Notification of this run holds, such as the one
-// whose click launched the app (macOS). Register it before Run to receive
-// that one. Give notifications IDs of the app's own, such as the
-// conversation they are about, to know what to open.
+// OnOpenFiles is like OnOpenFile but delivers the paths of one open event
+// together, before any OnOpenFile callbacks. Each listener owns its slice.
+// Register it before Run to receive the files the app was launched with.
+func (a *Application) OnOpenFiles(fn func(paths []string)) (off func()) {
+	return a.onOpenFiles.add(fn, false)
+}
+
+// OnNotificationClick is called on the main thread with the ID of every
+// notification of the app that the user clicks, after its OnClick
+// listeners: also one of an earlier run, which no Notification of this run
+// holds, such as the one whose click launched the app (macOS). Register it
+// before Run to receive that one. Give notifications IDs of the app's own,
+// such as the conversation they are about, to know what to open.
 func (a *Application) OnNotificationClick(fn func(id string)) (off func()) {
 	return a.onNotificationClick.add(fn, false)
+}
+
+// OnNotificationAction is called on the main thread with the ID of every
+// notification of the app on which the user taps an action
+// (NotificationOptions.Actions), and the action's ID, after the
+// notification's OnAction listeners: also one of an earlier run, which no
+// Notification of this run holds. Register it before Run to receive one
+// that started the app. The notification is gone then.
+func (a *Application) OnNotificationAction(fn func(id, action string)) (off func()) {
+	notificationActionsOnce.Do(linkNotificationActions)
+	return a.onNotificationAction.add(fn, false)
 }
 
 // OnWindowCreated is called for every new window.
@@ -700,11 +738,9 @@ func (a *Application) OnWindowCreated(fn func(w *Window)) (off func()) {
 // other sessions, or some kinds of data.
 func (a *Application) ClearBrowsingData() error {
 	needsApp("App.ClearBrowsingData")
-	ch := make(chan error, 1)
-	onMain(func() {
-		backend().App().ClearBrowsingData(nil, platform.SiteDataAll, func(err error) { deliver(ch, err) })
-	})
-	return await(ch)
+	return nativeCall(func(done func(nativeResult)) {
+		backend().App().ClearBrowsingData(nil, platform.SiteDataAll, func(err error) { done(nativeResult{err: err}) })
+	}).err
 }
 
 // Dock controls the application's Dock icon (macOS). Its methods do
@@ -813,7 +849,15 @@ func (appHandler) OpenURLs(urls []string) {
 		fire1(&App.onOpenURL, u)
 	}
 }
-func (appHandler) OpenFiles(paths []string) {
+func (appHandler) OpenFiles(paths []string) { deliverOpenFiles(paths) }
+
+func deliverOpenFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	for _, fn := range App.onOpenFiles.snapshot() {
+		fn(slices.Clone(paths))
+	}
 	for _, p := range paths {
 		fire1(&App.onOpenFile, p)
 	}
@@ -841,6 +885,9 @@ func (appHandler) PowerEvent(event string) {
 }
 func (appHandler) HotkeyPressed(id int)          { GlobalShortcut.pressed(id) }
 func (appHandler) NotificationClicked(id string) { notificationClicked(id) }
+func (appHandler) NotificationAction(id, action string) {
+	notificationAction(id, action)
+}
 
 func (appHandler) NetworkChanged(s platform.NetworkStatus) { Network.changed(networkStatus(s)) }
 func (appHandler) HotkeyBound(id int, keys string)         { GlobalShortcut.bound(id, keys) }

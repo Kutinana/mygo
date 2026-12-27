@@ -38,6 +38,47 @@ func (ed *editor) dropCompose() {
 	ed.composeSelected = ui.TextInputRange{}
 }
 
+// takeVirtualRange resolves range r of the virtual document (the text with
+// the composition at the caret) to rune range [a, z) of the underlying text
+// and any prefix/suffix of the composition outside r. When r overlaps or
+// covers the composition, the composition is dropped without committing it
+// first so OnChange and undo never see uncommitted marked text. When r is
+// disjoint, the composition is committed into the open IME undo step and
+// [a, z) is adjusted by what was actually inserted.
+func (ed *editor) takeVirtualRange(r ui.TextInputRange) (a, z int, keepBefore, keepAfter string) {
+	va, vz := ed.virtualRune(r.Start), ed.virtualRune(r.End)
+	if va > vz {
+		va, vz = vz, va
+	}
+	if ed.compose == "" {
+		return va, vz, "", ""
+	}
+	comp, c, m := ed.compose, ed.caret, ed.composeRunes()
+	switch {
+	case vz <= c:
+		ed.dropCompose()
+		ed.imeReplace(c, c, comp)
+		n := ed.text.Len()
+		return min(va, n), min(vz, n), "", ""
+	case va >= c+m:
+		before := ed.text.Len()
+		ed.dropCompose()
+		ed.imeReplace(c, c, comp)
+		added := ed.text.Len() - before
+		n := ed.text.Len()
+		return max(0, min(va-m+added, n)), max(0, min(vz-m+added, n)), "", ""
+	default:
+		ed.dropCompose()
+		if va > c {
+			keepBefore = comp[:runeOffset(comp, va-c)]
+		}
+		if vz < c+m {
+			keepAfter = comp[runeOffset(comp, vz-c):]
+		}
+		return min(va, c), max(c, vz-m), keepBefore, keepAfter
+	}
+}
+
 // imeReplace replaces the runes from a to z with s as part of the input
 // method's edit: its first change makes a step of undo, which the others
 // join.
@@ -169,20 +210,25 @@ func (ed *editor) ReplaceText(r *ui.TextInputRange, s string) {
 		ed.insert(s)
 		ed.typed(s)
 	default:
-		a, z := ed.virtualRune(r.Start), ed.virtualRune(r.End)
-		if a > z {
-			a, z = z, a
+		if ed.compose != "" && !ed.imeEdit {
+			ed.imeEdit, ed.imeStep = true, false
 		}
-		edit := ed.imeEdit || ed.compose != ""
-		ed.commitCompose()
-		// The composition committed, the runes of the range are those of
-		// the text.
-		ed.imeEdit = edit
-		ed.imeReplace(a, z, s)
+		a, z, keepBefore, keepAfter := ed.takeVirtualRange(*r)
+		repl := keepBefore + s + keepAfter
+		if a == z && repl == "" {
+			ed.setSel(a, a, text.Downstream)
+		} else {
+			ed.imeReplace(a, z, repl)
+			if keepAfter != "" {
+				at := min(a+utf8.RuneCountInString(keepBefore)+utf8.RuneCountInString(s), ed.caret)
+				ed.setSel(at, at, text.Downstream)
+			}
+		}
 	}
 	ed.dropCompose()
 	ed.imeEdit, ed.imeStep = false, false
 	ed.reveal = true
+	ed.restartBlink()
 	ed.refresh()
 }
 
@@ -206,20 +252,25 @@ func (ed *editor) SetMarkedText(r *ui.TextInputRange, s string, selected ui.Text
 		return
 	}
 	if ed.compose == "" || r != nil {
-		a, z := ed.selection()
-		if r != nil {
-			a, z = ed.virtualRune(r.Start), ed.virtualRune(r.End)
-			if a > z {
-				a, z = z, a
-			}
+		if !ed.imeEdit {
+			ed.imeEdit, ed.imeStep = true, false
 		}
-		// A composition replacing what was composed goes on with its
-		// step; else it starts one.
-		edit := ed.imeEdit && ed.compose != ""
-		ed.commitCompose()
-		ed.imeEdit, ed.imeStep = true, edit
-		if a != z {
-			ed.imeReplace(a, z, "")
+		if r == nil {
+			if a, z := ed.selection(); a != z {
+				ed.imeReplace(a, z, "")
+			}
+		} else {
+			a, z, keepBefore, keepAfter := ed.takeVirtualRange(*r)
+			keep := keepBefore + keepAfter
+			if a != z || keep != "" {
+				ed.imeReplace(a, z, keep)
+				if keepAfter != "" {
+					at := min(a+utf8.RuneCountInString(keepBefore), ed.caret)
+					ed.setSel(at, at, text.Downstream)
+				}
+			} else {
+				ed.setSel(a, a, text.Downstream)
+			}
 		}
 	}
 	if selected.Start > selected.End {
@@ -230,7 +281,11 @@ func (ed *editor) SetMarkedText(r *ui.TextInputRange, s string, selected ui.Text
 	selected.End = ui.UTF16Len(s[:ui.UTF16ByteOffset(s, max(0, min(selected.End, n)))])
 	ed.setCompose(s, utf8.RuneCountInString(s[:ui.UTF16ByteOffset(s, selected.End)]))
 	ed.composeSelected = selected
+	if s == "" && r != nil && !ed.imeStep {
+		ed.imeEdit = false
+	}
 	ed.reveal = true
+	ed.restartBlink()
 	ed.refresh()
 }
 
@@ -247,9 +302,13 @@ func (ed *editor) UnmarkText() {
 }
 
 // SetTextSelection selects range r of the text, as an on-screen
-// keyboard's cursor does.
+// keyboard's cursor does. The selection it has already keeps what is
+// composed, as Android's setSelection keeps the composing span.
 func (ed *editor) SetTextSelection(r ui.TextInputRange) {
 	ed.sync()
+	if ed.compose != "" && (ui.TextInputRange{Start: min(r.Start, r.End), End: max(r.Start, r.End)}) == ed.Selection().Range {
+		return
+	}
 	ed.commitCompose()
 	ed.hasDesired = false
 	ed.doc.coalesce = false
@@ -257,9 +316,10 @@ func (ed *editor) SetTextSelection(r ui.TextInputRange) {
 }
 
 // BoundsForRange returns the box of range r of the text with the
-// composition, from the top left of the editor: the caret's at its start,
-// as wide as the range on that line. It reports false when the range's
-// paragraph is not laid out in view.
+// composition, from the top left of the box the layout gave the editor:
+// the caret's at its start, as wide as the range on that line. The text
+// client poses that box itself, so a parent's pose is not in it. It
+// reports false when the range's paragraph is not laid out in view.
 func (ed *editor) BoundsForRange(r ui.TextInputRange) (ui.Rect, ui.TextInputRange, bool) {
 	ed.sync()
 	start, end := ed.virtualRune(min(r.Start, r.End)), ed.virtualRune(max(r.Start, r.End))
@@ -281,7 +341,7 @@ func (ed *editor) BoundsForRange(r ui.TextInputRange) (ui.Rect, ui.TextInputRang
 			got.End = ed.virtualUnits(end)
 		}
 	}
-	eb := ed.el.Bounds()
+	eb := ed.el.LayoutBounds()
 	b.X, b.Y = b.X-eb.X, b.Y-eb.Y
 	return b, got, b.Y+b.H > 0 && b.Y < eb.H
 }
@@ -295,7 +355,7 @@ func (ed *editor) caretBox(i, extra int, aff text.Affinity) (ui.Rect, bool) {
 	if pv == nil || !pv.el.Valid() || pv.t == nil && !pv.block {
 		return ui.Rect{}, false
 	}
-	b := pv.el.Bounds()
+	b := pv.el.LayoutBounds()
 	ps := ed.text.paraStart(p)
 	if pv.block {
 		x := b.X
@@ -316,7 +376,7 @@ func (ed *editor) caretBox(i, extra int, aff text.Affinity) (ui.Rect, bool) {
 // composition at p, from the top left of the editor.
 func (ed *editor) IndexForPoint(p ui.Point) (int, bool) {
 	ed.sync()
-	eb := ed.el.Bounds()
+	eb := ed.el.LayoutBounds()
 	i, d, _, ok := ed.hitShown(ui.Point{X: eb.X + p.X, Y: eb.Y + p.Y})
 	if !ok {
 		return 0, false

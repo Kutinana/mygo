@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/textproto"
+	"net/url"
+	"path"
 	"runtime"
 	"runtime/debug"
+	"strings"
 
+	"github.com/egoist/mygo/internal/mobile/share"
 	"github.com/egoist/mygo/internal/mobile/wire"
 	"github.com/egoist/mygo/internal/platform"
 )
@@ -16,6 +21,10 @@ import (
 func (b *Backend) handle(msg []byte) []byte {
 	r := wire.Reader{Buf: msg}
 	op := r.Uvarint()
+	if op == wire.EventOpenShare {
+		share.Handle(r.Buf)
+		return nil
+	}
 	var w wire.Writer
 	win := func(id int) *window { return b.windows[id] }
 	switch op {
@@ -79,12 +88,12 @@ func (b *Backend) handle(msg []byte) []byte {
 		var e wire.OpenURLsEvent
 		e.Decode(&r)
 		var urls, files []string
-		for _, u := range e.URLs {
-			if len(u) > 7 && u[:7] == "file://" {
-				files = append(files, u[7:])
-			} else {
-				urls = append(urls, u)
+		for _, raw := range e.URLs {
+			if path, ok := mobileFilePath(raw); ok {
+				files = append(files, path)
+				continue
 			}
+			urls = append(urls, raw)
 		}
 		if len(urls) > 0 {
 			b.h.OpenURLs(urls)
@@ -246,7 +255,7 @@ func (b *Backend) handle(msg []byte) []byte {
 		e.Decode(&r)
 		b.h.NetworkChanged(platform.NetworkStatus{Online: e.Online, Metered: e.Metered})
 	case wire.EventAsyncResult, wire.EventCaptured, wire.EventMessageBoxResult, wire.EventFilesResult, wire.EventNotifyDone,
-		wire.EventShareResult, wire.EventMenuPicked, wire.EventPluginResult:
+		wire.EventShareResult, wire.EventMenuPicked, wire.EventPluginResult, wire.EventSiteDataDone:
 		// Answers to a request: its number first, then the rest.
 		rest := r
 		req := r.Int()
@@ -255,6 +264,13 @@ func (b *Backend) handle(msg []byte) []byte {
 		var e wire.NotificationClickedEvent
 		e.Decode(&r)
 		b.h.NotificationClicked(e.NotificationID)
+	case wire.EventNotificationAction:
+		var e wire.NotificationActionEvent
+		e.Decode(&r)
+		b.h.NotificationAction(e.NotificationID, e.Action)
+		if e.Req != 0 {
+			b.call(&wire.NotificationActionDone{Req: e.Req}, nil)
+		}
 	default:
 		if !b.handleNavigation(op, &r) {
 			b.handleSurface(op, &r, &w)
@@ -267,6 +283,18 @@ func (b *Backend) handle(msg []byte) []byte {
 		w.Buf = []byte{}
 	}
 	return w.Buf
+}
+
+// mobileFilePath decodes a local file URL from the host. Query strings and
+// fragments are URL metadata, so they do not belong in the filesystem path.
+func mobileFilePath(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") ||
+		(u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
+		u.User != nil || strings.ContainsRune(u.Path, 0) {
+		return "", false
+	}
+	return u.Path, path.IsAbs(u.Path)
 }
 
 // back handles Android's back for the window: its page goes back if it
@@ -300,9 +328,9 @@ func (b *Backend) schemeRequest(e *wire.SchemeRequestEvent) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &schemeRequest{b: b, req: e.Req, cancel: cancel}
 	b.schemes[e.Req] = s
-	header := map[string][]string{}
+	header := textproto.MIMEHeader{}
 	for i := 0; i+1 < len(e.Header); i += 2 {
-		header[e.Header[i]] = append(header[e.Header[i]], e.Header[i+1])
+		header.Add(e.Header[i], e.Header[i+1])
 	}
 	var body io.ReadCloser
 	if e.HasBody {

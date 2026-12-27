@@ -53,6 +53,8 @@ export default defineConfig({
 
 图标是 `resources/icon.png`，或配置里的 `icon`：一个正方形 PNG，最好是 1024×1024。`mygo build` 把它做成 macOS 的 `.icns`、Windows 可执行文件的图标资源，以及 Linux 桌面条目的图标。在同一目录下，同名但带 `-dev` 的文件（`resources/icon-dev.png`）如果存在，就是 `mygo dev` 构建的开发版应用的图标，用来在 Dock 或任务栏中与正式应用区分开；它不会随应用发布。
 
+在 Windows 上，可将 `windows.icon` 设为 `.ico` 文件（如 `art/app.ico`），为任务栏单独绘制小尺寸图标。可执行文件、安装器和卸载器会使用其中的图像，替代从 PNG 生成的图标。如果同目录下有 `art/app-dev.ico`，`mygo dev` 会使用它。
+
 在 macOS 上，`macos.icon` 会添加一个资源目录，macOS 会优先使用它而不是 `.icns`：一个是 `actool` 编译出的 `Assets.car`，其中应用图标名为 `AppIcon`（或 `macos.infoPlist` 设置的 `CFBundleIconName`）；另一个是 Icon Composer `.icon`，即 macOS 26 的分层图标，由 `mygo build` 用 Xcode 26 或更高版本的 `actool` 编译，并用 `actool` 从中渲染出的 `.icns` 替代 PNG 生成的那份。在其他系统上构建，或者编译失败时，构建会跳过 `.icon` 并给出提示，应用仍使用 PNG 生成的 `.icns`。`mygo dev` 显示 `.icns`。
 
 `macos.icon` 也可以指定自备的 `.icns`，替代从 PNG 生成的图标。适合为不同尺寸单独绘制图标的情况，例如在 16 点和 32 点尺寸下采用更紧凑的裁剪，再用 `iconutil` 从 `.iconset` 生成图标文件。`mygo dev` 仍使用 PNG 生成的图标。
@@ -68,7 +70,7 @@ export default defineConfig({
 ```sh
 mkdir -p icon
 xcrun actool AppIcon.icon --compile icon --platform macosx --target-device mac \
-  --minimum-deployment-target 12.0 --app-icon AppIcon \
+  --minimum-deployment-target 13.0 --app-icon AppIcon \
   --output-partial-info-plist icon/partial.plist
 ```
 
@@ -189,6 +191,21 @@ export default defineConfig({
 
 `mygo build` 会生成应用包，为它签名，再放进一个磁盘映像；磁盘映像的窗口会提示用户把应用拖到“应用程序”文件夹。
 
+### 安装包
+
+`macos.formats` 中有 `"pkg"` 时，`mygo build` 还会把应用打成一个安装包 `my-app-1.2.0-arm64.pkg`（命名方式与磁盘映像相同），它把应用安装到 /Applications。Mac App Store 只接受安装包形式的应用，设备管理服务（Jamf、Intune）也安装这种包。安装包由 macOS 自带的 `productbuild` 生成，并用 `macos.installerIdentity` 签名：在 Mac App Store 以外分发时用 Developer ID Installer 身份，设置了 `macos.notarize` 时还会对它进行公证；面向 Mac App Store 时用 3rd Party Mac Developer Installer 身份。没有设置身份时，安装包不签名。
+
+```ts
+export default defineConfig({
+  macos: {
+    signingIdentity: "Developer ID Application: Jane Doe (TEAMID)",
+    installerIdentity: "Developer ID Installer: Jane Doe (TEAMID)",
+    formats: ["dmg", "pkg"],
+    notarize: { keychainProfile: "notary" },
+  },
+});
+```
+
 ### 签名与公证
 
 默认使用 ad hoc 签名，应用能在构建它的 Mac 上运行，但会在其他 Mac 上被 Gatekeeper 拦截。要分发应用，应使用 [Apple Developer Program](https://developer.apple.com/programs/) 提供的 Developer ID 签名，并提交 Apple 公证：
@@ -259,7 +276,7 @@ export default defineConfig({
 });
 ```
 
-`entitlements` 指定一份授权属性列表，用于为应用签名；`helperEntitlements` 则为[辅助可执行文件](#辅助可执行文件)签名。`minimumSystemVersion` 是应用支持的最旧 macOS，默认 12.0。
+`entitlements` 指定一份授权属性列表，用于为应用签名；`helperEntitlements` 则为[辅助可执行文件](#辅助可执行文件)签名。`minimumSystemVersion` 是应用支持的最旧 macOS，默认也最早是 13.0：Go 编译的程序只能在 macOS 13 及更高版本上运行。
 
 ### 描述文件
 
@@ -310,6 +327,8 @@ export default defineConfig({
 `mygo build` 把每个扩展复制进 `Contents/PlugIns`，并在签名应用之前用 `signingIdentity` 为它签名：使用 Developer ID 时启用强化运行时并加上时间戳，同时保留它签名时的授权。随后应用从内到外逐个签名，而不用 `codesign --deep`，因为后者会用应用的授权替换扩展自己的授权。扩展的标识符必须以应用的标识符加一个点开头，如 `com.example.app.share`。请以 Release 配置构建扩展：Xcode 给调试构建加上的 `com.apple.security.get-task-allow` 授权会被扩展保留下来，而公证会拒绝它。在其他系统上构建时不签名，只能读取 XML 格式的 `Info.plist`。
 
 `mygo dev` 不带上扩展，所以开发应用不会在“共享”菜单中再添一份。构建出的应用运行过一次后，`pluginkit -m -i com.example.app.share` 可以查看 macOS 是否找到了扩展。
+
+iOS 上的应用扩展——WidgetKit 小组件、ActivityKit 实时活动的 widget 或 Network Extension 的 packet tunnel——是应用 `PlugIns/` 中扁平的包，每个都有自己的描述文件。它们在 [`ios.extensions`](mobile/building.md#应用扩展) 中配置。
 
 ### Mac App Store
 
@@ -433,6 +452,8 @@ export default defineConfig({
 });
 ```
 
+签名通常也会缩短首次启动的时间。对没见过的可执行文件，Windows 会在应用的任何代码运行之前先检查它，因此安装或更新后的第一次启动可能需要一秒或更久，之后的启动则很快。检查针对每个新文件，与它由什么构建无关：一个很小的未签名程序也要等差不多久。在一台 Windows 11 虚拟机上，智能应用控制处于评估模式（新安装的系统最初就是如此），未签名的 MyGo 应用首次启动约 1.6 秒后才显示第一个窗口，之后的启动不到 0.1 秒。至于这台机器从未运行过的其他程序，已签名的启动需要 0.2 到 0.3 秒，未签名的需要 0.3 到 2 秒。
+
 ## Linux
 
 `mygo build` 生成可执行文件（以应用的 [`slug`](configuration.md#应用) 命名，默认为应用名的小写形式）、桌面条目和图标，以及 Debian 和 RPM 包。这些包将应用安装到 `/opt/my-app`，并安装桌面条目、图标，注册 URL 协议和文件类型：
@@ -454,6 +475,29 @@ export default defineConfig({
 ```
 
 这些包依赖 GTK 4.14 或更高版本，即 MyGo 能运行的最低版本（Debian 包中为 `libgtk-4-1 (>= 4.14)`，PKGBUILD 中为 `gtk4>=1:4.14`，RPM 包中为 GTK 的库加上 `(gtk4 >= 4.14 or libgtk-4-1 >= 4.14)`，即 Fedora 或 openSUSE 的包），以及 WebKitGTK 6.0；`depends` 可以为每种格式（`deb`、`rpm` 和 `arch`）添加更多包，也可以接受一个 Debian 包列表（如 `["libnotify4"]`），由 MyGo 映射到它知道的 Arch Linux 和 RPM 包。
+
+应用导入的包可以在自己的 `mygo-plugin.json`（与源码放在一起）里用 `linux` 键声明它需要的 Linux 包：
+
+```json
+{
+  "linux": {
+    "depends": {
+      "deb": ["gstreamer1.0-plugins-base"],
+      "rpm": ["gstreamer1-plugins-base"],
+      "arch": ["gst-plugins-base"]
+    },
+    "recommends": {
+      "deb": ["gstreamer1.0-libav"],
+      "rpm": ["gstreamer1-plugin-libav"],
+      "arch": ["gst-libav: h.264 and aac"]
+    }
+  }
+}
+```
+
+每种格式的包都按确切的名字写出，与 `linux.depends` 一样，而且只接受对象形式：包的作者知道每种格式的包名。应用依赖它的包所依赖的包（Debian 包的 `Depends:`、RPM 的 requires、PKGBUILD 的 `depends`），也推荐它们推荐的包（Debian 包的 `Recommends:`、RPM 的 recommends、PKGBUILD 的 `optdepends`）；应用自己已经依赖的包不会再次被推荐。Arch Linux 的推荐项可以在冒号后带上原因，就像 PKGBUILD 的 `optdepends` 那样。
+
+每个应用都会推荐存放密钥的系统密钥环（Debian 的 `libsecret-1-0`、RPM 的 `libsecret-1.so.0`、Arch Linux 的 `libsecret`），大多数桌面系统上已经有了。托盘图标不需要任何库：应用直接在会话总线上以 StatusNotifierItem 提供它，由桌面的面板显示（KDE Plasma 和大多数面板都支持；GNOME 需要 AppIndicator 扩展，Ubuntu 自带）。
 完全不显示网页的应用（窗口和 `ui.WebView` 中都没有网页），例如[原生 UI](native.md) 应用，只需要 GTK。设置 `webview: false` 后，包依赖不再包含 WebKitGTK，`install.sh` 和在项目中运行的 `mygo doctor` 也不再检查它，因为应用不会加载它。
 `maintainer` 默认取 package.json 的 `author`，否则取应用名称。
 `comment` 在桌面条目和包中描述应用，`categories` 把它放进应用程序菜单（默认 `Utility`）。
@@ -491,6 +535,7 @@ makepkg -si
 | `url` | package.json 的 `homepage`，否则为 `updates.github` 的仓库 |
 | `license` | mygo.json 中的 `license`，否则 package.json 中的，否则 `LicenseRef-custom` |
 | `depends` | `gtk4>=1:4.14`；除非 `linux.webview` 为 `false`，否则还有 `webkitgtk-6.0`；然后是 `linux.depends.arch`。当 `linux.depends` 是 Debian 包列表时，则是其中每个 Debian 包对应的、MyGo 知道的 Arch Linux 包，如 `libnotify4` 对应 `libnotify`；对于找不到对应 Arch Linux 包的 Debian 包，构建会发出警告并将其省略 |
+| `optdepends` | 应用推荐的包：它的包所推荐的包（冒号后带原因），以及系统密钥环 |
 
 `-upload` 不会带上 PKGBUILD：PKGBUILD 打包的是它旁边的归档，而每个架构都有自己的 PKGBUILD。把它连同图标复制到从发布版本中下载的归档旁边，就能为该发布版本打包。
 
@@ -514,6 +559,7 @@ sh install.sh --uninstall   # keeps the settings and data of the app
 ```
 
 再次运行会在已安装版本之上安装它找到的版本；指向应用已不再使用的名称的链接（slug 除外）会保留，就像用户自己创建的链接一样，直到 `--uninstall` 移除 `~/.local/bin` 中所有指向应用的链接。
+应用需要 GTK 4.14 或更高版本：系统的库缓存中的 GTK 4 比它旧，或只有 GTK 3 而没有 GTK 4 时，`install.sh` 不安装任何东西，并说明系统中是哪个 GTK 以及该怎么做。无法判断，或完全没有 GTK（如服务器）时，照常安装。
 应用需要 WebKitGTK，而 `install.sh` 不安装它：系统的库缓存中没有它时，脚本会在安装后说明这一点，并给出在 Debian、Ubuntu、Fedora、Arch 和 openSUSE 上安装它的命令，除非 `linux.webview` 为 `false`。
 应用自我更新时，会重新注册新版本的桌面条目和文件类型，因此新添加的 URL 协议或文件类型也会生效。希望通过系统包管理器更新应用时，可使用 Debian 或 RPM 包；其他情况可使用 `install.sh`，以便应用在 Linux 上自我更新。
 
@@ -562,7 +608,7 @@ resources/darwin/
 
 ## URL 协议与文件类型
 
-配置中的 `urlSchemes` 和 `fileAssociations`（见[深度链接](app.md#深度链接)和[文件关联](app.md#文件关联)）由每个包注册：macOS 应用的 `Info.plist`、Windows 安装程序，以及 Linux 桌面条目、安装脚本、Debian 和 RPM 包和 PKGBUILD。
+配置中的 `urlSchemes` 和 `fileAssociations`（见[深度链接](app.md#深度链接)和[文件关联](app.md#文件关联)）由每个包按关联的可选 `platforms` 筛选后注册：macOS 应用的 `Info.plist`、Windows 安装程序，以及 Linux 桌面条目、安装脚本、Debian 和 RPM 包和 PKGBUILD。
 
 ## 发布
 

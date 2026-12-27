@@ -5,10 +5,12 @@
 //
 // An attribute decodes into ui's resolved style, a struct package style
 // cannot name, as ui imports style. Its layout is told here instead, by
-// units generated from it (units.go: go test ./ui -run TestStyleUnits
-// -update): where each property lies in the struct, how large it is and
-// whether it holds pointers. Decoders write a property at its offset and
-// mark its unit set; merges copy the units one style sets over another.
+// units generated from it (units.go, and units64.go and units32.go for
+// targets of 64-bit and of 32-bit pointers: go test ./ui -run
+// TestStyleUnits -update): where each property lies in the struct, how
+// large it is and whether it holds pointers. Decoders write a property
+// at its offset and mark its unit set; merges copy the units one style
+// sets over another.
 // Package ui checks the units against its struct as it starts, so that a
 // stale table panics rather than writes in the wrong place.
 package styleattr
@@ -247,17 +249,49 @@ func putWordsSized(p unsafe.Pointer, x *Attr, n uint8) {
 	case 1:
 		*(*uint8)(at) = uint8(x.a)
 	case 2:
-		*(*uint16)(at) = uint16(x.a)
+		*(*[2]byte)(at) = [2]byte{byte(x.a), byte(x.a >> 8)}
 	case 4:
-		*(*uint32)(at) = uint32(x.a)
+		if op.Off&3 == 0 {
+			*(*uint32)(at) = uint32(x.a)
+		} else {
+			w := uint32(x.a)
+			*(*[4]byte)(at) = *(*[4]byte)(unsafe.Pointer(&w))
+		}
 	case 8:
-		*(*uint64)(at) = x.a
+		if op.Off&7 == 0 {
+			*(*uint64)(at) = x.a
+		} else if op.Off&3 == 0 {
+			*(*uint32)(at) = uint32(x.a)
+			*(*uint32)(unsafe.Add(at, 4)) = uint32(x.a >> 32)
+		} else {
+			w := x.a
+			*(*[8]byte)(at) = *(*[8]byte)(unsafe.Pointer(&w))
+		}
 	case 12:
-		*(*uint64)(at) = x.a
-		*(*uint32)(unsafe.Add(at, 8)) = uint32(x.b)
+		if op.Off&7 == 0 {
+			*(*uint64)(at) = x.a
+			*(*uint32)(unsafe.Add(at, 8)) = uint32(x.b)
+		} else if op.Off&3 == 0 {
+			*(*uint32)(at) = uint32(x.a)
+			*(*uint32)(unsafe.Add(at, 4)) = uint32(x.a >> 32)
+			*(*uint32)(unsafe.Add(at, 8)) = uint32(x.b)
+		} else {
+			w := [2]uint64{x.a, x.b}
+			*(*[12]byte)(at) = *(*[12]byte)(unsafe.Pointer(&w))
+		}
 	case 16:
-		*(*uint64)(at) = x.a
-		*(*uint64)(unsafe.Add(at, 8)) = x.b
+		if op.Off&7 == 0 {
+			*(*uint64)(at) = x.a
+			*(*uint64)(unsafe.Add(at, 8)) = x.b
+		} else if op.Off&3 == 0 {
+			*(*uint32)(at) = uint32(x.a)
+			*(*uint32)(unsafe.Add(at, 4)) = uint32(x.a >> 32)
+			*(*uint32)(unsafe.Add(at, 8)) = uint32(x.b)
+			*(*uint32)(unsafe.Add(at, 12)) = uint32(x.b >> 32)
+		} else {
+			w := [2]uint64{x.a, x.b}
+			*(*[16]byte)(at) = *(*[16]byte)(unsafe.Pointer(&w))
+		}
 	default:
 		w := [2]uint64{x.a, x.b}
 		copy(unsafe.Slice((*byte)(at), n), unsafe.Slice((*byte)(unsafe.Pointer(&w)), n))
@@ -311,26 +345,36 @@ func MergeOwn(dst, src unsafe.Pointer) {
 	m := Mask(src)
 	d := Mask(dst)
 	for w := range m {
-		for set := m[w] &^ stateUnits[w]; set != 0; set &= set - 1 {
+		set := m[w] &^ stateUnits[w]
+		if set == 0 {
+			continue
+		}
+		d[w] |= set
+		for ; set != 0; set &= set - 1 {
 			copyUnit(dst, src, &Units[w*64+bits.TrailingZeros64(set)])
 		}
-		d[w] |= m[w] &^ stateUnits[w]
 	}
 }
 
 // Merge copies the units src sets over dst, joining the styles of its
 // states into those of dst with j.
 func Merge(dst, src unsafe.Pointer, j Joiner) {
-	MergeOwn(dst, src)
 	m := Mask(src)
 	d := Mask(dst)
 	for w := range m {
-		for set := m[w] & stateUnits[w]; set != 0; set &= set - 1 {
+		mw := m[w]
+		if mw == 0 {
+			continue
+		}
+		for set := mw &^ stateUnits[w]; set != 0; set &= set - 1 {
+			copyUnit(dst, src, &Units[w*64+bits.TrailingZeros64(set)])
+		}
+		for set := mw & stateUnits[w]; set != 0; set &= set - 1 {
 			u := &Units[w*64+bits.TrailingZeros64(set)]
 			at := (*unsafe.Pointer)(unsafe.Add(dst, uintptr(u.Off)))
 			*at = j.Join(*at, *(*unsafe.Pointer)(unsafe.Add(src, uintptr(u.Off))))
 		}
-		d[w] |= m[w] & stateUnits[w]
+		d[w] |= mw
 	}
 }
 
@@ -356,11 +400,24 @@ func copyUnit(dst, src unsafe.Pointer, u *Unit) {
 		case 1:
 			*(*uint8)(d) = *(*uint8)(s)
 		case 2:
-			*(*uint16)(d) = *(*uint16)(s)
+			*(*[2]byte)(d) = *(*[2]byte)(s)
 		case 4:
-			*(*uint32)(d) = *(*uint32)(s)
+			if u.Off&3 == 0 {
+				*(*uint32)(d) = *(*uint32)(s)
+			} else {
+				*(*[4]byte)(d) = *(*[4]byte)(s)
+			}
 		case 8:
-			*(*uint64)(d) = *(*uint64)(s)
+			if u.Off&7 == 0 {
+				*(*uint64)(d) = *(*uint64)(s)
+			} else if u.Off&3 == 0 {
+				*(*uint32)(d) = *(*uint32)(s)
+				*(*uint32)(unsafe.Add(d, 4)) = *(*uint32)(unsafe.Add(s, 4))
+			} else {
+				*(*[8]byte)(d) = *(*[8]byte)(s)
+			}
+		case 12:
+			*(*[12]byte)(d) = *(*[12]byte)(s)
 		default:
 			copy(unsafe.Slice((*byte)(d), u.Size), unsafe.Slice((*byte)(s), u.Size))
 		}
@@ -386,15 +443,163 @@ func CopyChanged(dst, src unsafe.Pointer, u uint) bool {
 	return true
 }
 
+// DiffSetUnits compares the units marked set in a against b (whose set mask
+// must equal a's) and returns the mask of units whose values differ.
+func DiffSetUnits(a, b unsafe.Pointer) (diff [MaskWords]uint64) {
+	m := Mask(a)
+	for w, bitsOf := range m {
+		if bitsOf == 0 {
+			continue
+		}
+		var d uint64
+		for ; bitsOf != 0; bitsOf &= bitsOf - 1 {
+			bit := uint(bits.TrailingZeros64(bitsOf))
+			un := &Units[w*64+int(bit)]
+			pa, pb := unsafe.Add(a, uintptr(un.Off)), unsafe.Add(b, uintptr(un.Off))
+			var eq bool
+			switch un.Kind {
+			case UnitBytes:
+				switch un.Size {
+				case 1:
+					eq = *(*uint8)(pa) == *(*uint8)(pb)
+				case 2:
+					eq = *(*[2]byte)(pa) == *(*[2]byte)(pb)
+				case 4:
+					if un.Off&3 == 0 {
+						eq = *(*uint32)(pa) == *(*uint32)(pb)
+					} else {
+						eq = *(*[4]byte)(pa) == *(*[4]byte)(pb)
+					}
+				case 8:
+					if un.Off&7 == 0 {
+						eq = *(*uint64)(pa) == *(*uint64)(pb)
+					} else if un.Off&3 == 0 {
+						eq = *(*uint32)(pa) == *(*uint32)(pb) &&
+							*(*uint32)(unsafe.Add(pa, 4)) == *(*uint32)(unsafe.Add(pb, 4))
+					} else {
+						eq = *(*[8]byte)(pa) == *(*[8]byte)(pb)
+					}
+				case 12:
+					if un.Off&3 == 0 {
+						eq = *(*uint32)(pa) == *(*uint32)(pb) &&
+							*(*uint32)(unsafe.Add(pa, 4)) == *(*uint32)(unsafe.Add(pb, 4)) &&
+							*(*uint32)(unsafe.Add(pa, 8)) == *(*uint32)(unsafe.Add(pb, 8))
+					} else {
+						eq = *(*[12]byte)(pa) == *(*[12]byte)(pb)
+					}
+				case 16:
+					if un.Off&3 == 0 {
+						eq = *(*uint32)(pa) == *(*uint32)(pb) &&
+							*(*uint32)(unsafe.Add(pa, 4)) == *(*uint32)(unsafe.Add(pb, 4)) &&
+							*(*uint32)(unsafe.Add(pa, 8)) == *(*uint32)(unsafe.Add(pb, 8)) &&
+							*(*uint32)(unsafe.Add(pa, 12)) == *(*uint32)(unsafe.Add(pb, 12))
+					} else {
+						eq = *(*[16]byte)(pa) == *(*[16]byte)(pb)
+					}
+				case 20:
+					if un.Off&3 == 0 {
+						eq = *(*uint32)(pa) == *(*uint32)(pb) &&
+							*(*uint32)(unsafe.Add(pa, 4)) == *(*uint32)(unsafe.Add(pb, 4)) &&
+							*(*uint32)(unsafe.Add(pa, 8)) == *(*uint32)(unsafe.Add(pb, 8)) &&
+							*(*uint32)(unsafe.Add(pa, 12)) == *(*uint32)(unsafe.Add(pb, 12)) &&
+							*(*uint32)(unsafe.Add(pa, 16)) == *(*uint32)(unsafe.Add(pb, 16))
+					} else {
+						eq = *(*[20]byte)(pa) == *(*[20]byte)(pb)
+					}
+				case 24:
+					if un.Off&3 == 0 {
+						eq = *(*uint32)(pa) == *(*uint32)(pb) &&
+							*(*uint32)(unsafe.Add(pa, 4)) == *(*uint32)(unsafe.Add(pb, 4)) &&
+							*(*uint32)(unsafe.Add(pa, 8)) == *(*uint32)(unsafe.Add(pb, 8)) &&
+							*(*uint32)(unsafe.Add(pa, 12)) == *(*uint32)(unsafe.Add(pb, 12)) &&
+							*(*uint32)(unsafe.Add(pa, 16)) == *(*uint32)(unsafe.Add(pb, 16)) &&
+							*(*uint32)(unsafe.Add(pa, 20)) == *(*uint32)(unsafe.Add(pb, 20))
+					} else {
+						eq = *(*[24]byte)(pa) == *(*[24]byte)(pb)
+					}
+				default:
+					n := int(un.Size)
+					eq = unsafe.String((*byte)(pa), n) == unsafe.String((*byte)(pb), n)
+				}
+			case UnitPointer, UnitState:
+				eq = *(*unsafe.Pointer)(pa) == *(*unsafe.Pointer)(pb)
+			case UnitString:
+				eq = *(*string)(pa) == *(*string)(pb)
+			case UnitInterface:
+				eq = *(*[2]unsafe.Pointer)(pa) == *(*[2]unsafe.Pointer)(pb)
+			}
+			if !eq {
+				d |= 1 << bit
+			}
+		}
+		diff[w] = d
+	}
+	return diff
+}
+
+// ClearMask zeroes every unit marked in mask in the resolved style at p
+// without modifying p's set mask.
+func ClearMask(p unsafe.Pointer, mask *[MaskWords]uint64) {
+	for w, bitsOf := range mask {
+		for ; bitsOf != 0; bitsOf &= bitsOf - 1 {
+			clearUnit(p, &Units[w*64+bits.TrailingZeros64(bitsOf)])
+		}
+	}
+}
+
 // Clear zeroes unit u of the resolved style at p and marks it set, as
 // an attribute does that takes away what another set (BorderWidth taking
 // away the sides Borders set).
 func Clear(p unsafe.Pointer, u uint) {
-	un := &Units[u]
+	clearUnit(p, &Units[u])
+	Mark(p, u)
+}
+
+// ClearSet zeroes every unit marked set in the resolved style at p and clears
+// its set mask. Valid for a style that started zero and was only written
+// through styleattr ops.
+func ClearSet(p unsafe.Pointer) {
+	m := Mask(p)
+	for w, bitsOf := range m {
+		if bitsOf == 0 {
+			continue
+		}
+		for ; bitsOf != 0; bitsOf &= bitsOf - 1 {
+			clearUnit(p, &Units[w*64+bits.TrailingZeros64(bitsOf)])
+		}
+		m[w] = 0
+	}
+}
+
+func clearUnit(p unsafe.Pointer, un *Unit) {
 	d := unsafe.Add(p, uintptr(un.Off))
 	switch un.Kind {
 	case UnitBytes:
-		clear(unsafe.Slice((*byte)(d), un.Size))
+		switch un.Size {
+		case 1:
+			*(*uint8)(d) = 0
+		case 2:
+			*(*[2]byte)(d) = [2]byte{}
+		case 4:
+			if un.Off&3 == 0 {
+				*(*uint32)(d) = 0
+			} else {
+				*(*[4]byte)(d) = [4]byte{}
+			}
+		case 8:
+			if un.Off&7 == 0 {
+				*(*uint64)(d) = 0
+			} else if un.Off&3 == 0 {
+				*(*uint32)(d) = 0
+				*(*uint32)(unsafe.Add(d, 4)) = 0
+			} else {
+				*(*[8]byte)(d) = [8]byte{}
+			}
+		case 12:
+			*(*[12]byte)(d) = [12]byte{}
+		default:
+			clear(unsafe.Slice((*byte)(d), un.Size))
+		}
 	case UnitPointer, UnitState:
 		*(*unsafe.Pointer)(d) = nil
 	case UnitString:
@@ -402,7 +607,6 @@ func Clear(p unsafe.Pointer, u uint) {
 	case UnitInterface:
 		*(*[2]unsafe.Pointer)(d) = [2]unsafe.Pointer{}
 	}
-	Mark(p, u)
 }
 
 // A UnitKind is how a unit holds its value.
@@ -475,8 +679,12 @@ func EachState(p unsafe.Pointer, fn func(at *unsafe.Pointer)) {
 // Uses is package ui's, which the attributes needing code of their own
 // tell as they are decoded or evaluated, so that an app links that code
 // only as it makes one of them, as Host's methods are: BreakAll that a
-// text may break its lines between any graphemes (s.BreakAll).
-var Uses interface{ BreakAll() }
+// text may break its lines between any graphemes (s.BreakAll),
+// TextBoxTrim that it may trim its box (s.TextBoxTrim).
+var Uses interface {
+	BreakAll()
+	TextBoxTrim()
+}
 
 // DecodeConsts decodes the constant attributes of a bundle into the
 // resolved style m, as package style decodes them (set by it).

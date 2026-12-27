@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,76 @@ func TestListReorder(t *testing.T) {
 	}
 }
 
+func TestListReorderDragMissed(t *testing.T) {
+	for _, at := range []Point{{50, -20}, {50, 400}, {50, 450}, {-20, 60}, {320, 60}, {50, 300}, {50, 5}} {
+		for _, handler := range []bool{true, false} {
+			t.Run(fmt.Sprint(at, handler), func(t *testing.T) {
+				items := NewSignalFunc([]string{"a", "b", "c"}, nil)
+				var moved []int
+				var missed []Point
+				tt := NewTester(func() {
+					List(items, func(s string) string { return s }, func(s string, r ListRow) {
+						if handler {
+							r.Element().OnDragMissed(func(p Point) { missed = append(missed, p) })
+						}
+						Text(s)
+					}).RowHeight(30).Style(style.Width(200), style.Height(180)).Reorder(func(rows []int, to int) { moved = append(moved, to) })
+				}, 300, 400)
+				tt.Press(textBox(tt, "b").Center(), 0)
+				tt.MoveTo(Point{50, 55})
+				tt.MoveTo(at)
+				tt.Release(at)
+				t.Logf("to=%v missed=%v", moved, missed)
+				if handler && (at.X < 0 || at.X >= 300 || at.Y < 0 || at.Y >= 400) && (len(moved) != 0 || len(missed) != 1 || missed[0] != at) {
+					t.Error("expected one outside miss")
+				}
+				if at.X == 50 && (!handler || (at.Y >= 0 && at.Y < 400)) {
+					want := 3
+					if at.Y < 15 {
+						want = 0
+					}
+					if len(moved) != 1 || moved[0] != want || len(missed) != 0 {
+						t.Error("expected edge reorder")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestListReorderDragMissedAfterScroll(t *testing.T) {
+	for _, side := range []bool{true, false} {
+		var moved []int
+		var missed []int
+		var list *ListElement[int, int]
+		tt := NewTester(func() {
+			list = List(ints(100), self, func(i int, r ListRow) {
+				r.Element().OnDragMissed(func(p Point) { missed = append(missed, i) })
+				Text(fmt.Sprint("row ", i))
+			}).RowHeight(30).Style(style.Width(200), style.Height(180)).Reorder(func(rows []int, to int) { moved = append(moved, to) })
+		}, 300, 400)
+		tt.Press(textBox(tt, "row 1").Center(), 0)
+		tt.MoveTo(Point{50, 179})
+		for range 90 {
+			tt.Frame()
+		}
+		first, last := list.Visible()
+		if first <= 1 {
+			t.Fatal("source row did not scroll away")
+		}
+		at := Point{50, 450}
+		if side {
+			at = Point{-20, 90}
+		}
+		tt.MoveTo(at)
+		tt.Release(at)
+		t.Logf("at=%v visible=%d..%d moved=%v missed=%v", at, first, last, moved, missed)
+		if len(missed) != 1 || missed[0] != 1 || len(moved) != 0 {
+			t.Error("lost tear off")
+		}
+	}
+}
+
 func TestListReorderChosenRows(t *testing.T) {
 	tt, items, moves, set := reorderTester(t, true, false)
 	tt.Click("c")
@@ -94,6 +165,89 @@ func TestListReorderChosenRows(t *testing.T) {
 	tt.Click("e")
 	if got := set.PeekKeys(); !slices.Equal(got, []string{"e"}) {
 		t.Errorf("chosen %v after a click", got)
+	}
+}
+
+// TestListReorderItemsChanged changes the items while rows are dragged, as
+// a sync does: the rows dragged move, wherever they are by then, and
+// nothing does once they are gone.
+func TestListReorderItemsChanged(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		chosen []string
+		now    string
+		moves  [][]int
+		items  string
+	}{
+		{"more before", nil, "xyabcdef", [][]int{{5, 0}}, "dxyabcef"},
+		{"fewer before", nil, "cdef", [][]int{{1, 0}}, "dcef"},
+		{"fewer than its place", nil, "ad", [][]int{{1, 0}}, "da"},
+		{"another order", nil, "fedcba", [][]int{{2, 0}}, "dfecba"},
+		{"first already", nil, "dabcef", nil, "dabcef"},
+		{"gone", nil, "abcef", nil, "abcef"},
+		{"chosen", []string{"b", "d"}, "xdeb", [][]int{{1, 3, 0}}, "dbxe"},
+		{"one chosen gone", []string{"b", "d"}, "xacd", [][]int{{3, 0}}, "dxac"},
+		{"all chosen gone", []string{"b", "d"}, "xac", nil, "xac"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tt, items, moves, set := reorderTester(t, c.chosen != nil, false)
+			for _, k := range c.chosen {
+				set.Add(k)
+			}
+			tt.Frame()
+			a, d := textBox(tt, "a"), textBox(tt, "d")
+			tt.Press(d.Center(), 0)
+			tt.MoveTo(Point{a.X, a.Y + 2})
+			items.Set(strings.Split(c.now, ""))
+			tt.Frame()
+			tt.Release(Point{a.X, a.Y + 2})
+			if got := strings.Join(items.Peek(), ""); !slices.EqualFunc(*moves, c.moves, slices.Equal) || got != c.items {
+				t.Errorf("moves %v, items %q; want %v, %q", *moves, got, c.moves, c.items)
+			}
+		})
+	}
+}
+
+// TestListDragItemsChangedAfterPress changes the items between the press
+// on a row and the move that drags it, before the list lays them out: the
+// row pressed is dragged, to reorder (Reorder) or out (DragRows), and none
+// is when it is gone.
+func TestListDragItemsChangedAfterPress(t *testing.T) {
+	for _, c := range []struct {
+		now     string
+		moves   [][]int
+		dragged [][]int
+	}{
+		{"xyabcdef", [][]int{{5, 0}}, [][]int{{5}}},
+		{"abcef", nil, nil},
+	} {
+		tt, items, moves, _ := reorderTester(t, false, false)
+		a, d := textBox(tt, "a"), textBox(tt, "d")
+		tt.Press(d.Center(), 0)
+		items.Set(strings.Split(c.now, ""))
+		tt.MoveTo(Point{a.X, a.Y + 2})
+		tt.Release(Point{a.X, a.Y + 2})
+		if !slices.EqualFunc(*moves, c.moves, slices.Equal) {
+			t.Errorf("%s: moves %v, want %v", c.now, *moves, c.moves)
+		}
+
+		var dragged [][]int
+		items = NewSignalFunc(strings.Split("abcdef", ""), nil)
+		tt = NewTester(func() {
+			List(items, func(s string) string { return s }, func(s string, _ ListRow) { Text(s) }).RowHeight(30).
+				DragRows(func(rows []int) any {
+					dragged = append(dragged, slices.Clone(rows))
+					return "rows"
+				})
+		}, 300, 400)
+		d = textBox(tt, "d")
+		tt.Press(d.Center(), 0)
+		items.Set(strings.Split(c.now, ""))
+		tt.MoveTo(Point{a.X, a.Y + 2})
+		tt.Release(Point{a.X, a.Y + 2})
+		if !slices.EqualFunc(dragged, c.dragged, slices.Equal) {
+			t.Errorf("%s: dragged out %v, want %v", c.now, dragged, c.dragged)
+		}
 	}
 }
 
@@ -198,8 +352,8 @@ func rowNodeOf(tt *Tester, s string) nodeID {
 // visible returns the rows the virtual container of the window shows.
 func visible(tt *Tester) (int, int) {
 	for id := range tt.e.nodes {
-		if x := tt.e.ext[nodeID(id)]; x != nil && x.virt != nil {
-			if v, ok := x.virt.(*virtual[string, string]); ok {
+		if x := tt.e.ext[nodeID(id)]; x != nil && x.scroll.virt != nil {
+			if v, ok := x.scroll.virt.(*virtual[string, string]); ok {
 				return v.first, v.last
 			}
 		}
@@ -218,4 +372,25 @@ func paints(tt *Tester, ok func(sceneOp) bool) bool {
 		}
 	}
 	return false
+}
+
+// A finger reorders a list's rows once it held one: moving sooner
+// scrolls, as ItemTouchHelper's long press drag.
+func TestListReorderFinger(t *testing.T) {
+	tt, items, moves, _ := reorderTester(t, false, false)
+	tt.e.enableTouch()
+	tt.Frame()
+	b, d := textBox(tt, "b"), textBox(tt, "d")
+	rd := tt.e.absRect(rowNodeOf(tt, "d"))
+	tt.FingerDown(b.Center())
+	tt.Advance(600 * time.Millisecond)
+	to := Point{d.X, rd.Y + rd.H - 2}
+	for i := 1; i <= 4; i++ {
+		tt.Advance(16 * time.Millisecond)
+		tt.FingerMove(Point{b.Center().X, b.Center().Y + (to.Y-b.Center().Y)*float32(i)/4})
+	}
+	tt.FingerUp(Point{b.Center().X, to.Y})
+	if len(*moves) != 1 || !slices.Equal((*moves)[0], []int{1, 4}) || !slices.Equal(items.Peek(), []string{"a", "c", "d", "b", "e", "f"}) {
+		t.Fatalf("moves %v, items %q", *moves, items.Peek())
+	}
 }

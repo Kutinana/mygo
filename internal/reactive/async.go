@@ -35,7 +35,7 @@ type asyncNode interface {
 	// pending reports whether a newer value is on its way, and pendNode
 	// is the node that changes as that does.
 	pending() bool
-	pendNode() *node
+	pendNode() *sourceNode
 	// retry asks again, for an error boundary's reset.
 	retry()
 }
@@ -49,21 +49,28 @@ type asyncNode interface {
 // as it stands. SetPending says a newer value is on its way, which
 // IsPending reports.
 type Async[T any] struct {
-	n     node
-	pend  node
+	n    node
+	pend sourceNode
+	// errN is the node that changes as Error does.
+	errN  sourceNode
 	value T
+	// has is whether a value landed once (Resolve).
+	has bool
 	// waiting is whether a newer value is on its way (SetPending).
 	waiting bool
-	again   func()
+	// stale is the error that Stale landed, while the value stays.
+	stale error
+	again func()
 }
 
 // NewAsync returns an Async with no value yet, belonging to the current
 // owner: as it goes, the Async holds no error.
 func NewAsync[T any]() *Async[T] {
 	a := &Async[T]{}
-	a.n = node{kind: kindAsync, status: notReady}
+	a.n.sourceNode = sourceNode{kind: kindAsync, status: notReady}
 	a.n.self = asyncSelf[T]{a}
-	a.pend = node{kind: kindSignal}
+	a.pend = sourceNode{kind: kindSignal}
+	a.errN = sourceNode{kind: kindSignal}
 	adopt(&a.n)
 	return a
 }
@@ -71,9 +78,9 @@ func NewAsync[T any]() *Async[T] {
 // asyncSelf is an Async as its node's self, without allocating.
 type asyncSelf[T any] struct{ a *Async[T] }
 
-func (s asyncSelf[T]) compute() bool   { return false }
-func (s asyncSelf[T]) pending() bool   { return s.a.waiting }
-func (s asyncSelf[T]) pendNode() *node { return &s.a.pend }
+func (s asyncSelf[T]) compute() bool         { return false }
+func (s asyncSelf[T]) pending() bool         { return s.a.waiting }
+func (s asyncSelf[T]) pendNode() *sourceNode { return &s.a.pend }
 func (s asyncSelf[T]) retry() {
 	if s.a.again != nil {
 		s.a.again()
@@ -84,7 +91,7 @@ func (s asyncSelf[T]) retry() {
 // Read there before the first value, or after a failure, it stops that
 // memo or effect (see Async).
 func (a *Async[T]) Get() T {
-	track(&a.n)
+	track(&a.n.sourceNode)
 	if a.n.status&(notReady|errored) != 0 {
 		throwStatus(&a.n)
 	}
@@ -98,6 +105,9 @@ func (a *Async[T]) Peek() T { return a.value }
 // Ready reports, untracked, whether a value or an error landed.
 func (a *Async[T]) Ready() bool { return a.n.status&notReady == 0 }
 
+// Disposed reports whether the Async went with its owner.
+func (a *Async[T]) Disposed() bool { return a.n.flags&disposed != 0 }
+
 // Err returns, untracked, the error it holds, nil when none.
 func (a *Async[T]) Err() error {
 	if e := rt.errs[&a.n]; e != nil {
@@ -106,32 +116,65 @@ func (a *Async[T]) Err() error {
 	return nil
 }
 
+// Error returns the error its work failed with last, held (Reject) or
+// beside the value (Stale), nil when none, and subscribes the memo or
+// effect running to it. Reading it never stops that memo or effect.
+func (a *Async[T]) Error() error {
+	track(&a.errN)
+	if err := a.Err(); err != nil {
+		return err
+	}
+	return a.stale
+}
+
 // Resolve lands v: the Async is ready, holds no error, and no newer value
 // is on its way. What reads it runs again, even when v equals the value
 // before.
 func (a *Async[T]) Resolve(v T) {
+	if a.Disposed() {
+		return
+	}
 	a.value = v
+	a.has = true
 	a.settle(0, nil)
 }
 
 // Reject lands err in place of a value: what reads it fails with it until
 // a value lands. The value before stays, for Peek.
 func (a *Async[T]) Reject(err error) {
+	if a.Disposed() {
+		return
+	}
 	a.settle(errored, &AsyncError{Err: err})
 }
 
-func (a *Async[T]) settle(st status, err *AsyncError) {
-	if a.n.flags&disposed != 0 {
+// Stale lands err beside the value, which stays: what reads the value
+// keeps it, no newer value is on its way, and Error reports err until a
+// value lands. Before a first value, or while it holds an error, there is
+// no value to keep: Stale is Reject.
+func (a *Async[T]) Stale(err error) {
+	if a.Disposed() {
 		return
 	}
-	rt.batch++
-	defer func() {
-		rt.batch--
-		if rt.batch == 0 && rt.computing == 0 {
-			flush()
-		}
-	}()
+	if !a.has || a.n.status&(notReady|errored) != 0 {
+		a.Reject(err)
+		return
+	}
+	enterBatch()
+	defer exitBatch()
 	a.SetPending(false)
+	a.stale = err
+	changed(&a.errN)
+}
+
+func (a *Async[T]) settle(st status, err *AsyncError) {
+	enterBatch()
+	defer exitBatch()
+	a.SetPending(false)
+	if a.n.status&errored != 0 || a.stale != nil || err != nil {
+		a.stale = nil
+		changed(&a.errN)
+	}
 	if a.n.status&errored != 0 {
 		delete(rt.errs, &a.n)
 	}
@@ -142,7 +185,7 @@ func (a *Async[T]) settle(st status, err *AsyncError) {
 		}
 		rt.errs[&a.n] = err
 	}
-	changed(&a.n)
+	changed(&a.n.sourceNode)
 }
 
 // Retrying says that the Async, which failed, asks again: what reads it
@@ -154,15 +197,18 @@ func (a *Async[T]) Retrying() {
 	if a.n.status&errored == 0 || a.n.flags&disposed != 0 {
 		return
 	}
+	enterBatch()
+	defer exitBatch()
 	delete(rt.errs, &a.n)
 	a.n.status = a.n.status&^errored | notReady
-	changed(&a.n)
+	changed(&a.errN)
+	changed(&a.n.sourceNode)
 }
 
 // SetPending says whether a newer value is on its way: IsPending reports
 // it, and wakes what asked as it changes.
 func (a *Async[T]) SetPending(on bool) {
-	if a.waiting != on {
+	if !a.Disposed() && a.waiting != on {
 		a.waiting = on
 		changed(&a.pend)
 	}
@@ -204,7 +250,7 @@ func IsPending(fn func()) (pending bool) {
 				panic(r)
 			}
 		}
-		var seen map[*node]bool
+		var seen map[*sourceNode]bool
 		for l := probe.deps; l != nil; l = l.nextDep {
 			if obs != nil {
 				track(l.src)
@@ -222,24 +268,24 @@ func IsPending(fn func()) (pending bool) {
 // probePending reports whether n, or what a memo n read, has a newer value
 // on its way, and subscribes obs to that, and to what the memos read,
 // whose changes may have them read other sources.
-func probePending(n *node, obs *node, seen *map[*node]bool) bool {
+func probePending(n *sourceNode, obs *node, seen *map[*sourceNode]bool) bool {
 	switch n.kind {
 	case kindAsync:
-		a := n.self.(asyncNode)
+		a := n.asNode().self.(asyncNode)
 		if obs != nil {
 			track(a.pendNode())
 		}
 		return a.pending()
 	case kindMemo:
 		if *seen == nil {
-			*seen = map[*node]bool{}
+			*seen = map[*sourceNode]bool{}
 		}
 		if (*seen)[n] {
 			return false
 		}
 		(*seen)[n] = true
 		any := false
-		for l := n.deps; l != nil; l = l.nextDep {
+		for l := n.asNode().deps; l != nil; l = l.nextDep {
 			if obs != nil {
 				track(l.src)
 			}

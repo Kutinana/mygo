@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -59,10 +59,13 @@ func TestRendererEnv(t *testing.T) {
 		minor uint32
 		want  map[string]string
 	}{
-		{"a GPU", nil, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DISABLE": "gl", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
-		{"a GPU, GTK 4.14", nil, true, 14, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DEBUG": "gl-disable", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
-		{"a GPU, MYGO_GPU=1", map[string]string{"MYGO_GPU": "1"}, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DISABLE": "gl"}},
-		{"a GPU, the user's drivers", map[string]string{"VK_DRIVER_FILES": "/x.json"}, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DISABLE": "gl"}},
+		{"a GPU, DMA-BUF off", map[string]string{"WEBKIT_DISABLE_DMABUF_RENDERER": "1"}, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DISABLE": "gl", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
+		{"a GPU, DMA-BUF off, GTK 4.14", map[string]string{"WEBKIT_DISABLE_DMABUF_RENDERER": "1"}, true, 14, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DEBUG": "gl-disable", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
+		{"a GPU, DMA-BUF on", nil, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
+		{"a GPU, DMA-BUF on, GTK 4.14", nil, true, 14, map[string]string{"GSK_RENDERER": "vulkan", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
+		{"a GPU, DMA-BUF 0", map[string]string{"WEBKIT_DISABLE_DMABUF_RENDERER": "0"}, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
+		{"a GPU, MYGO_GPU=1", map[string]string{"MYGO_GPU": "1", "WEBKIT_DISABLE_DMABUF_RENDERER": "1"}, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DISABLE": "gl"}},
+		{"a GPU, the user's drivers", map[string]string{"VK_DRIVER_FILES": "/x.json", "WEBKIT_DISABLE_DMABUF_RENDERER": "1"}, true, 16, map[string]string{"GSK_RENDERER": "vulkan", "GDK_DISABLE": "gl"}},
 		{"a GPU, the user's renderer", map[string]string{"GSK_RENDERER": "ngl"}, true, 16, map[string]string{"VK_LOADER_DRIVERS_DISABLE": "*lvp*"}},
 		{"no GPU", nil, false, 16, map[string]string{"GSK_RENDERER": "cairo", "GDK_DISABLE": "gl,vulkan"}},
 		{"no GPU, GTK 4.14", nil, false, 14, map[string]string{"GSK_RENDERER": "cairo", "GDK_DEBUG": "gl-disable,vulkan-disable"}},

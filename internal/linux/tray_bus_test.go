@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -100,6 +100,12 @@ func bindBusTest(t *testing.T) {
 // privateBus starts a dbus-daemon of the test's own and returns its
 // address.
 func privateBus(t *testing.T) string {
+	return privateBusAllowing(t, "*")
+}
+
+// privateBusAllowing starts a private bus where clients may own only
+// the name given by own, or any name for "*".
+func privateBusAllowing(t *testing.T, own string) string {
 	daemon, err := exec.LookPath("dbus-daemon")
 	if err != nil {
 		t.Skip("no dbus-daemon: ", err)
@@ -115,7 +121,7 @@ func privateBus(t *testing.T) string {
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>
-    <allow own="*"/>
+    <allow own="` + own + `"/>
   </policy>
 </busconfig>`
 	if err := os.WriteFile(conf, []byte(config), 0o600); err != nil {
@@ -266,12 +272,21 @@ func menuLabels(layout ptr) string {
 // image, its menu's layout, takes clicks of its items and activation, and
 // leaves the bus when destroyed.
 func TestTrayOnBus(t *testing.T) {
+	testTrayOnBus(t, "*")
+}
+
+// In Flatpak the app can talk to the watcher but cannot own the item's name.
+func TestTrayWithoutOwnName(t *testing.T) {
+	testTrayOnBus(t, statusNotifierWatcher)
+}
+
+func testTrayOnBus(t *testing.T, own string) {
 	if err := load(); err != nil {
 		t.Skip(err)
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	addr := privateBus(t)
+	addr := privateBusAllowing(t, own)
 	if err := bindTrays(); err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +319,12 @@ func TestTrayOnBus(t *testing.T) {
 	}
 	tr := pt.(*tray)
 	name := tr.busName
-	if want := fmt.Sprintf("org.kde.StatusNotifierItem-%d-%d-%s", os.Getpid(), tr.id,
-		strings.ReplaceAll(strings.TrimPrefix(goStr(gDBusConnectionGetUniqueName(tr.conn)), ":"), ".", "_")); name != want {
+	want := goStr(gDBusConnectionGetUniqueName(tr.conn))
+	if own == "*" {
+		want = fmt.Sprintf("org.kde.StatusNotifierItem-%d-%d-%s", os.Getpid(), tr.id,
+			strings.ReplaceAll(strings.TrimPrefix(want, ":"), ".", "_"))
+	}
+	if name != want {
 		t.Errorf("the bus name is %q, want %q", name, want)
 	}
 	gDBusConnectionSignalSubscribe(client, cs(name), nil, nil, nil, nil, 0, busTest.signal, 0, 0)
@@ -425,6 +444,42 @@ func TestTrayOnBus(t *testing.T) {
 	if err := event(9999); err == nil {
 		t.Error("an event of no item succeeded")
 	}
+
+	// The menu opens: the app makes it again (Tray.OnMenuWillOpen), with
+	// new items of the same MenuItem.IDs, which keep their numbers, and
+	// the panel is told to read the layout again.
+	keyed := func(uid int, key string) *platform.MenuItem {
+		return &platform.MenuItem{ID: uid, Key: key, Label: key, Enabled: true, Visible: true}
+	}
+	tr.SetMenu(&platform.Menu{Items: []*platform.MenuItem{keyed(100, "ping"), keyed(101, "sort")}})
+	ping, sort := tr.menu.ids[100], tr.menu.ids[101]
+	h.willOpen = func() {
+		tr.SetMenu(&platform.Menu{Items: []*platform.MenuItem{keyed(201, "sort"), keyed(202, "new"), keyed(200, "ping")}})
+	}
+	aboutToShow := func(id int32) bool {
+		res, err := call(t, client, name, dbusMenuPath, dbusMenuInterface, "AboutToShow", tuple(gVariantNewInt32(id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gVariantUnref(res)
+		v := gVariantGetChildValue(res, 0)
+		defer gVariantUnref(v)
+		return gVariantGetBoolean(v)
+	}
+	if !aboutToShow(0) || h.opens != 1 {
+		t.Errorf("AboutToShow of the menu: %d opens, and the panel not told to update", h.opens)
+	}
+	if tr.menu.ids[200] != ping || tr.menu.ids[201] != sort || tr.menu.ids[202] == ping || tr.menu.ids[202] == sort {
+		t.Errorf("the items made again are numbered %v, want ping %d and sort %d kept", tr.menu.ids, ping, sort)
+	}
+	h.willOpen = nil
+	if aboutToShow(0) || h.opens != 2 {
+		t.Errorf("AboutToShow with the menu unchanged: %d opens, or the panel told to update", h.opens)
+	}
+	if aboutToShow(tr.menu.ids[200]) || h.opens != 2 {
+		t.Errorf("AboutToShow of an item that is no submenu told the app the menu opens")
+	}
+	tr.SetMenu(trayTestMenu(t))
 
 	// Activation: refused while no click has anywhere to go, which opens
 	// the menu.

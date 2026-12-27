@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"math"
 	"runtime"
 	"slices"
@@ -22,16 +23,20 @@ func (e *engine) contextMenu(id nodeID, p Point, keys bool) bool {
 		if n.flags&flagDisabled != 0 {
 			return false
 		}
-		if x := e.ext[at]; x != nil && x.onMenu != nil {
+		if x := e.ext[at]; x != nil && x.more.onMenu != nil {
+			fn := x.more.onMenu
 			e.handle(func() {
+				if !keys && e.tips != nil {
+					e.tips.menuAsked()
+				}
 				if !keys {
 					// What a right-click chooses, as a row, before the
 					// menu acting on it opens: none for a row whose item
 					// went since it was placed (menuGone).
 					e.menuGone = false
 					for c := id; c != 0; c = e.n(c).parent {
-						if x := e.ext[c]; x != nil && x.menuPress != nil {
-							x.menuPress(id)
+						if x := e.ext[c]; x != nil && x.more.menuPress != nil {
+							x.more.menuPress(id)
 						}
 					}
 					if e.menuGone {
@@ -39,7 +44,7 @@ func (e *engine) contextMenu(id nodeID, p Point, keys bool) bool {
 						return
 					}
 				}
-				x.onMenu(p, keys)
+				fn(p, keys)
 			})
 			return true
 		}
@@ -85,6 +90,16 @@ type PointerEvent struct {
 	// signature pad widens its stroke with it.
 	Pointer  PointerType
 	Pressure float32
+	// Time is the sample's timestamp in milliseconds of the platform's
+	// monotonic clock, including fractional milliseconds, or 0 where
+	// unavailable, as of PointerCancel. It is not the time of day: compare
+	// it with other samples of the same pointer.
+	Time float64
+	// TiltX and TiltY are pen angles in degrees, from -90 to 90,
+	// positive toward the window's right and bottom. Twist is clockwise
+	// rotation around the pen's axis, from 0 to 359 degrees. Each is 0
+	// where the device does not tell it, and of PointerCancel.
+	TiltX, TiltY, Twist int
 }
 
 // PointerEventKind is what the pointer did.
@@ -117,7 +132,8 @@ type shortcut struct {
 
 // Shortcut runs fn when key is pressed with mods, anywhere in the window,
 // unless the element with the focus takes it, for as long as the component
-// calling it lasts.
+// calling it lasts. A field taking text takes the keys that type, as J or
+// Shift+J (FocusTakesText): Cmd+S runs in it, S types.
 func Shortcut(mods Modifiers, key Key, fn func()) {
 	shortcutWhen(here(), mods, key, nil, fn)
 }
@@ -128,7 +144,7 @@ func shortcutWhen(c *Context, mods Modifiers, key Key, when func() bool, fn func
 		panic(madeOutside())
 	}
 	e := c.e
-	s := &shortcut{mods: mods, key: key, fn: fn, at: c.parent, when: when}
+	s := &shortcut{mods: mods, key: key, fn: fn, at: e.kept(c.parent), when: when}
 	e.shortcuts = append(e.shortcuts, s)
 	reactive.OnCleanup(func() {
 		for i, o := range e.shortcuts {
@@ -198,6 +214,7 @@ func (e *engine) byPosition(ev *platform.SurfaceEvent) {
 
 // hit returns the topmost node at p that takes the pointer, 0 for none.
 func (e *engine) hit(p Point) nodeID {
+	e.slopHit = 0
 	if len(e.layers) > 0 {
 		if h, took := e.hitLayers(p); took {
 			return h
@@ -208,9 +225,50 @@ func (e *engine) hit(p Point) nodeID {
 			return h
 		}
 	}
-	return e.hitIn(e.root, p, 0, 0)
+	if h := e.hitIn(e.root, p, 0, 0); h != 0 {
+		return h
+	}
+	return e.slopHit
 }
 
+// slopAt returns the node hit finds at p where p is in its hit slop, past
+// its box, 0 where hit finds another or none.
+func (e *engine) slopAt(p Point) nodeID {
+	if e.styles.slop == 0 {
+		return 0
+	}
+	under := e.hitScroller
+	h := e.hit(p)
+	e.hitScroller = under
+	if h != e.slopHit {
+		return 0 // p is in h's box, which took it from slopHit's slop
+	}
+	return h
+}
+
+// offerSlop has id, whose box r does not hold p, take the pointer there
+// if p is in its hit slop (s.HitSlop) and nothing else takes it: of those
+// whose slops hold p, the one whose box is nearest. What is inside an
+// element comes before it, as it does where both their boxes hold p.
+func (e *engine) offerSlop(id nodeID, p Point, r Rect) {
+	n := e.n(id)
+	if e.slopHit != 0 || n.kind == kindRun ||
+		n.flags&(flagClickable|flagHovers|flagFocusable|flagTextInput|flagDragWindow) == 0 {
+		return
+	}
+	s := &e.style(id).HitSlop
+	l, t, rr, b := max(s.Left, 0), max(s.Top, 0), max(s.Right, 0), max(s.Bottom, 0)
+	if !(Rect{r.X - l, r.Y - t, r.W + l + rr, r.H + t + b}).Contains(p) || !e.takesAt(id, p, r) {
+		return
+	}
+	dx, dy := max(r.X-p.X, p.X-r.X-r.W, 0), max(r.Y-p.Y, p.Y-r.Y-r.H, 0)
+	e.slopHit, e.slopDist = id, dx*dx+dy*dy
+}
+
+// hitIn returns the topmost node at p in id's tree that takes the
+// pointer, 0 for none. An element in whose hit slop p is, inside the one
+// found, takes it for it, as a button does over its clickable row; while
+// none is found, slopHit is the one nearest to p.
 func (e *engine) hitIn(id nodeID, p Point, ox, oy float32) nodeID {
 	n := e.n(id)
 	if n.lifted && e.hitLift != id {
@@ -248,16 +306,27 @@ func (e *engine) hitIn(id nodeID, p Point, ox, oy float32) nodeID {
 		x, y = ox, oy
 	} else if !in {
 		if n.first == 0 || n.flags&(flagOverflows|flagPosed|flagMoving) == 0 {
-			return 0
+			// Nothing in it reaches p, but for a slop.
+			if d := e.styles.slop; d == 0 || !(Rect{x - d, y - d, n.w + 2*d, n.h + 2*d}).Contains(p) {
+				return 0
+			}
 		}
 		if st := e.style(id); st.clips() && !st.clipTo(Rect{x, y, n.w, n.h}).Contains(p) {
+			// What is inside it, slops included, stops at its clip; its
+			// own slop does not.
+			if e.styles.slop > 0 {
+				was, dist := e.slopHit, e.slopDist
+				e.slopHit = 0
+				e.offerSlop(id, p, Rect{x, y, n.w, n.h})
+				e.nearerSlop(was, dist)
+			}
 			return 0
 		}
 	}
 	cx, cy := x, y
 	if xe := e.ext[id]; xe != nil {
-		cx -= xe.scrollX + xe.overX
-		cy -= xe.scrollY + xe.overY
+		cx -= xe.scroll.scrollX + xe.scroll.overX
+		cy -= xe.scroll.scrollY + xe.scroll.overY
 	}
 	if n.kind == kindGroup {
 		cx, cy = ox, oy
@@ -271,6 +340,9 @@ func (e *engine) hitIn(id nodeID, p Point, ox, oy float32) nodeID {
 	// out of its box as well, as they bubble to it.
 	outer := e.hitOver
 	e.hitOver = false
+	// Whose slop p is in, of those inside it: slopHit until it returns.
+	slopHit, slopDist := e.slopHit, e.slopDist
+	e.slopHit = 0
 	if e.zUsed && n.kind != kindGroup && e.zOrdered(id) {
 		// Those painted last first, groups flattened.
 		base := e.zKids(id)
@@ -281,13 +353,13 @@ func (e *engine) hitIn(id nodeID, p Point, ox, oy float32) nodeID {
 			}
 		}
 		e.zBuf = e.zBuf[:base]
-	} else if xe := e.ext[id]; xe != nil && xe.flow != nil && xe.flow.valid {
-		fi := xe.flow
+	} else if xe := e.ext[id]; xe != nil && xe.more.flow != nil && xe.more.flow.valid {
+		fi := xe.more.flow
 		coord := p.Y - cy
 		if fi.row {
 			coord = p.X - cx
 		}
-		a, b := flowRange(fi.spans, coord, math.Nextafter32(coord, float32(math.Inf(1))))
+		a, b := flowRange(fi.spans, coord-e.styles.slop, math.Nextafter32(coord+e.styles.slop, float32(math.Inf(1))))
 		for i := b - 1; i >= a; i-- {
 			if h := e.hitIn(fi.spans[i].id, p, cx, cy); h != 0 {
 				return h
@@ -306,11 +378,11 @@ func (e *engine) hitIn(id nodeID, p Point, ox, oy float32) nodeID {
 	over := in || n.kind != kindGroup && e.hitOver
 	e.hitOver = outer || e.hitOver || over && e.takesAt(id, p, box)
 	if over && n.flags&(flagClickable|flagHovers|flagFocusable|flagTextInput|flagDragWindow) != 0 && e.takesAt(id, p, box) {
-		return id
+		return cmp.Or(e.slopHit, id)
 	}
 	if in && e.ext[id] != nil {
-		if e.ext[id].onScroll != nil && e.takesAt(id, p, Rect{x, y, n.w, n.h}) {
-			return id
+		if e.ext[id].scroll.onScroll != nil && e.takesAt(id, p, Rect{x, y, n.w, n.h}) {
+			return cmp.Or(e.slopHit, id)
 		}
 		if e.hitScroller == 0 && e.overflowing(id) {
 			// The innermost scroll container at p, whose bars show, though
@@ -318,7 +390,22 @@ func (e *engine) hitIn(id nodeID, p Point, ox, oy float32) nodeID {
 			e.hitScroller = id
 		}
 	}
+	if e.styles.slop > 0 {
+		if !in && n.kind != kindGroup {
+			e.offerSlop(id, p, box)
+		}
+		e.nearerSlop(slopHit, slopDist)
+	}
 	return 0
+}
+
+// nearerSlop puts back id, the element found before whose hit slop holds
+// the point, dist away squared, unless the one found since is nearer:
+// as near, the one over the other stays, which is found first.
+func (e *engine) nearerSlop(id nodeID, dist float32) {
+	if id != 0 && (e.slopHit == 0 || dist <= e.slopDist) {
+		e.slopHit, e.slopDist = id, dist
+	}
 }
 
 // holds reports whether p, under id's pose, is in id's box r, or, for
@@ -390,10 +477,20 @@ func (e *engine) event(ev platform.SurfaceEvent) bool {
 		// What the user did is told assistive technology at once
 		// (putOffAccess), as a box they checked.
 		e.accessUrgent = true
+		// It may have changed the focused editor's selection, which the
+		// next frame offers as PRIMARY (updatePrimary).
+		e.primaryStale = true
+	case platform.PointerMove:
+		// A drag selects.
+		e.primaryStale = e.primaryStale || e.pressed != 0
 	}
 	if ev.Kind >= platform.PointerMove && ev.Kind <= platform.PointerUp {
 		e.ptr, e.pressure = pointerOf(&ev, e.pressed != 0 || ev.Kind == platform.PointerDown)
+		e.pointerTime, e.tiltX, e.tiltY, e.twist = ev.Time, ev.TiltX, ev.TiltY, ev.Twist
 		e.lastTouch = ev.Touch
+	}
+	if ev.Touch && e.touch == nil && touchOnDemand != nil {
+		touchOnDemand(e)
 	}
 	if ev.Touch && e.touch != nil && ev.Kind >= platform.PointerMove && ev.Kind <= platform.PointerLeave && e.touch.pointer(&ev) {
 		// What a finger does beyond a press (touch.go): it pans, flings
@@ -420,7 +517,7 @@ func (e *engine) event(ev platform.SurfaceEvent) bool {
 	case platform.PointerScroll:
 		e.setMods(Modifiers(ev.Mods))
 		e.wheel = ScrollEvent{X: float32(ev.X), Y: float32(ev.Y), DX: float32(ev.DX), DY: float32(ev.DY),
-			Precise: ev.Precise, Momentum: ev.Momentum, Mods: Modifiers(ev.Mods)}
+			Precise: ev.Precise, Momentum: ev.Momentum, Phase: ScrollPhase(ev.Phase), Mods: Modifiers(ev.Mods)}
 		took, sideways := e.scroll(Point{float32(ev.X), float32(ev.Y)}, float32(ev.DX), float32(ev.DY), ev.Precise)
 		if ev.Swipe {
 			// A touchpad's swipe between pages goes on where nothing took
@@ -459,6 +556,9 @@ func (e *engine) event(ev platform.SurfaceEvent) bool {
 		if e.pointerIn && e.pressed == 0 {
 			e.track(e.pointer)
 		}
+		if d, ok := e.gesture.(*dragger); ok {
+			d.reover()
+		}
 	case platform.TextInput:
 		e.textEvent(ev)
 	case platform.TextComposition:
@@ -490,6 +590,12 @@ func (e *engine) event(ev platform.SurfaceEvent) bool {
 	case platform.AccessibilityOn:
 		e.access, e.live = true, nil
 		e.retellAccess()
+		if e.laidW > 0 && !e.dirty() {
+			// The last frame shows what the window does: tell its tree at
+			// once (platform.AccessibilityOn), as the platform returns
+			// the elements it asked for after this, rather than none.
+			e.tellAccess()
+		}
 	case platform.AccessAction:
 		e.accessAction(ev)
 	case platform.SurfaceCommand, platform.SurfaceCommandEnabled:
@@ -578,6 +684,9 @@ func (e *engine) pointerMoved(p Point, mods Modifiers) {
 		return
 	}
 	if e.pressed != 0 {
+		if e.dragAround != nil && !e.pressSettled {
+			e.dragAround(p)
+		}
 		// The moves of a press tell the button pressing, as a slider
 		// moves for the primary button's alone.
 		e.pointerTo(e.pressed, PointerMove, p, e.pressButton, 0)
@@ -585,6 +694,9 @@ func (e *engine) pointerMoved(p Point, mods Modifiers) {
 		return
 	}
 	e.hoverAt(p)
+	if e.tips != nil {
+		e.tips.pointerMoved()
+	}
 	e.track(p)
 	e.overBars(p)
 }
@@ -599,11 +711,12 @@ func (e *engine) pressHover(p Point) {
 		// As the press began: what is entered now changes as it moves.
 		e.pressChain = append(e.pressBuf[:0], e.hoverChain...)
 	}
+	slop := e.slopAt(p)
 	for _, r := range e.pressChain {
 		if r.id == e.pressed || !e.alive(r.id, r.gen) {
 			continue
 		}
-		in := e.absRect(r.id).Contains(e.unpose(r.id, p))
+		in := e.absRect(r.id).Contains(e.unpose(r.id, p)) || e.within(slop, r.id)
 		i := slices.Index(e.hoverChain, r)
 		if in == (i >= 0) {
 			continue
@@ -616,14 +729,15 @@ func (e *engine) pressHover(p Point) {
 		if e.n(r.id).state&stateDisabled == 0 {
 			e.setState(r.id, stateHover, in)
 		}
-		if x := e.ext[r.id]; x != nil && x.onHover != nil {
-			e.handle(func() { x.onHover(in) })
+		if x := e.ext[r.id]; x != nil && x.more.onHover != nil {
+			e.handle(func() { x.more.onHover(in) })
 		}
 	}
 }
 
 // hoverAt moves the hover to what is at p.
 func (e *engine) hoverAt(p Point) {
+	e.stats.Hovers++
 	h, under := e.hitUnder(p)
 	// Over a scroll container's room where nothing takes the pointer, h
 	// is 0 and under the container: setHover would clear under only for
@@ -656,14 +770,22 @@ func (e *engine) hitUnder(p Point) (hit, under nodeID) {
 }
 
 // setUnder moves what the pointer is over, for the scroll bars, to id:
-// the scroll containers it entered or left paint anew.
+// the scroll containers it entered or left paint anew. Those holding both
+// the old node and the new one keep the pointer, and their bars as they
+// are: moving between the controls of an overflowing container draws no
+// frame for it.
 func (e *engine) setUnder(id nodeID) {
 	if id == e.under {
 		return
 	}
-	for _, c := range [2]nodeID{e.under, id} {
-		for a := c; a != 0; a = e.n(a).parent {
+	old := e.under
+	for _, c := range [2][2]nodeID{{old, id}, {id, old}} {
+		for a := c[0]; a != 0; a = e.n(a).parent {
 			if e.n(a).flags&flagRemoved != 0 {
+				break
+			}
+			if c[1] != 0 && e.n(c[1]).flags&flagRemoved == 0 && e.within(c[1], a) {
+				// a and every ancestor of it hold both.
 				break
 			}
 			e.barsHover(a)
@@ -684,24 +806,32 @@ type pointerTracker interface {
 func (e *engine) track(p Point) {
 	// The innermost element following the pointer's moves hears them.
 	for id := e.hovered; id != 0; id = e.n(id).parent {
-		if xe := e.ext[id]; xe != nil && xe.onMove != nil {
+		if xe := e.ext[id]; xe != nil && xe.more.onMove != nil {
 			r := e.absRect(id)
-			fn := xe.onMove
-			e.handle(func() { fn(p.X-r.X, p.Y-r.Y) })
+			at := e.unpose(id, p)
+			fn := xe.more.onMove
+			e.handle(func() { fn(at.X-r.X, at.Y-r.Y) })
 			break
 		}
 	}
 	// The innermost that follows it, as an editor whose rows the pointer
 	// is over.
 	var t pointerTracker
+	// An element inside it that sets a cursor of its own, as an editor's
+	// find bar does, shows that one: the tracker still hears the move.
+	own := false
 	id := e.hovered
 	for ; id != 0 && t == nil; id = e.n(id).parent {
 		if x := e.ext[id]; x != nil {
 			t, _ = x.widget.(pointerTracker)
+			if sc := x.selecting(); sc != nil {
+				t = sc
+			}
 		}
 		if t != nil {
 			break
 		}
+		own = own || e.ownCursor(id) != 0
 	}
 	if t == nil {
 		return
@@ -710,7 +840,7 @@ func (e *engine) track(p Point) {
 	p = e.unpose(id, p)
 	var c style.CursorShape
 	e.handle(func() { c = t.pointerOver(p.X-r.X, p.Y-r.Y) })
-	if c == 0 {
+	if c == 0 || own {
 		e.updateCursor()
 	} else if c != e.cursor {
 		e.cursor = c
@@ -721,6 +851,7 @@ func (e *engine) track(p Point) {
 // rehover finds what is under the pointer after a frame moved things.
 func (e *engine) rehover() {
 	e.hoverMoved = e.moved
+	e.hitDirty = false
 	if e.pointerIn && e.pressed == 0 {
 		e.hoverAt(e.pointer)
 	}
@@ -728,6 +859,9 @@ func (e *engine) rehover() {
 		// The hovered node went, the pointer elsewhere or pressing: what
 		// held it is left.
 		e.setHover(e.hovered)
+	}
+	if e.refileHover != nil {
+		e.refileHover()
 	}
 }
 
@@ -761,8 +895,8 @@ func (e *engine) moveHover(id nodeID) {
 			continue
 		}
 		e.setState(r.id, stateHover, false)
-		if x := e.ext[r.id]; x != nil && x.onHover != nil {
-			e.handle(func() { x.onHover(false) })
+		if x := e.ext[r.id]; x != nil && x.more.onHover != nil {
+			e.handle(func() { x.more.onHover(false) })
 		}
 	}
 	for _, r := range next {
@@ -772,8 +906,8 @@ func (e *engine) moveHover(id nodeID) {
 		if e.n(r.id).state&stateDisabled == 0 {
 			e.setState(r.id, stateHover, true)
 		}
-		if x := e.ext[r.id]; x != nil && x.onHover != nil {
-			e.handle(func() { x.onHover(true) })
+		if x := e.ext[r.id]; x != nil && x.more.onHover != nil {
+			e.handle(func() { x.more.onHover(true) })
 		}
 	}
 	if e.hoverNext == nil {
@@ -793,12 +927,7 @@ func (e *engine) moveHover(id nodeID) {
 
 // hoverHas reports whether the chain of the hover holds r.
 func hoverHas(chain []movingRef, r movingRef) bool {
-	for _, c := range chain {
-		if c == r {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(chain, r)
 }
 
 // updateCursor shows the cursor of the innermost hovered node that sets
@@ -810,16 +939,9 @@ func (e *engine) updateCursor() {
 		if e.barOver != 0 {
 			return true
 		}
-		if cur := e.style(a).Cursor; cur != 0 {
+		if cur := e.ownCursor(a); cur != 0 {
 			c = cur
 			return true
-		}
-		if x := e.ext[a]; x != nil && x.props != nil {
-			// What it tells, as being busy (access_props.go).
-			if cur := x.props.cursor(); cur != 0 {
-				c = cur
-				return true
-			}
 		}
 		return false
 	})
@@ -827,6 +949,18 @@ func (e *engine) updateCursor() {
 		e.cursor = c
 		e.host.setCursor(c)
 	}
+}
+
+// ownCursor is the cursor node a sets, 0 for its parent's.
+func (e *engine) ownCursor(a nodeID) style.CursorShape {
+	if cur := e.style(a).Cursor; cur != 0 {
+		return cur
+	}
+	if x := e.ext[a]; x != nil && x.acc.props != nil {
+		// What it tells, as being busy (access_props.go).
+		return x.acc.props.cursor()
+	}
+	return 0
 }
 
 // noCount is what a press of no element pressed, as a scroll bar's, for
@@ -843,6 +977,7 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 	last := e.countAt
 	e.countAt = noCount
 	e.menuRelease = nil
+	e.liftFocus.on = false
 	if e.tips != nil {
 		e.tips.pressed()
 	}
@@ -858,11 +993,21 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 		e.gesture.press(p, button)
 	}
 	id := e.hit(p)
+	deep := e.pressHit(p)
 	// The secondary button, or Control with the primary one on macOS,
 	// opens the innermost context menu.
 	if button == 1 || button == 0 && mods&Ctrl != 0 && macOS {
-		if e.contextMenu(e.deepHit(p), p, false) {
+		if e.contextMenu(deep, p, false) {
 			return
+		}
+	}
+	if id != 0 {
+		// A decoration over a control lets the press through to it.
+		// Inside the control, a disabled subtree blocks the press.
+		if !e.within(deep, id) {
+			deep = id
+		} else if e.disabledIn(deep, id) {
+			id = 0
 		}
 	}
 	// The innermost that takes presses, or the focus, unless it or what
@@ -882,7 +1027,6 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 	// A handle that moves the window (DragWindow) and takes nothing else
 	// moves it, or does what a double click on a title bar does.
 	if target != 0 && button == 0 && e.dragWin != nil && e.n(target).flags&(flagClickable|flagFocusable|flagTextInput|flagDragWindow) == flagDragWindow {
-		e.setFocus(0, false)
 		e.dragWin(target, clicks)
 		return
 	}
@@ -898,7 +1042,7 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 	}
 	if !keep {
 		// Or on what is inside an element that keeps it (KeepFocus).
-		e.chain(id, func(a nodeID) bool {
+		e.chain(deep, func(a nodeID) bool {
 			x := e.ext[a]
 			keep = x != nil && x.keepFocusIn
 			return keep
@@ -906,14 +1050,37 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 	}
 	// The primary button's alone: the others, as one opening no context
 	// menu or a middle click, leave it.
-	if i := e.layerIndex(id); button == 0 && !keep && (id == 0 || i < 0 || e.layers[i].flags&layerKeepFocus == 0) {
-		e.setFocus(focus, false)
+	if i := e.layerIndex(deep); button == 0 && !keep && (i < 0 || e.layers[i].flags&layerKeepFocus == 0) {
+		if e.byFinger && e.focused != 0 && focus != e.focused && e.n(e.focused).flags&flagTextInput != 0 &&
+			(focus == 0 || e.n(focus).flags&flagTextInput == 0) {
+			// A finger takes the focus from a text input as it lifts in a
+			// tap (pointerUp), and leaves it there as it pans or the
+			// system takes it: the keyboard hiding would move what the
+			// finger is on from under it, and the tap click nothing.
+			var idGen uint32
+			if focus != 0 {
+				idGen = e.n(focus).gen
+			}
+			e.liftFocus.on = true
+			e.liftFocus.id, e.liftFocus.gen = focus, idGen
+			e.liftFocus.from, e.liftFocus.fromGen = e.focused, e.n(e.focused).gen
+		} else {
+			e.setFocus(focus, false)
+		}
 	}
 	if target == 0 {
 		return
 	}
+	if button == 2 && middlePaste != nil && middlePaste(e, target, focus, p, keep) {
+		return
+	}
 	e.pressed, e.pressButton, e.pressMods = target, button, mods
-	e.pressTaken = false
+	e.pressAt = p
+	e.pressBy = e.ptr
+	if e.byFinger {
+		e.pressBy = PointerTouch
+	}
+	e.pressTaken, e.pressSettled = false, false
 	if e.pressChain != nil {
 		e.pressBuf = e.pressChain[:0]
 	}
@@ -935,17 +1102,32 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 // pointerTo tells id's pointer handler of an event.
 func (e *engine) pointerTo(id nodeID, k PointerEventKind, p Point, button, clicks int) {
 	x := e.ext[id]
-	if x == nil || x.onPointer == nil {
+	var fn func(PointerEvent)
+	if x != nil {
+		fn = x.more.onPointer
+	}
+	rp := e.virtualRowPointer(id)
+	if fn == nil && rp == nil {
 		return
 	}
 	r := e.absRect(id)
 	at := e.unpose(id, p)
 	ev := PointerEvent{Kind: k, X: at.X - r.X, Y: at.Y - r.Y, Window: p, Button: button, Clicks: clicks, Mods: e.mods,
-		Pointer: e.ptr, Pressure: e.pressure}
+		Pointer: e.ptr, Pressure: e.pressure, Time: e.pointerTime, TiltX: e.tiltX, TiltY: e.tiltY, Twist: e.twist}
 	if k == PointerRelease || k == PointerCancel {
 		ev.Pressure = 0
 	}
-	e.handle(func() { x.onPointer(ev) })
+	if k == PointerCancel {
+		ev.Time, ev.TiltX, ev.TiltY, ev.Twist = 0, 0, 0, 0
+	}
+	e.handle(func() {
+		if fn != nil {
+			fn(ev)
+		}
+		if rp != nil {
+			rp.rowPointer(id, ev)
+		}
+	})
 }
 
 // endPress ends the press held, whose release will not come, as the
@@ -954,6 +1136,7 @@ func (e *engine) pointerTo(id nodeID, k PointerEventKind, p Point, button, click
 // pressed and clicks nothing, a value dragged drops nowhere, and the
 // next press starts anew.
 func (e *engine) endPress() {
+	e.liftFocus.on = false
 	if e.pressed != 0 || e.gesture != nil || e.barDrag.id != 0 || e.menuRelease != nil {
 		e.pointerUp(e.pointer, e.pressButton, true, e.mods)
 	}
@@ -962,6 +1145,18 @@ func (e *engine) endPress() {
 // pointerUp releases a press, clicking what it pressed if the pointer is
 // still on it.
 func (e *engine) pointerUp(p Point, button int, canceled bool, mods Modifiers) {
+	if lf := e.liftFocus; lf.on {
+		e.liftFocus.on = false
+		if !canceled && e.focused == lf.from && e.alive(lf.from, lf.fromGen) {
+			// Move focus before click on lift so composition commits and
+			// OnFocus(false) precedes OnClick, matching mouse presses.
+			id := lf.id
+			if id != 0 && (!e.alive(id, lf.gen) || e.disabledIn(id, 0) || !e.shown(id) || e.inert(id) || e.invisible(id) || e.goingAway(id)) {
+				id = 0
+			}
+			e.setFocus(id, false)
+		}
+	}
 	if p != e.pointer && (e.pressed != 0 || e.gesture != nil || e.barDrag.id != 0) {
 		// A release away from where the pointer last moved, as one the
 		// system sent no moves before, moves the press there first: a
@@ -995,6 +1190,7 @@ func (e *engine) pointerUp(p Point, button int, canceled bool, mods Modifiers) {
 		return
 	}
 	e.pressed = 0
+	e.pressBy = PointerMouse
 	e.setState(id, statePressed, false)
 	if e.n(id).flags&flagRemoved != 0 {
 		return
@@ -1009,7 +1205,7 @@ func (e *engine) pointerUp(p Point, button int, canceled bool, mods Modifiers) {
 	}
 	e.pointerTo(id, kind, p, button, clicks)
 	if !canceled && button == 0 && !e.pressTaken && (e.absRect(id).Contains(e.unpose(id, p)) || e.holdsAt(id, p)) {
-		if x := e.ext[id]; x != nil && x.onClick != nil && e.n(id).flags&flagDisabled == 0 {
+		if x := e.ext[id]; x != nil && x.onClick != nil && !e.disabledIn(id, 0) && e.shown(id) {
 			e.click(x, e.pressMods)
 		}
 	}
@@ -1017,11 +1213,12 @@ func (e *engine) pointerUp(p Point, button int, canceled bool, mods Modifiers) {
 }
 
 // holdsAt reports whether p is over what id holds out of its box, as a
-// label out of its clickable row's: a release there clicks it, as one
-// over what it holds in its box does.
+// label out of its clickable row's, or in its hit slop, or that of what
+// it holds: a release there clicks it, as one over what it holds in its
+// box does.
 func (e *engine) holdsAt(id nodeID, p Point) bool {
 	if e.n(id).flags&(flagOverflows|flagPosed|flagMoving) == 0 {
-		return false
+		return e.within(e.slopAt(p), id)
 	}
 	h := e.hit(p)
 	e.hitScroller = 0
@@ -1085,11 +1282,11 @@ func (e *engine) click(x *nodeExt, mods Modifiers) {
 	was, wasClicking := e.clickMods, e.clicking
 	e.clickMods, e.clicking = mods, true
 	defer func() { e.clickMods, e.clicking = was, wasClicking }()
-	if x.choose == nil {
+	if x.more.choose == nil {
 		e.handle(x.onClick)
 		return
 	}
-	choose, then := x.choose, x.onClick
+	choose, then := x.more.choose, x.onClick
 	e.handle(func() {
 		choose()
 		then()
@@ -1157,16 +1354,16 @@ func (e *engine) setFocus(id nodeID, keyboard bool) {
 		}
 		e.setState(old, stateFocused|stateFocusVisible, false)
 		e.mark(old, dirtyPaint)
-		if x := e.ext[old]; x != nil && x.onFocus != nil {
-			e.handle(func() { x.onFocus(false) })
+		if x := e.ext[old]; x != nil && x.more.onFocus != nil {
+			e.handle(func() { x.more.onFocus(false) })
 		}
 	}
 	if id != 0 {
 		e.setState(id, stateFocused, true)
 		e.setState(id, stateFocusVisible, keyboard)
 		e.mark(id, dirtyPaint)
-		if x := e.ext[id]; x != nil && x.onFocus != nil {
-			e.handle(func() { x.onFocus(true) })
+		if x := e.ext[id]; x != nil && x.more.onFocus != nil {
+			e.handle(func() { x.more.onFocus(true) })
 		}
 	}
 	e.moveWithin(id)
@@ -1191,8 +1388,8 @@ func (e *engine) rawKey(k KeyEvent) bool {
 	e.setMods(k.Mods)
 	took := false
 	e.chain(e.focused, func(a nodeID) bool {
-		if x := e.ext[a]; x != nil && x.onKey != nil {
-			e.handle(func() { took = x.onKey(k) })
+		if x := e.ext[a]; x != nil && x.more.onKey != nil {
+			e.handle(func() { took = x.more.onKey(k) })
 		}
 		return took
 	})
@@ -1204,11 +1401,14 @@ func (e *engine) key(k KeyEvent) bool {
 	if k.Key == KeyEscape && e.gesture != nil && e.gesture.escape() {
 		return true
 	}
+	if e.spatial != nil && e.spatial.key(k, true) {
+		return true
+	}
 	took := false
 	e.keyTypes = false
 	e.chain(e.focused, func(a nodeID) bool {
-		if x := e.ext[a]; x != nil && x.onKey != nil {
-			e.handle(func() { took = x.onKey(k) })
+		if x := e.ext[a]; x != nil && x.more.onKey != nil {
+			e.handle(func() { took = x.more.onKey(k) })
 			// An element taking text itself (TextClient), as a terminal,
 			// takes the keys that type to wait for their text, which the
 			// input method brings after them: kept to type, as a text
@@ -1222,9 +1422,10 @@ func (e *engine) key(k KeyEvent) bool {
 	if took {
 		return true
 	}
-	// The arrows a focus group moves the focus with (FocusGroup), and the
+	// The arrows that move the focus by where the elements are
+	// (SetSpatialFocus) or among a focus group's (FocusGroup), and the
 	// keys of overlays (OverlayShortcut).
-	if e.groupKeys != nil && e.groupKeys(k) || e.overlayKeys != nil && e.overlayKeys(k) {
+	if e.spatial != nil && e.spatial.key(k, false) || e.groupKeys != nil && e.groupKeys(k) || e.overlayKeys != nil && e.overlayKeys(k) {
 		return true
 	}
 	// Escape closes the layer on top, the menu key or Shift+F10 opens the
@@ -1257,7 +1458,7 @@ func (e *engine) key(k KeyEvent) bool {
 		e.activateKey(k) {
 		return true
 	}
-	if s := e.shortcutFor(k.Mods, k.Key); s != nil {
+	if s := e.shortcutFor(k.Mods, k.Key); s != nil && !e.leavesToText(k) {
 		e.repeat = k.Repeat
 		e.handle(s.fn)
 		e.repeat = false
@@ -1277,17 +1478,16 @@ func (e *engine) key(k KeyEvent) bool {
 			return true
 		}
 	case k.Key == KeyEscape && (e.focused != 0 || k.Mods == 0 && e.escape != nil):
-		e.setFocus(0, false)
 		// An Escape nothing took is the window's too: a flyout closes on
-		// it (surface.Conn.Escape).
-		if k.Mods == 0 && e.escape != nil {
-			e.escape()
+		// it (surface.Conn.Escape). The focus stays where it is, as in a
+		// browser, and the next Tab goes on from it.
+		if k.Mods == 0 && e.escape != nil && e.escape() {
 			return true
 		}
 		// On a touch screen it is the system's back (Android's), which
-		// goes on to the Back key: letting go of the focus is not taking
-		// it.
-		return e.touch == nil
+		// goes on to the Back key: a window closing nothing is not taking
+		// it. A remote's Back is too (SetSpatialFocus).
+		return e.touch == nil && (e.spatial == nil || !e.spatial.on())
 	}
 	// What nothing took scrolls the container around the focus, or under
 	// the pointer.
@@ -1298,18 +1498,39 @@ func (e *engine) key(k KeyEvent) bool {
 // reports whether it took the key. A link takes Enter alone, as in a web
 // page: Space scrolls, as elsewhere.
 func (e *engine) activateKey(k KeyEvent) bool {
-	x := e.ext[e.focused]
-	link := k.Key == KeySpace && x != nil && x.role == RoleLink
 	id := e.focused
-	if e.n(id).flags&flagTextInput != 0 || link ||
-		!(k.Key == KeySpace && e.spaceDown(id, k.Repeat) || k.Key == KeyEnter && e.activate(id)) {
+	if !e.keyClicks(id, k) {
 		return false
+	}
+	// The keyboard presses it: its ring shows, and that of what its click
+	// focuses (Focus), as a browser shows them after a key.
+	e.setFocus(id, true)
+	if k.Key == KeySpace {
+		e.spaceDown(id, k.Repeat)
+	} else {
+		e.activate(id)
 	}
 	// A click by the keys hides the tip, as one by the pointer does.
 	if e.tips != nil {
 		e.tips.keyed(id)
 	}
 	return true
+}
+
+// keyClicks reports whether Space or Enter clicks the element id with the
+// focus (activateKey).
+func (e *engine) keyClicks(id nodeID, k KeyEvent) bool {
+	x := e.ext[id]
+	link := k.Key == KeySpace && x != nil && x.role == RoleLink
+	return e.n(id).flags&flagTextInput == 0 && !link && x != nil && x.onClick != nil && !e.disabledIn(id, 0)
+}
+
+// clicksInside reports whether k clicks a control inside id that has the
+// focus, as Enter a button in a list's row, which id leaves the key to. A
+// toggle's Enter is not its own (isToggle).
+func (e *engine) clicksInside(id nodeID, k KeyEvent) bool {
+	return e.focused != id && e.focused != 0 && k.Mods == 0 &&
+		(k.Key == KeySpace || k.Key == KeyEnter && !e.isToggle(e.focused)) && e.keyClicks(e.focused, k)
 }
 
 // isToggle reports whether id is a control Space toggles, as a check box,
@@ -1340,6 +1561,16 @@ func typingKey(k KeyEvent) bool {
 	return k.Key >= Key0 && k.Key <= Key9 || k.Key >= KeyA && k.Key <= KeyZ
 }
 
+// leavesToText reports whether k types and the focus takes text, which a
+// shortcut of k leaves the key to: a field takes the keys that type
+// before the shortcuts of the window and of its ancestors, as AppKit's
+// text views and the web's fields do, else J moving down a list would
+// never type in its filter. Alt types only as the Mac's Option, in a
+// browser too; elsewhere Alt+F is a chord.
+func (e *engine) leavesToText(k KeyEvent) bool {
+	return typingKey(k) && (k.Mods&Alt == 0 || platform.MacKeys || platform.MacBrowser) && e.ctx.FocusTakesText()
+}
+
 // moveFocus moves the focus to the next node that takes it, in tree
 // order, or the one before.
 func (e *engine) moveFocus(back bool) {
@@ -1365,8 +1596,8 @@ func (e *engine) moveFocus(back bool) {
 	}
 	e.setFocus(order[at], true)
 	e.reveal(order[at])
-	if x := e.ext[order[at]]; x != nil && x.onTabIn != nil {
-		x.onTabIn(back)
+	if x := e.ext[order[at]]; x != nil && x.more.onTabIn != nil {
+		x.more.onTabIn(back)
 	}
 }
 
@@ -1390,12 +1621,27 @@ func (e *engine) reveal(id nodeID) {
 		// Room for its focus ring, which reaches past its box.
 		pad = e.ringReach(id)
 	}
+	if e.focused == id && e.inline != nil {
+		if run := e.inline.focusedRun(id); run != 0 {
+			r = e.shownBox(run)
+		}
+	}
 	if x := e.ext[id]; x != nil && e.focused == id && e.n(id).flags&flagTextInput != 0 {
 		if ed, ok := x.widget.(textEditor); ok {
 			var st platform.TextInputState
 			e.handle(func() { st = ed.inputState() })
 			if c := st.Caret; st.Active && c.H > 0 {
+				// An input scrolls itself to its caret as it paints: a caret
+				// it has yet to scroll to shows at the edge of its text's box.
+				in := r
+				if lay := e.absRect(id); lay.W > 0 && lay.H > 0 {
+					kx, ky := in.W/lay.W, in.H/lay.H
+					l, t, rr, b := e.style(id).edges()
+					in = Rect{in.X + l*kx, in.Y + t*ky, max(in.W-(l+rr)*kx, 0), max(in.H-(t+b)*ky, 0)}
+				}
 				r, pad = Rect{float32(c.X), float32(c.Y), max(float32(c.W), 1), float32(c.H)}, 0
+				r.X = max(in.X, min(r.X, in.X+in.W-r.W))
+				r.Y = max(in.Y, min(r.Y, in.Y+in.H-r.H))
 			}
 		}
 	}
@@ -1412,26 +1658,20 @@ func (e *engine) revealRect(id nodeID, r Rect, pad float32) {
 			// A Placer's element does not scroll: those around it do.
 			continue
 		}
-		if x == nil || x.virt == nil && x.contentH == 0 && x.contentW == 0 {
+		if x == nil || x.scroll.virt == nil && x.scroll.contentH == 0 && x.scroll.contentW == 0 {
 			continue
 		}
 		// r is where id shows, posed: the container too, whose poses (a
 		// popup growing in, say) scale what it scrolls by.
-		box, k := e.shownBox(p), float32(1)
-		if lay := e.absRect(p); lay.H > 0 && box.H > 0 {
-			k = box.H / lay.H
-		}
+		box, k := e.shownScroll(p)
 		// The pad gives way to r, which shows whole when it fits.
 		px := min(pad*k, max((box.W-r.W)/2, 0))
 		py := min(pad*k, max((box.H-r.H)/2, 0))
-		// What goes on under the bottom inset, as under the keyboard,
-		// is out of view there.
-		box.H = max(box.H-x.under*k, 0)
-		if x.virt != nil {
+		if x.scroll.virt != nil {
 			// A virtual container scrolls itself; where the row lands is
 			// known once it has placed its rows again.
-			x.virt.reveal((r.Y-py-box.Y)/k, (r.H+2*py)/k)
-			if s, ok := x.virt.(sideRevealer); ok {
+			x.scroll.virt.reveal((r.Y-py-box.Y)/k, (r.H+2*py)/k)
+			if s, ok := x.scroll.virt.(sideRevealer); ok {
 				s.revealX((r.X-px-box.X)/k, (r.W+2*px)/k)
 			}
 			return
@@ -1444,14 +1684,14 @@ func (e *engine) revealRect(id nodeID, r Rect, pad float32) {
 			if sx {
 				dx = intoView(r.X-px, r.W+2*px, box.X, box.W, 0)
 			}
-		} else if x.contentH > 0 {
+		} else if x.scroll.contentH > 0 {
 			// What scrolls itself by its content, as a text area.
 			dy = intoView(r.Y-py, r.H+2*py, box.Y, box.H, 0)
 		}
-		if e.snap != nil && x.snap != nil {
+		if e.snap != nil && x.scroll.snap != nil {
 			// A container that snaps lines up the place of what comes
 			// into view.
-			ox, oy := x.scrollX, x.scrollY
+			ox, oy := x.scroll.scrollX, x.scroll.scrollY
 			_, _, mx, my, _ := e.scrollLimits(p)
 			tx, ty := max(0, min(ox+dx/k, mx)), max(0, min(oy+dy/k, my))
 			if sx, sy, ok := e.snap.reveal(p, id, tx, ty, nil); ok {
@@ -1461,10 +1701,10 @@ func (e *engine) revealRect(id nodeID, r Rect, pad float32) {
 			}
 		}
 		if dx != 0 || dy != 0 {
-			ox, oy := x.scrollX, x.scrollY
+			ox, oy := x.scroll.scrollX, x.scroll.scrollY
 			e.scrollBy(p, dx/k, dy/k)
-			r.X -= (x.scrollX - ox) * k
-			r.Y -= (x.scrollY - oy) * k
+			r.X -= (x.scroll.scrollX - ox) * k
+			r.Y -= (x.scroll.scrollY - oy) * k
 		}
 	}
 }
@@ -1482,16 +1722,17 @@ func (e *engine) scroll(p Point, dx, dy float32, precise bool) (took, sideways b
 	if e.mods&Shift != 0 && dx == 0 {
 		dx, dy = dy, 0
 	}
-	hit := e.deepHit(p)
+	// What is disabled takes none of it; what is around it does.
+	hit := e.aroundDisabled(e.deepHit(p))
 	// From the innermost element out, the first handler to take it: one
 	// leaving it passes it on to the handlers around it, as an editor
 	// scrolls under what it shows over its text. The scroll containers
 	// move only where no handler took it, so that a handler around one,
 	// as a canvas zooming with Ctrl and the wheel, hears it first.
 	for id := hit; id != 0; id = e.n(id).parent {
-		if x := e.ext[id]; x != nil && x.onScroll != nil && x.virt == nil {
+		if x := e.ext[id]; x != nil && x.scroll.onScroll != nil && x.scroll.virt == nil {
 			took := false
-			fn := x.onScroll
+			fn := x.scroll.onScroll
 			e.handle(func() { took = fn(hdx, hdy) })
 			if took {
 				return true, true
@@ -1499,29 +1740,37 @@ func (e *engine) scroll(p Point, dx, dy float32, precise bool) (took, sideways b
 		}
 	}
 	for id := hit; id != 0; id = e.n(id).parent {
-		if x := e.ext[id]; x != nil && x.onScroll != nil && x.virt != nil {
+		if x := e.ext[id]; x != nil && x.scroll.onScroll != nil && x.scroll.virt != nil {
 			// A list, which scrolls its rows itself.
-			if x.snap != nil && !precise && e.snap.notch(id, 0, hdy) {
+			if x.scroll.snap != nil && !precise && e.snap.notch(id, 0, hdy) {
 				// One that snaps, to the next place it rests at.
+				e.tipsScrolled(id)
 				return true, false
 			}
-			if w, ok := x.virt.(wheeler); ok && !x.appScroll && !precise && !e.reduceMotion {
+			if w, ok := x.scroll.virt.(wheeler); ok && !x.scroll.appScroll && !precise && !e.reduceMotion {
 				// A wheel's notches glide, as in a scroll container; a
 				// touchpad's small moves already follow the fingers.
 				if gx, gy := w.notch(hdx, hdy); gx != 0 || gy != 0 {
+					e.tipsScrolled(id)
 					e.wheelScroll(id, gx, gy)
 					return true, gx != 0
 				}
+				if tx, ty := e.wheelTurning(id, dx, dy); tx != 0 || ty != 0 {
+					e.tipsScrolled(id)
+					e.wheelScroll(id, tx, ty)
+					return true, tx != 0
+				}
 			} else {
-				off, _, _ := x.virt.bar()
+				off, _, _ := x.scroll.virt.bar()
 				took := false
-				fn := x.onScroll
+				fn := x.scroll.onScroll
 				e.handle(func() { took = fn(hdx, hdy) })
 				if took {
-					if x.snap != nil && precise {
+					e.tipsScrolled(id)
+					if x.scroll.snap != nil && precise {
 						e.snap.scrolled(id)
 					}
-					now, _, _ := x.virt.bar()
+					now, _, _ := x.scroll.virt.bar()
 					return true, now == off
 				}
 			}
@@ -1533,9 +1782,14 @@ func (e *engine) scroll(p Point, dx, dy float32, precise bool) (took, sideways b
 		}
 		x := e.x(id)
 		n := e.n(id)
-		can := sy && (dy > 0 && x.scrollY < x.contentH-n.h || dy < 0 && x.scrollY > 0) ||
-			sx && (dx > 0 && x.scrollX < x.contentW-n.w || dx < 0 && x.scrollX > 0)
+		var tx, ty float32
+		if !precise && !e.reduceMotion {
+			tx, ty = e.wheelTurning(id, dx, dy)
+		}
+		can := sy && (dy > 0 && x.scroll.scrollY < x.scroll.contentH-n.h || dy < 0 && x.scroll.scrollY > 0 || ty != 0) ||
+			sx && (dx > 0 && x.scroll.scrollX < x.scroll.contentW-n.w || dx < 0 && x.scroll.scrollX > 0 || tx != 0)
 		if can {
+			e.tipsScrolled(id)
 			if !sx {
 				dx = 0
 			}
@@ -1552,16 +1806,24 @@ func (e *engine) scroll(p Point, dx, dy float32, precise bool) (took, sideways b
 				e.wheelScroll(id, dx, dy)
 				return true, dx != 0
 			}
-			ox := x.scrollX
+			ox := x.scroll.scrollX
 			e.scrollBy(id, dx, dy)
 			if e.snap != nil {
 				e.snap.scrolled(id)
 			}
 			e.rehover()
-			return true, x.scrollX != ox
+			return true, x.scroll.scrollX != ox
 		}
 	}
 	return false, false
+}
+
+// tipsScrolled tells the tooltips that the wheel or a touchpad scrolls
+// container id.
+func (e *engine) tipsScrolled(id nodeID) {
+	if e.tips != nil {
+		e.tips.scrolled(id)
+	}
 }
 
 // hitAny returns the innermost node at p that shows there, whatever it
@@ -1612,8 +1874,8 @@ func (e *engine) hitAny(id nodeID, p Point, ox, oy float32, inert bool) nodeID {
 	}
 	cx, cy := x, y
 	if xe := e.ext[id]; xe != nil && !group {
-		cx -= xe.scrollX + xe.overX
-		cy -= xe.scrollY + xe.overY
+		cx -= xe.scroll.scrollX + xe.scroll.overX
+		cy -= xe.scroll.scrollY + xe.scroll.overY
 	}
 	if e.zUsed && !group && e.zOrdered(id) {
 		base := e.zKids(id)
@@ -1640,19 +1902,20 @@ func (e *engine) hitAny(id nodeID, p Point, ox, oy float32, inert bool) nodeID {
 // scrollBy scrolls a scroll container by (dx, dy), within its content.
 func (e *engine) scrollBy(id nodeID, dx, dy float32) {
 	x := e.x(id)
-	if e.n(id).flags&flagMoving != 0 && x.motion != nil && x.motion.tracks[propScroll] != nil && !e.inFrame {
-		// The wheel, a finger or the keyboard takes over from a scroll
-		// on its way.
-		x.motion.tracks[propScroll] = nil
+	if !e.inFrame {
+		// The wheel, a finger or the keyboard takes over.
+		e.stopScroll(id)
 	}
 	n := e.n(id)
-	sx := max(min(x.scrollX+dx, x.contentW-n.w), 0)
-	sy := max(min(x.scrollY+dy, x.contentH-n.h), 0)
-	if sx == x.scrollX && sy == x.scrollY {
+	sx := max(min(x.scroll.scrollX+dx, x.scroll.contentW-n.w), 0)
+	sy := max(min(x.scroll.scrollY+dy, x.scroll.contentH-n.h), 0)
+	if sx == x.scroll.scrollX && sy == x.scroll.scrollY {
 		return
 	}
-	x.scrollX, x.scrollY = sx, sy
+	sc := x.scrollOf()
+	sc.scrollX, sc.scrollY = sx, sy
 	e.moved++
+	e.flashBars(id)
 	// What it holds moves: it paints anew, and its children where they
 	// now are, as Painter.node sees that they moved. Nothing inside it is
 	// marked, which would cost as much as it holds.
@@ -1664,7 +1927,7 @@ func (e *engine) scrollBy(id nodeID, dx, dy float32) {
 // down, as Pointer Events have it.
 func pointerOf(ev *platform.SurfaceEvent, down bool) (PointerType, float32) {
 	pr := float32(min(max(ev.Pressure, 0), 1))
-	if pr == 0 && down && ev.Kind != platform.PointerUp {
+	if pr == 0 && !ev.PressureKnown && down && ev.Kind != platform.PointerUp {
 		pr = 0.5
 	}
 	return PointerType(ev.Pointer), pr
@@ -1675,8 +1938,8 @@ func pointerOf(ev *platform.SurfaceEvent, down bool) (PointerType, float32) {
 // test reports true, nowhere passing through.
 func (e *engine) takesAt(id nodeID, p Point, r Rect) bool {
 	x := e.ext[id]
-	if x == nil || x.in == nil {
+	if x == nil || x.more.in == nil {
 		return true
 	}
-	return x.in.takes(p, r)
+	return x.more.in.takes(p, r)
 }

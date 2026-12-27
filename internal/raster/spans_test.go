@@ -20,7 +20,7 @@ func referenceFills(s *scene.Scene) *Image {
 		op := &s.Ops[i]
 		switch op.Kind {
 		case scene.OpPushClip:
-			cs := scene.ClipShapeOf(op, s.Stops)
+			cs := scene.ClipShapeOf(op, s.Stops, s.Images)
 			c := clip{shape: newShape(cs.Rect, scene.Corners(cs.Rect, cs.Radii, cs.Continuous)), spans: -1}
 			c.round = hasRadii(c.radii)
 			c.transform = cs.Transform
@@ -112,6 +112,60 @@ func TestWideClipSpans(t *testing.T) {
 		Render(got, s)
 		if !bytes.Equal(got.Pix, want.Pix) {
 			t.Fatalf("clip radius %g changed pixels when reused", radius)
+		}
+	}
+}
+
+func TestMaskedSolidRows(t *testing.T) {
+	t.Parallel()
+	box := scene.Rect{X: 1.5, Y: .5, W: 36, H: 23}
+	fade := scene.Op{Kind: scene.OpPushClip, Rect: box, Paint: scene.PaintLinearStops,
+		Gradient: [4]float32{20, 0, 20, 24}, Stops: [2]int32{0, 4}}
+	s := &scene.Scene{Width: 40, Height: 24, Clear: scene.Color{R: 37, G: 99, B: 235, A: 255},
+		Stops: []scene.Stop{{At: 0}, {At: .25, Color: scene.Color{A: 255}}, {At: .75, Color: scene.Color{A: 255}}, {At: 1}},
+		Ops:   []scene.Op{fade, {Kind: scene.OpFill, Rect: scene.Rect{W: 40, H: 24}}, {Kind: scene.OpPopClip}}}
+	for _, kind := range []string{"vertical", "rounded", "horizontal", "image", "transformed"} {
+		c := fade
+		switch kind {
+		case "rounded":
+			c.Radii = [4]float32{4, 4, 4, 4}
+			c.Paint = scene.PaintLinearStopsOklab
+		case "horizontal":
+			c.Gradient = [4]float32{0, 0, 40, 0}
+		case "image":
+			s.Images = []*scene.Image{scene.NewImageRGBA(1, 1, []byte{0, 0, 0, 128})}
+			c.ImageIdx = 1
+			c.Src = scene.Rect{W: 1, H: 1}
+		case "transformed":
+			s.Images = nil
+			c.Transform = scene.Rotation(3)
+		}
+		if kind != "image" {
+			s.Images = nil
+		}
+		s.Ops[0] = c
+		dst := NewImage(s.Width, s.Height)
+		var r renderer
+		r.render(dst, s, image.Rect(0, 0, s.Width, s.Height), []image.Rectangle{{}}, 0, 1, nil, nil)
+		lo, hi := r.clipSolid(11)
+		if kind == "vertical" || kind == "rounded" {
+			if lo != 2 || hi != 37 {
+				t.Errorf("%s: solid span of middle row = [%d, %d), want [2, 37)", kind, lo, hi)
+			}
+		} else if hi > lo {
+			t.Errorf("%s: solid span of middle row = [%d, %d)", kind, lo, hi)
+		}
+		if lo, hi := r.clipSolid(2); hi > lo {
+			t.Errorf("%s: a fading row is solid", kind)
+		}
+		// Translucent ink over a colored background catches rounding
+		// the source to bytes before blending instead of after.
+		for _, a := range []byte{255, 2, 127} {
+			s.Ops[1].Color = scene.Color{R: 171, G: 41, B: 193, A: a}
+			Render(dst, s)
+			if !bytes.Equal(dst.Pix, referenceFills(s).Pix) {
+				t.Errorf("%s, alpha %d: differs from per-pixel coverage", kind, a)
+			}
 		}
 	}
 }

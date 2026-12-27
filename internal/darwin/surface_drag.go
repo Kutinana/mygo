@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/png"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -30,6 +31,7 @@ var (
 type macDataSource struct {
 	r            platform.DragRequest
 	s            *surface
+	externalOnly bool
 	obj, session id
 	providers    []id
 	err          error
@@ -53,7 +55,14 @@ func registerDataDragClasses() {
 	classDef("MyGoDragSource", "NSObject", []string{"NSDraggingSource"}, []objc.MethodDef{
 		method("draggingSession:sourceOperationMaskForDraggingContext:", func(self id, _ objc.SEL, session id, context int) uint {
 			if src := macDragSources[self]; src != nil {
-				return macOperations(src.r.Operations)
+				if src.externalOnly && context != 0 { // NSDraggingContextOutsideApplication
+					return 0
+				}
+				ops := src.r.Operations
+				if context == 1 && src.r.LocalOperations != 0 { // NSDraggingContextWithinApplication
+					ops = src.r.LocalOperations
+				}
+				return macOperations(ops)
 			}
 			return 0
 		}),
@@ -143,8 +152,8 @@ func macFormat(t string) transfer.Format {
 	if f := macDragFormats[t]; f != "" {
 		return f
 	}
-	if strings.HasPrefix(t, "dev.mygo.mime.") {
-		if b, err := hex.DecodeString(strings.TrimPrefix(t, "dev.mygo.mime.")); err == nil && len(b) > 0 {
+	if after, ok := strings.CutPrefix(t, "dev.mygo.mime."); ok {
+		if b, err := hex.DecodeString(after); err == nil && len(b) > 0 {
 			return transfer.Format(b)
 		}
 	}
@@ -194,12 +203,16 @@ func (s *surface) SetDropFormats(formats []transfer.Format) {
 }
 
 func (s *surface) StartDataDrag(r platform.DragRequest) {
+	s.startDraggingItems(&r, nil)
+}
+
+func (s *surface) startDraggingItems(r *platform.DragRequest, promises []id) {
 	if s.w.closed || s.w.lastMouseDown == 0 {
 		r.Done(transfer.Result{Err: errors.New("mygo: native drag needs a pointer gesture")})
 		return
 	}
 	withPool(func() {
-		src := &macDataSource{r: r, s: s, obj: send(send(class("MyGoDragSource"), "alloc"), "init")}
+		src := &macDataSource{r: *r, s: s, externalOnly: promises != nil, obj: send(send(class("MyGoDragSource"), "alloc"), "init")}
 		macDragSources[src.obj], s.dataDrag = src, src
 		img := send(class("NSImage"), "imageNamed:", uintptr(nsString("NSMultipleDocuments")))
 		width, height := r.Width, r.Height
@@ -219,12 +232,16 @@ func (s *surface) StartDataDrag(r platform.DragRequest) {
 			p := msgPointFromView(s.view, sel("convertPoint:fromView:"), msgPoint(s.w.lastMouseDown, sel("locationInWindow")), 0)
 			x, y = p.X, p.Y
 		}
-		var dragging []id
-		for n, pb := range src.pasteboardItems() {
+		items := promises
+		if items == nil {
+			items = src.pasteboardItems()
+		}
+		dragging := make([]id, len(items))
+		for n, pb := range items {
 			di := autorelease(send(send(class("NSDraggingItem"), "alloc"), "initWithPasteboardWriter:", uintptr(pb)))
 			frame := NSRect{Origin: NSPoint{x - float64(r.HotX) + float64(n*3), y - float64(r.HotY) + float64(n*3)}, Size: NSSize{float64(width), float64(height)}}
 			msgDraggingFrame(di, sel("setDraggingFrame:contents:"), frame, img)
-			dragging = append(dragging, di)
+			dragging[n] = di
 		}
 		src.session = retain(send(s.view, "beginDraggingSessionWithItems:event:source:", uintptr(nsArray(dragging...)), uintptr(s.w.lastMouseDown), uintptr(src.obj)))
 		if src.session == 0 {
@@ -298,8 +315,13 @@ func (s *surface) CancelDataDrag() {
 func (s *surface) nativeDataEvent(info id, kind platform.SurfaceEventKind) bool {
 	s.dragOperation = transfer.None
 	pb := send(info, "draggingPasteboard")
-	d := &platform.DataDragEvent{Offer: transfer.Offer{Operations: goOperations(uint(send(info, "draggingSourceOperationMask")))}}
+	d := &platform.DataDragEvent{
+		Offer:                 transfer.Offer{Operations: goOperations(uint(send(info, "draggingSourceOperationMask")))},
+		NativeLocalOperations: true,
+	}
 	d.Session = goString(send(pb, "stringForType:", uintptr(nsString(macType(platform.DragSessionFormat)))))
+	inProcess := d.Session != "" || len(macDragSources) > 0 || len(macDragProviders) > 0 ||
+		(sendBool(info, "respondsToSelector:", uintptr(sel("draggingSource"))) && send(info, "draggingSource") != 0)
 	items := arrayItems(send(pb, "pasteboardItems"))
 	for _, item := range items {
 		for _, t := range arrayItems(send(item, "types")) {
@@ -309,6 +331,7 @@ func (s *surface) nativeDataEvent(info id, kind platform.SurfaceEventKind) bool 
 				f = transfer.PNG
 			}
 			if f == platform.DragSessionFormat {
+				inProcess = true
 				continue
 			}
 			if !slices.Contains(d.Offer.Formats, f) {
@@ -330,9 +353,19 @@ func (s *surface) nativeDataEvent(info id, kind platform.SurfaceEventKind) bool 
 	}
 	x, y := s.dragPoint(info)
 	if kind == platform.DataDragLeave {
+		s.clearDragFiles()
 		return s.send(platform.SurfaceEvent{Kind: kind, Drag: d})
 	}
-	if !s.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: x, Y: y, Drag: d}) {
+	if kind == platform.DataDrop {
+		defer s.clearDragFiles()
+	}
+	if d.HasFiles && !inProcess {
+		d.Offer.Files = s.hoverFiles(pb, items)
+	}
+	if !s.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: x, Y: y, Mods: mods, Drag: d}) {
+		if kind == platform.DataDrop && d.TrackHover {
+			s.send(platform.SurfaceEvent{Kind: platform.DataDragLeave, Drag: d})
+		}
 		return false
 	}
 	s.dragOperation = d.Operation
@@ -344,6 +377,9 @@ func (s *surface) nativeDataEvent(info id, kind platform.SurfaceEventKind) bool 
 	for _, item := range items {
 		reps, err := macClipboardReadItem(item, d.Formats)
 		if err != nil {
+			if d.TrackHover {
+				s.send(platform.SurfaceEvent{Kind: platform.DataDragLeave, Drag: d})
+			}
 			return false
 		}
 		if len(reps) > 0 {
@@ -351,7 +387,7 @@ func (s *surface) nativeDataEvent(info id, kind platform.SurfaceEventKind) bool 
 		}
 	}
 	d.Data = transfer.New(dataItems...)
-	return s.send(platform.SurfaceEvent{Kind: platform.DataDrop, X: x, Y: y, Drag: d})
+	return s.send(platform.SurfaceEvent{Kind: platform.DataDrop, X: x, Y: y, Mods: mods, Drag: d})
 }
 
 func (s *surface) nativeDataOperation(info id) uint {
@@ -453,4 +489,59 @@ func (s *surface) pageDrop(wv *window, info id) bool {
 		taken = objc.Send[bool](wv.web, objc.RegisterName("performDragOperation:"), uintptr(info))
 	})
 	return taken
+}
+
+func (s *surface) clearDragFiles() {
+	s.dragFilesPB = 0
+	s.dragFilesChange = 0
+	s.dragFiles = nil
+}
+
+func (s *surface) hoverFiles(pb id, items []id) []string {
+	change := sendInt(pb, "changeCount")
+	if s.dragFilesPB == pb && s.dragFilesChange == change {
+		return slices.Clone(s.dragFiles)
+	}
+	paths := macPasteboardFiles(pb, items)
+	s.dragFilesPB, s.dragFilesChange, s.dragFiles = pb, change, paths
+	return slices.Clone(paths)
+}
+
+func macPasteboardFiles(pb id, items []id) []string {
+	if len(macDragSources) > 0 || len(macDragProviders) > 0 {
+		return nil
+	}
+	sessionType := nsString(macType(platform.DragSessionFormat))
+	var paths []string
+	addPath := func(p string) {
+		if filepath.IsAbs(p) && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	for _, item := range items {
+		if send(item, "availableTypeFromArray:", uintptr(nsArray(sessionType))) != 0 {
+			return nil
+		}
+		available := send(item, "dataForType:", uintptr(nsString("public.file-url")))
+		if available == 0 {
+			continue
+		}
+		b := filePathURLBytes(goBytes(available))
+		if files, err := transfer.New(transfer.NewItem(transfer.Bytes(transfer.FileList, b))).Files(); err == nil {
+			for _, p := range files {
+				addPath(p)
+			}
+		}
+	}
+	if len(paths) == 0 {
+		if list := send(pb, "propertyListForType:", uintptr(nsString("NSFilenamesPboardType"))); list != 0 && sendBool(list, "isKindOfClass:", uintptr(class("NSArray"))) {
+			strClass := uintptr(class("NSString"))
+			for _, e := range arrayItems(list) {
+				if e != 0 && sendBool(e, "isKindOfClass:", strClass) {
+					addPath(goString(e))
+				}
+			}
+		}
+	}
+	return paths
 }

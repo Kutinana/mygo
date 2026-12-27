@@ -1,8 +1,18 @@
 name: Benchmarks
 
-# Run benchmarks on demand on this fork. An optional ref selects the
-# commit to measure with this checkout's scripts/bench.ts and internal/idlemem.
+# Every push to main is measured on macOS, Linux and Windows, and the
+# results go to the benchmarks branch, which the website's /measures page
+# reads. Started by hand, the workflow measures the commit of its ref input
+# instead, as to fill in history, with this commit's scripts/bench.ts and
+# internal/idlemem.
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - LICENSE
+      - "docs/**"
+      - "website/**"
   workflow_dispatch:
     inputs:
       ref:
@@ -54,6 +64,8 @@ jobs:
       - name: Install GTK 4, WebKitGTK and a virtual display
         if: runner.os == 'Linux'
         run: |
+          # As in ci.yml: it has none of these, and fails the update at times.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-1 libwebkitgtk-6.0-4 xvfb xauth dbus-x11 libvulkan1 mesa-vulkan-drivers
       - name: Run the benchmarks

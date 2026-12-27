@@ -32,6 +32,37 @@ func TestErroredBody(t *testing.T) {
 	}
 }
 
+// failsToClose is a cleanup that panics, by a name to find in a stack.
+//
+//go:noinline
+func failsToClose() { panic("boom") }
+
+// A cleanup that panics as what it is of goes, among others, fails with
+// the stack where it did, as any code (#4487).
+func TestErroredCleanupStack(t *testing.T) {
+	tab := NewSignal(0)
+	var got error
+	NewTester(func() {
+		Errored(func(err error, reset func()) { got = err }, func() {
+			TabPanels(tab, func() {
+				Row().Children(func() {
+					OnCleanup(func() {})
+					Text("one")
+					OnCleanup(failsToClose)
+				})
+			}, func() { Text("two") })
+		})
+	}, 200, 200)
+	tab.Set(1)
+	var pe *PanicError
+	if !errors.As(got, &pe) || pe.Value != "boom" {
+		t.Fatalf("fallback got %#v, want a *PanicError of boom", got)
+	}
+	if !strings.Contains(string(pe.Stack), "failsToClose") {
+		t.Errorf("the stack does not say which cleanup panicked:\n%s", pe.Stack)
+	}
+}
+
 // A binding deep inside that panics later shows the fallback, while the
 // content stays alive behind it: it shows again by itself as what
 // panicked runs again without panicking, and reset runs it again by hand.
@@ -96,6 +127,30 @@ func TestErroredLaterHealsAndReset(t *testing.T) {
 	tt.Frame()
 	if want := []string{"8", "after"}; !slices.Equal(tt.Texts(), want) {
 		t.Errorf("texts %q after reset, want %q", tt.Texts(), want)
+	}
+}
+
+// Content shows again once nothing in it reads the memo that panicked, as
+// when a click closes the part that showed it, and not only as the memo
+// computes again.
+func TestErroredMemoNoLongerRead(t *testing.T) {
+	total, open := NewSignal(4), NewSignal(true)
+	tt := NewTester(func() {
+		Errored(func(err error, _ func()) { Text("failed") }, func() {
+			share := NewMemo(func() int { return 100 / total.Get() })
+			Show(open, func() { Text(func() string { return strconv.Itoa(share.Get()) }) })
+			Text("list")
+		})
+	}, 200, 200)
+	total.Set(0)
+	tt.Frame()
+	if want := []string{"failed"}; !slices.Equal(tt.Texts(), want) {
+		t.Fatalf("texts %q after the panic, want %q", tt.Texts(), want)
+	}
+	open.Set(false)
+	tt.Frame()
+	if want := []string{"list"}; !slices.Equal(tt.Texts(), want) {
+		t.Errorf("texts %q with the memo's reader closed, want %q", tt.Texts(), want)
 	}
 }
 

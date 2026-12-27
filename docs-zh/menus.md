@@ -258,6 +258,16 @@ mygo.App.WhenReady(func() {
 
 托盘菜单的菜单项可以显示[图标](#图标)，例如每台服务器旁边的国旗，并像任何菜单的菜单项那样变化：菜单下次打开时显示它们的状态。
 
+显示实时状态的菜单（例如每台服务器的延迟，或按使用排序的列表）最好在打开时构建，而不是在菜单关闭时用 `SetMenu` 推送更新：`OnMenuWillOpen` 在菜单打开时于主线程运行，它设置的菜单就是显示出来的菜单。
+
+```go
+tray.OnMenuWillOpen(func() {
+	tray.SetMenu(buildMenu()) // 每次的菜单项使用相同的 ID
+})
+```
+
+在 macOS（AppKit 即将显示菜单时）和 Windows 上，菜单会等它运行完。在 Linux 上，面板先显示已有的菜单，打开时询问应用（dbusmenu 的 `AboutToShow`），然后显示变化：让重新构建的菜单项使用相同的 `MenuItem.ID`，它们就会保持位置，已打开的菜单也不会关闭。没有菜单的图标不会调用它；这种情况请在 `OnRightClick` 中用 `PopUpMenu` 构建菜单。
+
 显示不断变化的数字的标题，例如网速，应保持宽度，否则菜单项会伸缩，图标和它旁边的菜单项会移动。在 macOS 上，标题中的数字宽度都相同，因此把值填充到固定字符数就能保持宽度：用数字空格（U+2007）填充，它与数字一样宽，因为普通空格更窄。
 
 ```go
@@ -281,6 +291,13 @@ tray.SetTitle("↓" + pad(down) + " ↑" + pad(up))
 
 应用可以显示多个图标，例如菜单栏应用把它的各项指标分别放在自己的菜单项中。在 macOS 上，新图标出现在已有图标的左边，用户按住 ⌘ 拖动图标来移动它们：给每个图标一个在应用的图标中唯一的 `ID`，每当它再次被创建时（下次启动或 `Destroy` 之后），它都会回到用户放置的位置。在 Windows 上，用户选择哪些图标显示在任务栏上，而不是溢出区域中，带 `ID` 的图标会保持这一选择，无论应用以什么顺序创建它的图标。
 
+`Tray.SetVisible(false)` 隐藏图标而不销毁它，`SetVisible(true)` 再次显示；`Visible` 返回当前状态，每次变化都会触发 `OnVisibleChange`。在 macOS 上，用 `Removable` 创建的图标还可以由用户按住 ⌘ 拖出菜单栏移除，与系统自带的菜单栏项一样：应用继续运行，`OnVisibleChange` 收到 `false`，应用可以在设置中用 `SetVisible(true)` 把图标找回来。设置了 `ID` 的图标，macOS 在下次启动时也会记住它已隐藏，所以创建图标后要检查 `Visible`。在 Linux 上，隐藏的图标状态为 Passive，面板会把它隐藏；在 Windows 上，它会离开通知区域。
+
+```go
+tray, _ := mygo.NewTray(mygo.TrayOptions{ID: "status", Icon: icon, Removable: true})
+tray.OnVisibleChange(func(visible bool) { settings.ShowInMenuBar.Set(visible) })
+```
+
 模板图标会自动适应菜单栏颜色。彩色图标（例如用不同颜色绘制各项指标的图标）则需要根据所在栏的外观调整颜色：`Tray.Dark` 返回该栏是否为深色，可以是受系统外观或壁纸影响的 macOS 菜单栏，也可以是 Windows 任务栏；外观变化时会触发 `OnAppearanceChange`，可在回调中重新设置图标：
 
 ```go
@@ -288,6 +305,12 @@ draw := func() { tray.SetIcon(meterIcon(tray.Dark()), false) }
 tray.OnAppearanceChange(draw)
 draw()
 ```
+
+在 macOS 上，`SetIcon` 把图像画成 18 点高。要别的尺寸，或者宽度随应用运行而变化（例如速率的迷你折线图），用 `Tray.SetIconSize(png, template, width, height)` 按这么多点来画，不论 PNG 的像素密度；空 `png` 移除图像，保留标题。Windows 和 Linux 自己决定托盘图标的尺寸，在那里它就是 `SetIcon`。
+
+没有标题的图标需要给旁白（VoiceOver）的文字：用 `Tray.SetAccessibilityLabel` 设置（macOS；Windows 读的是工具提示）。
+
+`Tray.SetFileDropEnabled(true)` 让用户把访达中的文件拖放到图标上（macOS），用于文件暂存架或快速上传。`OnFileDragOver` 告知文件拖到图标上或移开，期间图标高亮；`OnFileDrop` 收到这些文件的路径。文件是复制而不是移动：应用在原处读取它们。
 
 `Tray.PopUpMenu` 以编程方式打开用 `SetMenu` 设置的菜单。在 macOS 上，AppKit 把它放在状态项下方，并在菜单打开时高亮其按钮。在 Windows 11 上，它像系统托盘菜单那样打开，以图标为中心，位于任务栏上方一点（如果任务栏在另一条边上，则位于它旁边）；在 Windows 10 上，以及对于任务栏溢出区域中的图标，在指针处打开。要只在右键单击时显示菜单而保留主单击可用，在 `OnRightClick` 中设置菜单，调用 `PopUpMenu`，然后在调用返回后用 `SetMenu(nil)` 清除它。
 
@@ -335,7 +358,7 @@ mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 
 按键：
 
-- 一个字符：字母、数字或 `,`、`/` 之类的符号（`+` 写作 `Plus`）；
+- 一个字符：字母、数字或 `,`、`/` 之类的符号（`,` 也可写作 `Comma`，`+` 可写作 `Plus`）；
 - `F1` 到 `F24`；
 - `Enter`（`Return`）、`Tab`、`Space`、`Backspace`、`Delete`（`Del`）、`Insert`（`Ins`）、`Escape`（`Esc`）；
 - `Up`、`Down`、`Left`、`Right`、`Home`、`End`、`PageUp`、`PageDown`；

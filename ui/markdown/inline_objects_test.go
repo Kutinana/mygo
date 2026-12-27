@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,7 +86,10 @@ func TestLinkIconWraps(t *testing.T) {
 		var icon ui.Rect
 		var clicked string
 		o := linkIcons(&icon)
-		o.OnLink = func(url string) { clicked = url }
+		o.OnLink = func(url string) bool {
+			clicked = url
+			return true
+		}
 		tt := ui.NewTester(func() {
 			ui.Column().Style(style.Width(260)).Children(func() { View(src, o) })
 		}, 300, 200)
@@ -118,6 +122,62 @@ func TestLinkIconWraps(t *testing.T) {
 		if clicked != "x.md" {
 			t.Fatalf("n=%d: a click on the icon opened %q", n, clicked)
 		}
+	}
+}
+
+// TestLinkIconAccess gives a link's node to assistive technology the
+// box of its words and its icon: the icon draws inside the link, which
+// the node's box then covers, and the icon's joiner is no node of its
+// own.
+func TestLinkIconAccess(t *testing.T) {
+	var icon ui.Rect
+	tt, _ := rvView(t, "See [docs](a.md) now\n", linkIcons(&icon))
+	if icon.W == 0 {
+		t.Fatalf("no icon drawn")
+	}
+	var links []ui.AccessInfo
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleLink {
+			links = append(links, a)
+		}
+	}
+	if len(links) != 1 {
+		t.Fatalf("%d link nodes, want 1: %v", len(links), links)
+	}
+	b := links[0].Bounds
+	if b.W == 0 || b.X > icon.X || b.X+b.W < icon.X+icon.W {
+		t.Errorf("the link's box %v leaves out its icon at %v", b, icon)
+	}
+	if links[0].Name != "docs" {
+		t.Errorf("the link is named %q, want %q", links[0].Name, "docs")
+	}
+}
+
+// TestLinkSpansOneNode makes a link of several runs, as one with a
+// strong word, one node to assistive technology, named by all its
+// words, and one stop of Tab.
+func TestLinkSpansOneNode(t *testing.T) {
+	tt, _ := rvView(t, "See [**bold** words](a.md) and [docs](b.md)\n", nil)
+	var names []string
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleLink {
+			names = append(names, a.Name)
+		}
+	}
+	if want := []string{"bold words", "docs"}; !slices.Equal(names, want) {
+		t.Fatalf("link nodes %q, want %q", names, want)
+	}
+	var stops []string
+	for range 3 {
+		tt.Key(0, ui.KeyTab)
+		for _, a := range tt.AccessAll() {
+			if a.Focused && a.Role == ui.RoleLink {
+				stops = append(stops, a.Name)
+			}
+		}
+	}
+	if want := []string{"bold words", "docs", "bold words"}; !slices.Equal(stops, want) {
+		t.Fatalf("Tab stops at %q, want %q", stops, want)
 	}
 }
 
@@ -272,5 +332,36 @@ func TestInlineMathNil(t *testing.T) {
 	_, st := rvView(t, "Let $x_i$ be.\n", &Options{Extensions: parser.Default | parser.ExtDollarMath})
 	if got := rvParaText(t, st, 1); got != "Let x_i be." {
 		t.Errorf("text %q", got)
+	}
+}
+
+// Math within text, shown as its TeX, copies as Markdown what is selected
+// of it, between its delimiters, as code does.
+func TestInlineMathTeXCopy(t *testing.T) {
+	for _, c := range []struct{ src, selected, want string }{
+		{`a \(m+n\) b`, "m+n b", `\(m+n\) b`},
+		{`a \(m+n\) b`, "+n b", `\(+n\) b`},
+		{`a \(m+n\) b`, "a m", `a \(m\)`},
+		{`a \(m+n\) b`, "a m+n", `a \(m+n\)`},
+		{`a \(m+n\) b`, "+", `\(+\)`},
+		{`a \(m+n\) b`, "a m+n b", `a \(m+n\) b`},
+		{`a $$m+n$$ b`, "+n b", `$$+n$$ b`},
+		{`a \[m+n\] b`, "a m", `a \[m\]`},
+		{`a $m+n$ b`, "+n b", `$+n$ b`},
+		{`a $m +n$ b`, " +n b", ` $+n$ b`},
+		{`a $(m)$ b`, "(m) b", `$(m)$ b`},
+		{`a $\pi r$ b`, "a \\pi", `a $\pi$`},
+		{`a **b \(m+n\)** c`, "+n c", `**\(+n\)** c`},
+	} {
+		_, st := rvView(t, c.src, &Options{Extensions: parser.Default | parser.ExtDollarMath})
+		text := rvParaText(t, st, 1)
+		at := strings.Index(text, c.selected)
+		if at < 0 {
+			t.Fatalf("%q shows %q", c.src, text)
+		}
+		part := []ui.SelectedText{rvPart(rvElemOf(t, st, 1), text, at, at+len(c.selected))}
+		if got := st.copyMarkdown(part); got != c.want {
+			t.Errorf("%q of %q copied as Markdown %q, want %q", c.selected, c.src, got, c.want)
+		}
 	}
 }

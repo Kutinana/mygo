@@ -7,7 +7,6 @@
     "build": "vite build",
     "preview": "wrangler dev",
     "deploy": "vite build && wrangler deploy",
-    "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

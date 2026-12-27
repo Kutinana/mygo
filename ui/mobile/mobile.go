@@ -90,10 +90,11 @@ type drag struct {
 	lo, hi  float32
 	// moved says the last press moved past a tap's slop: its release is no
 	// click.
-	moved   bool
-	from    float32
-	samples [4]sample
-	n       int
+	moved     bool
+	from      float32
+	samples   [4]sample
+	n         int
+	hostTimed bool
 }
 
 type sample struct {
@@ -126,9 +127,16 @@ func (d *drag) along(p ui.Point) float32 {
 	return p.Y
 }
 
+func (d *drag) sampleTime(ev ui.PointerEvent) (time.Time, bool) {
+	if ev.Time > 0 {
+		return time.Unix(0, int64(ev.Time*float64(time.Millisecond))), true
+	}
+	return d.c.Now(), false
+}
+
 func (d *drag) pointer(ev ui.PointerEvent) {
 	v := d.along(ev.Window)
-	now := d.c.Now()
+	now, hostTimed := d.sampleTime(ev)
 	switch ev.Kind {
 	case ui.PointerPress:
 		if ev.Button != 0 {
@@ -141,13 +149,13 @@ func (d *drag) pointer(ev ui.PointerEvent) {
 			d.lo, d.hi = d.bounds()
 		}
 		d.n = 0
-		d.sample(now, v)
+		d.sample(now, hostTimed, v)
 		d.dragging.Set(true)
 	case ui.PointerMove:
 		if !d.dragging.Peek() {
 			return
 		}
-		d.sample(now, v)
+		d.sample(now, hostTimed, v)
 		if abs(v-d.from) > 8 {
 			d.moved = true
 		}
@@ -156,10 +164,10 @@ func (d *drag) pointer(ev ui.PointerEvent) {
 		if !d.dragging.Peek() {
 			return
 		}
-		d.sample(now, v)
 		pos := d.at.Peek()
 		vel := float32(0)
 		if ev.Kind == ui.PointerRelease {
+			d.sample(now, hostTimed, v)
 			vel = d.velocity(now)
 		}
 		d.dragging.Set(false)
@@ -170,7 +178,20 @@ func (d *drag) pointer(ev ui.PointerEvent) {
 	}
 }
 
-func (d *drag) sample(t time.Time, v float32) {
+// stop lets go of what the finger holds, where it rests: as the app closes
+// it, whose element goes before the finger lifts and hears no release.
+func (d *drag) stop() {
+	d.dragging.Set(false)
+	d.at.Set(0)
+}
+
+// sample records v at t: by the host's timestamp (PointerEvent.Time) when
+// available so batched samples delivered together don't read as a fast
+// throw, else by Context.Now. Samples of the two clocks never mix.
+func (d *drag) sample(t time.Time, hostTimed bool, v float32) {
+	if hostTimed != d.hostTimed {
+		d.n, d.hostTimed = 0, hostTimed
+	}
 	copy(d.samples[1:], d.samples[:len(d.samples)-1])
 	d.samples[0] = sample{t, v}
 	d.n = min(d.n+1, len(d.samples))
@@ -235,6 +256,10 @@ func pressStyle() style.Attr {
 	}
 	return style.Pressed(style.Background(style.Palette.SurfacePressed))
 }
+
+// insideRing is the offset of the focus ring of what reaches the edges of
+// the window, or of a box that clips it: inside its own edge.
+const insideRing = -2
 
 // press gives a row or a button the look of a press of the current look.
 func press(el ui.Element) ui.Element {

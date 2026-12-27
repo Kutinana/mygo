@@ -1,12 +1,16 @@
 package editor
 
 import (
-	"github.com/egoist/mygo/internal/l10n"
+	"math"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/egoist/mygo/internal/l10n"
 )
 
 // finder is an editor's find bar and its matches, as Zed's buffer
@@ -43,6 +47,82 @@ type finder struct {
 	lowerVer  uint64
 	scrollTo  bool
 	builtW    float32 // the editor's width the bar was built for
+	// A split diff has one find for both sides: the new side's finder (the
+	// one with the bar) has the old side's as peer, and the old side's has
+	// the new side's as master; peerEd is the editor of the other. They search the same query, the
+	// bar counts the matches of both, and stepping goes through the old
+	// side's matches first, then the new side's; onPeer says the current
+	// match is the old side's.
+	peer, master *finder
+	peerEd       *editor
+	onPeer       bool
+}
+
+// ownsCurrent says this finder's current match is the one the bar is at.
+func (f *finder) ownsCurrent() bool {
+	switch {
+	case f.master != nil:
+		return f.master.onPeer
+	case f.peer != nil:
+		return !f.onPeer
+	}
+	return true
+}
+
+// together returns how many matches the bar counts, and the index of the
+// current one among them (the old side's first), for a finder with a peer.
+func (f *finder) together() (total, current int) {
+	pn, n := len(f.peer.matches), len(f.matches)
+	switch {
+	case pn+n == 0:
+		return 0, -1
+	case f.onPeer && pn > 0:
+		return pn + n, min(f.peer.current, pn-1)
+	}
+	return pn + n, pn + min(f.current, max(n-1, 0))
+}
+
+// stepBoth is step through the matches of both sides of a split diff, the
+// old side's first, from the newest caret of the old side when fromOld,
+// else of the new; past a side's last match it goes on to the other's.
+func (f *finder) stepBoth(ed *editor, dir int, fromOld bool) bool {
+	pf, pe := f.peer, f.peerEd
+	f.search(ed)
+	pf.search(pe)
+	pn, total := len(pf.matches), len(pf.matches)+len(f.matches)
+	if total == 0 {
+		return false
+	}
+	ms, p, base := f.matches, ed.primary(), pn
+	if fromOld {
+		ms, p, base = pf.matches, pe.primary(), 0
+	}
+	var i int
+	if dir > 0 {
+		j := sort.Search(len(ms), func(i int) bool { return ms[i].start >= p.end() })
+		if j < len(ms) && ms[j].start == p.start() && ms[j].end == p.end() {
+			j++
+		}
+		i = base + j
+	} else {
+		i = base + sort.Search(len(ms), func(i int) bool { return ms[i].start >= p.start() }) - 1
+	}
+	i = (i%total + total) % total
+	if i < pn {
+		f.onPeer, pf.current = true, i
+		m := pf.matches[i]
+		pe.setSels([]sel{pe.newSel(m.start, m.end)}, revealCenter)
+		pe.askRevealNow(m.start)
+	} else {
+		f.onPeer, f.current = false, i-pn
+		m := f.matches[i-pn]
+		ed.setSels([]sel{ed.newSel(m.start, m.end)}, revealCenter)
+		ed.askRevealNow(m.start)
+	}
+	// Both sides paint again: the current match moved, maybe across.
+	ed.update()
+	pe.update()
+	return true
 }
 
 // FindQuery is what find searches for, and how: the find bar's query
@@ -81,7 +161,7 @@ func (f *finder) show(ed *editor, replace bool) {
 	p := ed.primary()
 	if !p.empty() && ed.view.text.LineOf(p.start()) == ed.view.text.LineOf(p.end()) {
 		f.query = ed.slice(p.start(), p.end())
-	} else if p.empty() {
+	} else if p.empty() && !ed.o.noCaretFind {
 		if a, z := wordAt(ed.view.text, p.head, ed.wordChars()); z > a && f.query == "" {
 			f.query = ed.slice(a, z)
 		}
@@ -112,6 +192,7 @@ func (f *finder) update(ed *editor) {
 	}
 	f.scrollTo = false
 	f.current = f.nearest(ed.primary().start())
+	f.onPeer = false
 	m := f.matches[f.current]
 	// In the middle of the view when out of it, either way, and out of a
 	// fold.
@@ -143,6 +224,13 @@ func (f *finder) search(ed *editor) {
 		}
 		return
 	}
+	if ed.o.decor == nil && opts == [4]bool{} && f.options == opts &&
+		f.version == ed.view.version && f.lowerVer == ed.view.version && f.lower != "" &&
+		len(f.dirty) == 0 && f.narrowASCIIQuery() {
+		f.searched, f.stale = f.query, false
+		f.current = min(f.current, max(0, len(f.matches)-1))
+		return
+	}
 	if opts[3] != f.options[3] {
 		// Finding in the selection takes the selections there are now.
 		f.scope = nil
@@ -161,9 +249,15 @@ func (f *finder) search(ed *editor) {
 			}
 		}
 	}
-	text := ed.view.text.String()
-	if !f.regex && !f.caseSens && isASCII(f.query) {
-		if f.lowerVer != ed.view.version || f.lower == "" && text != "" {
+	foldASCII := !f.regex && !f.caseSens && isASCII(f.query)
+	hasLower := f.lowerVer == ed.view.version && f.lower != ""
+	var text string
+	if foldASCII && hasLower && !f.wholeWord {
+		// Plain ASCII matching only needs the folded bytes and their offsets.
+		text = f.lower
+	} else {
+		text = ed.view.text.String()
+		if foldASCII && !hasLower {
 			f.lower, f.lowerVer = asciiLower(text), ed.view.version
 		}
 	}
@@ -181,6 +275,42 @@ func (f *finder) search(ed *editor) {
 	}
 }
 
+// narrowASCIIQuery checks old match positions when the query grows. The
+// prior search must have seen every match, including those the non-overlap
+// rule could hide if the old query could overlap itself.
+func (f *finder) narrowASCIIQuery() bool {
+	// Keep the overlap check bounded for queries pasted from large selections.
+	const maxPrefixLength = 64
+	if len(f.searched) == 0 || len(f.searched) >= len(f.query) || len(f.query) > maxPrefixLength ||
+		len(f.matches) >= maxMatches || !isASCII(f.searched) || !isASCII(f.query) {
+		return false
+	}
+	// When candidates are dense, a full strings.Index scan can be faster
+	// than checking each position separately.
+	const minBytesPerMatch = 128
+	if len(f.matches) > max(1, len(f.lower)/minBytesPerMatch) {
+		return false
+	}
+	old, query := asciiLower(f.searched), asciiLower(f.query)
+	if !strings.HasPrefix(query, old) {
+		return false
+	}
+	for i := 1; i < len(old); i++ {
+		if strings.HasSuffix(old, old[:i]) {
+			return false
+		}
+	}
+	matches, next := f.matches[:0], 0
+	for _, m := range f.matches {
+		if m.start >= next && strings.HasPrefix(f.lower[m.start:], query) {
+			next = m.start + len(query)
+			matches = append(matches, diffRange{m.start, next})
+		}
+	}
+	f.matches = matches
+	return true
+}
+
 // scan finds the query in text, which starts at byte base of the editor's
 // text (lower its lowered ASCII, when known), and calls found with each
 // match it keeps, and a regular expression's submatches, until found
@@ -190,17 +320,20 @@ func (f *finder) search(ed *editor) {
 func (f *finder) scan(ed *editor, text, lower string, base int, found func(m diffRange, sub []int) bool) {
 	// The query's matcher, made once for the shown ranges of one search.
 	var re *regexp.Regexp
+	var needsLeftContext bool
 	switch {
 	case f.regex:
 		pat := f.query
 		if !f.caseSens {
 			pat = "(?i)" + pat
 		}
+		pat = "(?m)" + pat
 		var err error
-		if re, err = regexp.Compile("(?m)" + pat); err != nil {
+		if re, err = regexp.Compile(pat); err != nil {
 			f.err = err
 			return
 		}
+		needsLeftContext = regexNeedsLeftContext(pat)
 	case !(f.caseSens || isASCII(f.query)):
 		re = regexp.MustCompile("(?i)" + regexp.QuoteMeta(f.query))
 	case !f.caseSens && isASCII(f.query) && lower == "":
@@ -237,12 +370,95 @@ func (f *finder) scan(ed *editor, text, lower string, base int, found func(m dif
 		if from >= to {
 			break
 		}
-		if !f.scanShown(ed, text, lower, re, base, from, start, found) {
+		if !f.scanShown(ed, text, lower, re, needsLeftContext, base, from, start, found) {
 			return
 		}
 		from = end
 	}
-	f.scanShown(ed, text, lower, re, base, min(from, to), to, found)
+	f.scanShown(ed, text, lower, re, needsLeftContext, base, min(from, to), to, found)
+}
+
+// regexNeedsLeftContext reports whether pat contains a zero-width assertion
+// whose result depends on text before a search's starting offset.
+func regexNeedsLeftContext(pat string) bool {
+	re, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return true
+	}
+	var walk func(*syntax.Regexp) bool
+	walk = func(r *syntax.Regexp) bool {
+		switch r.Op {
+		case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			return true
+		}
+		return slices.ContainsFunc(r.Sub, walk)
+	}
+	return walk(re)
+}
+
+// scanRegexMatches yields each non-empty submatch index slice for re in seg
+// in document order, stopping early when yield returns false.
+func scanRegexMatches(re *regexp.Regexp, seg string, needsLeftContext bool, batch int, yield func(m []int) bool) bool {
+	if batch <= 0 {
+		batch = maxMatches
+	}
+	if needsLeftContext {
+		seen := 0
+		for limit := batch; ; {
+			ms := re.FindAllStringSubmatchIndex(seg, limit)
+			for _, m := range ms[seen:] {
+				if m[1] == m[0] {
+					continue
+				}
+				if !yield(m) {
+					return false
+				}
+			}
+			if limit < 0 || len(ms) < limit {
+				return true
+			}
+			seen = len(ms)
+			if limit > math.MaxInt/2 {
+				limit = -1
+			} else {
+				limit *= 2
+			}
+		}
+	}
+	for at := 0; at < len(seg); {
+		ms := re.FindAllStringSubmatchIndex(seg[at:], batch)
+		if len(ms) == 0 {
+			return true
+		}
+		lastStart, lastEnd := ms[len(ms)-1][0], ms[len(ms)-1][1]
+		for _, m := range ms {
+			if m[1] == m[0] {
+				continue
+			}
+			if at > 0 {
+				for j := range m {
+					if m[j] >= 0 {
+						m[j] += at
+					}
+				}
+			}
+			if !yield(m) {
+				return false
+			}
+		}
+		if len(ms) < batch {
+			return true
+		}
+		at += lastEnd
+		if lastStart == lastEnd {
+			if at >= len(seg) {
+				return true
+			}
+			_, width := utf8.DecodeRuneInString(seg[at:])
+			at += width
+		}
+	}
+	return true
 }
 
 // scanShown finds the query in the shown range [from, to) of the editor's
@@ -251,41 +467,57 @@ func (f *finder) scan(ed *editor, text, lower string, base int, found func(m dif
 // mean in it what they mean in the whole text ($ and \z match empty at a
 // gap's edge, and empty matches hold nothing), and the cap counts the
 // matches kept, of the lines the diff shows (scan).
-func (f *finder) scanShown(ed *editor, text, lower string, re *regexp.Regexp, base, from, to int, found func(m diffRange, sub []int) bool) bool {
+func (f *finder) scanShown(ed *editor, text, lower string, re *regexp.Regexp, needsLeftContext bool, base, from, to int, found func(m diffRange, sub []int) bool) bool {
 	if to <= from {
 		return true
 	}
 	seg := text[from-base : to-base]
 	extra := ed.wordChars()
+	// The saved selections have ordered starts and ends, even after edits.
+	// Matches arrive in increasing offset order, so a selection ending
+	// before a match ends cannot contain this or any later match.
+	scope := f.scope
+	if f.inSelection && len(scope) > 1 && from > 0 {
+		scope = scope[sort.Search(len(scope), func(i int) bool { return scope[i].end() >= from }):]
+	}
 	keep := func(a, b int) bool {
 		if f.wholeWord && !isWholeWord(seg, a, b, extra) {
 			return false
 		}
 		if f.inSelection && len(f.scope) > 0 {
-			for _, s := range f.scope {
-				if from+a >= s.start() && from+b <= s.end() {
-					return true
-				}
+			if len(f.scope) == 1 {
+				s := f.scope[0]
+				return from+a >= s.start() && from+b <= s.end()
 			}
-			return false
+			end := from + b
+			for len(scope) > 0 && scope[0].end() < end {
+				// Dense matches walk adjacent selections; sparse
+				// matches skip long runs of expired selections.
+				const skip = 16
+				if len(scope) > skip && scope[skip-1].end() < end {
+					scope = scope[skip:]
+					scope = scope[sort.Search(len(scope), func(i int) bool { return scope[i].end() >= end }):]
+					break
+				}
+				scope = scope[1:]
+			}
+			return len(scope) > 0 && scope[0].start() <= from+a
 		}
 		return true
 	}
 	switch {
 	case f.regex:
-		for _, m := range re.FindAllStringSubmatchIndex(seg, maxMatches) {
-			if m[1] == m[0] || !keep(m[0], m[1]) {
-				continue
+		return scanRegexMatches(re, seg, needsLeftContext, maxMatches, func(m []int) bool {
+			if !keep(m[0], m[1]) {
+				return true
 			}
 			for j := range m {
 				if m[j] >= 0 {
 					m[j] += from
 				}
 			}
-			if !found(diffRange{m[0], m[1]}, m) {
-				return false
-			}
-		}
+			return found(diffRange{m[0], m[1]}, m)
+		})
 	case f.caseSens || isASCII(f.query):
 		q, in := f.query, seg
 		if !f.caseSens {
@@ -303,10 +535,20 @@ func (f *finder) scanShown(ed *editor, text, lower string, re *regexp.Regexp, ba
 			at = b
 		}
 	default:
-		for _, m := range re.FindAllStringIndex(seg, maxMatches) {
-			if keep(m[0], m[1]) && !found(diffRange{from + m[0], from + m[1]}, nil) {
-				return false
+		for at := 0; at < len(seg); {
+			ms := re.FindAllStringIndex(seg[at:], maxMatches)
+			if len(ms) == 0 {
+				return true
 			}
+			for _, m := range ms {
+				if keep(at+m[0], at+m[1]) && !found(diffRange{from + at + m[0], from + at + m[1]}, nil) {
+					return false
+				}
+			}
+			if len(ms) < maxMatches {
+				return true
+			}
+			at += ms[len(ms)-1][1]
 		}
 	}
 	return true
@@ -322,17 +564,18 @@ func (f *finder) moved(cs []change) {
 		return
 	}
 	out := f.matches[:0]
+	// Both lists are in document order. A match clear of the next
+	// change shifts by the cumulative byte delta of the preceding one.
+	i, delta := 0, 0
 	for _, m := range f.matches {
-		touched := false
-		for _, c := range cs {
-			if m.start <= c.oldEnd && m.end >= c.oldStart {
-				touched = true
-				break
-			}
+		for i < len(cs) && cs[i].oldEnd < m.start {
+			delta = cs[i].newEnd - cs[i].oldEnd
+			i++
 		}
-		if !touched {
-			out = append(out, diffRange{mapOffset(m.start, cs, biasRight), mapOffset(m.end, cs, biasLeft)})
+		if i < len(cs) && cs[i].oldStart <= m.end {
+			continue // search again even when the change just touches an end
 		}
+		out = append(out, diffRange{m.start + delta, m.end + delta})
 	}
 	f.matches = out
 	for i := range f.dirty {
@@ -349,18 +592,47 @@ func (f *finder) searchLines(ed *editor) {
 	n := r.LineCount()
 	spans := mergeSpans(f.dirty)
 	f.dirty = nil
+	matches := f.matches
+	out := matches[:0]
+	next, lastLine := 0, -1
+	inPlace := true
+	var found []diffRange
 	for _, sp := range spans {
 		from, to := min(sp.from, n-1), min(sp.to, n-1)
+		if from <= lastLine {
+			break // the remaining spans also clamp to the last line
+		}
+		lastLine = to
 		a, z := r.LineStart(from), r.LineEnd(to)
-		f.matches = slices.DeleteFunc(f.matches, func(m diffRange) bool { return m.start >= a && m.start <= z })
-		i, _ := slices.BinarySearchFunc(f.matches, a, func(m diffRange, off int) int { return m.start - off })
-		var found []diffRange
+		first, _ := slices.BinarySearchFunc(matches[next:], a, func(m diffRange, off int) int { return m.start - off })
+		first += next
+		end := first
+		for end < len(matches) && matches[end].start <= z {
+			end++
+		}
+		found = found[:0]
 		f.scan(ed, r.Slice(a, z), "", a, func(m diffRange, _ []int) bool {
 			found = append(found, m)
 			return true
 		})
-		f.matches = slices.Insert(f.matches, i, found...)
+		// A single splice can use the original slice's spare capacity.
+		if len(spans) == 1 {
+			out = slices.Replace(matches, first, end, found...)
+			next = len(matches)
+			break
+		}
+		// Copy each unchanged range once. Reuse the match slice unless
+		// a growing prefix would overwrite matches we haven't read yet.
+		out = append(out, matches[next:first]...)
+		if inPlace && end < len(matches) && len(out)+len(found) > end {
+			tmp := make([]diffRange, len(out), max(len(matches), len(out)+len(found)))
+			copy(tmp, out)
+			out, inPlace = tmp, false
+		}
+		out = append(out, found...)
+		next = end
 	}
+	f.matches = append(out, matches[next:]...)
 	if len(f.matches) > maxMatches {
 		f.matches = f.matches[:maxMatches]
 	}
@@ -389,6 +661,14 @@ func (f *finder) nearest(off int) int {
 
 // step selects the next match (or previous) after the newest caret.
 func (f *finder) step(ed *editor, dir int) bool {
+	switch {
+	case f.peer != nil:
+		// From the side the current match is on, as from the bar.
+		return f.stepBoth(ed, dir, f.onPeer)
+	case f.master != nil:
+		// From the old side's caret, with the keyboard on it.
+		return f.master.stepBoth(f.peerEd, dir, true)
+	}
 	f.search(ed)
 	if len(f.matches) == 0 {
 		return false
@@ -418,12 +698,19 @@ func (f *finder) step(ed *editor, dir int) bool {
 // replaceOne replaces the current match when selected, and goes to the
 // next.
 func (f *finder) replaceOne(ed *editor) {
+	if f.peer != nil && f.onPeer {
+		// The current match is the old side's of a split diff, which is
+		// read-only, not whatever the new side still has selected.
+		f.step(ed, 1)
+		return
+	}
+	defer ed.naming("replace")()
 	f.search(ed)
 	p := ed.primary()
-	text := f.textForReplacing(ed)
+	replace := f.replacer(ed)
 	for i, m := range f.matches {
 		if m.start == p.start() && m.end == p.end() {
-			with := lf(f.replacement(text, i))
+			with := lf(replace(i))
 			ed.apply([]Edit{{Start: m.start, End: m.end, Text: with}}, editOther, func(move func(int, bias) int) []sel {
 				at := move(m.start, biasLeft) + len(with)
 				return []sel{ed.newSel(at, at)}
@@ -439,47 +726,54 @@ func (f *finder) replaceOne(ed *editor) {
 
 // replaceAll replaces every match, as one step of undo.
 func (f *finder) replaceAll(ed *editor) {
+	defer ed.naming("replaceAll")()
 	f.search(ed)
 	if len(f.matches) == 0 {
 		return
 	}
 	edits := make([]Edit, len(f.matches))
-	text := f.textForReplacing(ed)
+	replace := f.replacer(ed)
 	for i, m := range f.matches {
-		edits[i] = Edit{Start: m.start, End: m.end, Text: f.replacement(text, i)}
+		edits[i] = Edit{Start: m.start, End: m.end, Text: replace(i)}
 	}
 	ed.apply(edits, editOther, nil)
 }
 
-// textForReplacing returns the text a regular expression's replacements
-// expand their submatches from, nothing else needing it.
-func (f *finder) textForReplacing(ed *editor) string {
-	if !f.regex || len(f.subs) == 0 {
-		return ""
+// replacer expands all matches of one command with the same expression.
+// Submatch offsets refer to the whole text, including context for \b and ^.
+func (f *finder) replacer(ed *editor) func(int) string {
+	if f.regex && len(f.subs) != 0 {
+		pat := f.query
+		if !f.caseSens {
+			pat = "(?i)" + pat
+		}
+		if re, err := regexp.Compile("(?m)" + pat); err == nil {
+			text := ed.view.text.String()
+			return func(i int) string {
+				if i >= len(f.subs) {
+					return f.replace
+				}
+				return string(re.ExpandString(nil, f.replace, text, f.subs[i]))
+			}
+		}
 	}
-	return ed.view.text.String()
-}
-
-// replacement returns the replacement of match i: the replace text, with
-// $1 and ${name} expanded for a regular expression, from the submatches
-// found in the whole text, as \b and ^ need the text around a match.
-func (f *finder) replacement(text string, i int) string {
-	if !f.regex || i >= len(f.subs) {
-		return f.replace
-	}
-	pat := f.query
-	if !f.caseSens {
-		pat = "(?i)" + pat
-	}
-	re, err := regexp.Compile("(?m)" + pat)
-	if err != nil {
-		return f.replace
-	}
-	return string(re.ExpandString(nil, f.replace, text, f.subs[i]))
+	return func(int) string { return f.replace }
 }
 
 // status is what the bar says of the matches, in the language of tx.
 func (f *finder) status(tx l10n.Messages) string {
+	if f.peer != nil {
+		total, cur := f.together()
+		switch {
+		case f.err != nil || f.peer.err != nil:
+			return tx.Invalid()
+		case f.query == "":
+			return ""
+		case total == 0:
+			return tx.NoResults()
+		}
+		return tx.Matches(cur+1, total)
+	}
 	switch {
 	case f.err != nil:
 		return tx.Invalid()

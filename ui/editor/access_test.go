@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/uihook"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -31,7 +33,7 @@ func accessDiff() (old, nw string) {
 
 // accessAll returns the nodes assistive technology reads of the window,
 // in the order it reads them.
-func accessAll(tt *tester) []platform.AccessNode { return tt.Access().Nodes }
+func accessAll(tt *tester) []platform.AccessNode { return uihook.AccessTree(tt.Tester).Nodes }
 
 // accessByRole returns the node of a role named name.
 func accessByRole(tt *tester, role ui.AccessRole, name string) (platform.AccessNode, bool) {
@@ -304,7 +306,7 @@ func TestEditorLineBoxes(t *testing.T) {
 	tt.Frame()
 	var n platform.AccessNode
 	n.Bounds = platform.RectF{W: 600, H: 400}
-	st.ed.accessibility(&n)
+	describeText(&st.ed, &n)
 	boxes := n.LineBoxes
 	if len(boxes) == 0 || len(boxes) > 30 || boxes[0].Line < 99 || boxes[0].Line > 101 {
 		t.Fatalf("scrolled to line 100, the boxes are of %d lines from %v", len(boxes), boxes)
@@ -357,7 +359,7 @@ func TestDiffLineBoxes(t *testing.T) {
 		for _, side := range sides {
 			field, _ := accessNamed(tt, side.name)
 			n := platform.AccessNode{Bounds: field.Bounds}
-			side.ed.accessibility(&n)
+			describeText(side.ed, &n)
 			if len(n.LineBoxes) == 0 || len(n.LineBoxes) > 40 {
 				t.Fatalf("layout %d, %s: %d line boxes", layout, side.name, len(n.LineBoxes))
 			}
@@ -387,6 +389,77 @@ func TestDiffLineBoxes(t *testing.T) {
 	}
 }
 
+// An editor that moves without changing size, as the room around it
+// grows or its page scrolls, tells where its lines show now: its line
+// boxes, a diff's of the lines a separator collapses among them, and a
+// diff's line nodes, the deleted lines' too, move with it.
+func TestAccessLinesFollowAMovedEditor(t *testing.T) {
+	var sb strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&sb, "line %d\n", i)
+	}
+	old, nw := accessDiff()
+	st := &State{Buffer: NewBuffer(sb.String())}
+	d := &DiffState{Old: NewBuffer(old), New: NewBuffer(nw), Layout: DiffUnified}
+	pad := ui.NewSignal(float32(0))
+	tt := newTester(func() {
+		ui.ScrollView().Style(fillStyle).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Align(style.Start), style.PaddingTop(pad), style.PaddingLeft(pad)).Children(func() {
+				View(st).Style(style.Width(600), style.Height(200))
+				DiffView(d).Style(style.Width(700), style.Height(300))
+				ui.Box().Style(style.Width(style.Fill), style.Height(2000))
+			})
+		})
+	}, 900, 800)
+	// ui.Tester's frames: this package's Frame refreshes the States, which
+	// places the editors again wherever they are.
+	tt.Tester.Frame()
+	// places returns where the editor's first line box, the diff's first
+	// (its separator's) and the diff's lines of its change are from the
+	// tops of their text fields, and where those are.
+	places := func() (out []string, fields string) {
+		field, _ := accessNamed(tt, "Code editor")
+		if len(field.LineBoxes) > 0 {
+			b := field.LineBoxes[0]
+			out = append(out, fmt.Sprintf("line %d at %v, %v", b.Line, b.Bounds.X-field.Bounds.X, b.Bounds.Y-field.Bounds.Y))
+		}
+		side, _ := accessNamed(tt, "New text")
+		if len(side.LineBoxes) > 0 {
+			b := side.LineBoxes[0]
+			out = append(out, fmt.Sprintf("%d lines from %d at %v, %v", max(b.Count, 1), b.Line, b.Bounds.X-side.Bounds.X, b.Bounds.Y-side.Bounds.Y))
+		}
+		lines, boxes := sideLines(tt, "New text")
+		for i, l := range lines {
+			if l.text == "line 20" || l.text == "changed 20" {
+				out = append(out, fmt.Sprintf("%s %q at %v, %v", l.line, l.text, float64(boxes[i].X)-side.Bounds.X, float64(boxes[i].Y)-side.Bounds.Y))
+			}
+		}
+		return out, fmt.Sprint(field.Bounds, side.Bounds)
+	}
+	want, fields := places()
+	if len(want) != 4 {
+		t.Fatalf("not the lines in view: %q", want)
+	}
+	for _, move := range []struct {
+		name string
+		fn   func()
+	}{
+		{"the room around it grown", func() { pad.Set(150) }},
+		{"the page scrolled", func() { tt.Tester.Scroll(ui.Point{X: 450, Y: 10}, 0, 60) }},
+	} {
+		move.fn()
+		tt.Tester.Frame()
+		got, moved := places()
+		if moved == fields {
+			t.Fatalf("%s: the fields are where they were, %s", move.name, fields)
+		}
+		fields = moved
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: from their fields' tops, %q, want %q", move.name, got, want)
+		}
+	}
+}
+
 // The lines a fold hides show where the line holding them is.
 func TestEditorLineBoxesFolded(t *testing.T) {
 	ct := newEditorTest(t, "go", "func a() {\n\tb()\n\tc()\n}\nd\n")
@@ -398,11 +471,26 @@ func TestEditorLineBoxesFolded(t *testing.T) {
 	}
 	var n platform.AccessNode
 	n.Bounds = platform.RectF{W: 600, H: 400}
-	st.ed.accessibility(&n)
+	describeText(&st.ed, &n)
 	first, _, _ := platform.LineUnits(n.Value, 0)
 	inside, _, _ := platform.LineUnits(n.Value, 2)
 	head, folded := platform.RangeBounds(&n, first, 1), platform.RangeBounds(&n, inside, 1)
 	if head == n.Bounds || folded != head {
 		t.Errorf("c(), folded, is at %v, the line folding it at %v (%+v)", folded, head, n.LineBoxes)
+	}
+}
+
+// describeText describes the text of ed on n as the tree does
+// (Element.AccessText), its lines' boxes from n's Bounds.
+func describeText(ed *editor, n *platform.AccessNode) {
+	t := ui.AccessText{Value: n.Value, Placeholder: n.Placeholder}
+	ed.accessText(&t)
+	n.Value, n.Placeholder, n.SelStart, n.SelEnd = t.Value, t.Placeholder, t.SelStart, t.SelEnd
+	n.LineBoxes = nil
+	for _, l := range t.Lines {
+		b := l.Bounds
+		n.LineBoxes = append(n.LineBoxes, platform.AccessLineBox{Line: l.Line, Count: l.Count, Bounds: platform.RectF{
+			X: n.Bounds.X + float64(b.X), Y: n.Bounds.Y + float64(b.Y), W: float64(b.W), H: float64(b.H),
+		}})
 	}
 }

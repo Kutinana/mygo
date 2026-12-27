@@ -152,12 +152,12 @@ func TestTextInputComposition(t *testing.T) {
 	if v.Peek() != "ab" {
 		t.Errorf("undo of the composition made %q", v.Peek())
 	}
-	// The focus going ends a composition.
+	// The focus going commits a composition.
 	tt.Compose("ni", 2)
 	ed := editOf(t, tt, "field")
 	tt.e.setFocus(0, false)
 	tt.Frame()
-	if ed.composing != "" || v.Peek() != "ab" {
+	if ed.composing != "" || v.Peek() != "anib" {
 		t.Errorf("after the focus went: composing %q, value %q", ed.composing, v.Peek())
 	}
 }
@@ -577,6 +577,15 @@ func TestTextAreaIME(t *testing.T) {
 	tt.Type("か")
 	if s.Peek() != "one\ntwöか" {
 		t.Errorf("committed %q", s.Peek())
+	}
+}
+
+func TestTextInputASCIIKeyboard(t *testing.T) {
+	s := NewSignal("")
+	tt := NewTester(func() { TextInput(s).Keyboard(KeyboardASCII).Label("username") }, 400, 300)
+	tt.Focus("username")
+	if in := tt.TextInputState(); !in.Active || in.Traits.Keyboard != KeyboardASCII {
+		t.Errorf("input state %+v, want an active ASCII input", in)
 	}
 }
 

@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"cmp"
+	"hash/maphash"
 	"slices"
 	"strings"
 	"unicode"
@@ -26,6 +28,9 @@ func (ed *editor) applyEnds(edits []Edit, ends func(lineEnds) []string, kind edi
 	if b == nil || ed.o.readOnly || len(edits) == 0 {
 		return false
 	}
+	if kind != editCompose && ed.markedActive {
+		ed.UnmarkText()
+	}
 	before := slices.Clone(ed.sels)
 	b.mu.Lock()
 	if b.version != ed.view.version {
@@ -45,6 +50,9 @@ func (ed *editor) applyEnds(edits []Edit, ends func(lineEnds) []string, kind edi
 		codes = ends(b.ends)
 	}
 	changes := b.editEnds(edits, codes, kind, ed, before)
+	if changes != nil {
+		b.nameLast(ed.texts.UndoStep(cmp.Or(ed.step, "typing")))
+	}
 	made, madeText := b.version, b.text
 	b.mu.Unlock()
 	if changes == nil {
@@ -57,6 +65,13 @@ func (ed *editor) applyEnds(edits []Edit, ends func(lineEnds) []string, kind edi
 		sels := after(func(off int, _ bias) int { return off })
 		if sels == nil {
 			return false
+		}
+		if kind == editCompose {
+			ed.sels = mergeSels(sels)
+			ed.reveal = max(ed.reveal, revealFit)
+			ed.keepScrollX = false
+			ed.blinkAgain = true
+			return true
 		}
 		ed.setSels(mergeSels(sels), revealFit)
 		return true
@@ -357,6 +372,31 @@ func (ed *editor) tokenAt(off int) TokenKind {
 	return kindAt(l.toks, max(off-l.start-1, 0))
 }
 
+// commentSpanStart returns the start byte offset of the contiguous
+// TokenComment run in toks holding byte i, or ok=false if byte i is not
+// a comment.
+func commentSpanStart(toks []Token, i int) (int, bool) {
+	from := 0
+	for k, t := range toks {
+		if i < t.End {
+			if t.Kind != TokenComment {
+				return 0, false
+			}
+			start := from
+			for j := k - 1; j >= 0 && toks[j].Kind == TokenComment; j-- {
+				if j == 0 {
+					start = 0
+				} else {
+					start = toks[j-1].End
+				}
+			}
+			return start, true
+		}
+		from = t.End
+	}
+	return 0, false
+}
+
 // inLineComment reports whether off is inside a line comment, rather than
 // a block comment or a string that happens to hold the line comment's
 // marker, and where in its line the comment's marker is.
@@ -370,24 +410,52 @@ func (ed *editor) inLineComment(off int) (int, bool) {
 	line := v.text.LineOf(off)
 	start := v.text.LineStart(line)
 	text := v.text.Line(line)
-	if kindAt(v.lineTokens(line, text), max(off-start-1, 0)) != TokenComment {
+	col := max(0, min(off-start, len(text)))
+	if col == 0 {
 		return 0, false
 	}
-	before := text[:max(0, min(off-start, len(text)))]
-	marker := strings.LastIndex(before, l.LineComment)
-	if marker < 0 || l.BlockComment[0] != "" && strings.HasPrefix(text[marker:], l.BlockComment[0]) {
+	spanStart, ok := commentSpanStart(v.lineTokens(line, text), col-1)
+	if !ok {
 		return 0, false
 	}
-	// The prefix before a real line comment ends in code. Tokenizing it
-	// from the state the line starts in tells a marker inside a multiline
-	// string or block comment from one that starts a line comment.
-	var state uint64
-	if h, ok := v.hl.(*tokenHighlighter); ok {
-		state, _ = h.stateOf(line)
+	before := text[:col]
+	if h, ok := v.hl.(*tokenHighlighter); ok && h.t != nil {
+		// The prefix before a real line comment ends in code. Tokenizing it
+		// with the highlighter's own tokenizer from the state the line starts
+		// in tells a marker inside a multiline string or block comment from
+		// one that starts a line comment, even when l.Tokenizer is a
+		// HighlighterFunc returning NewTokenHighlighter.
+		state, _ := h.stateOf(line)
+		for at := spanStart; at <= len(before)-len(l.LineComment); {
+			rel := strings.Index(before[at:], l.LineComment)
+			if rel < 0 {
+				return 0, false
+			}
+			marker := at + rel
+			at = marker + 1
+			if l.BlockComment[0] != "" && strings.HasPrefix(text[marker:], l.BlockComment[0]) {
+				continue
+			}
+			var end uint64
+			v.tokScratch, end = h.t.Tokenize(text[:marker], state, v.tokScratch[:0])
+			if end == 0 {
+				return marker, true
+			}
+		}
+		return 0, false
 	}
-	var end uint64
-	v.tokScratch, end = l.Tokenizer.Tokenize(text[:marker], state, v.tokScratch[:0])
-	return marker, end == 0
+	// Custom highlighters don't expose a line tokenizer or state, so check
+	// whether the comment span itself begins with the line comment marker.
+	if spanStart+len(l.LineComment) > col {
+		return 0, false
+	}
+	if !strings.HasPrefix(text[spanStart:], l.LineComment) {
+		return 0, false
+	}
+	if l.BlockComment[0] != "" && strings.HasPrefix(text[spanStart:], l.BlockComment[0]) {
+		return 0, false
+	}
+	return spanStart, true
 }
 
 // afterTyping asks for completions as a word is typed.
@@ -427,17 +495,30 @@ func (ed *editor) undo(redo bool) bool {
 	} else {
 		tx, ok = b.undoStep()
 	}
-	b.mu.Unlock()
-	if !ok {
-		return false
-	}
-	ed.sync()
 	saved := tx.selBefore
 	if redo {
 		saved = tx.selAfter
 	}
-	if s, ok := saved.([]sel); ok && tx.owner == ed && s != nil {
-		ed.sels = mergeSels(ed.clampSels(s))
+	var sels []sel
+	if s, ok := saved.([]sel); ok && tx.owner == ed {
+		// Copied with the buffer locked: the step keeps s on the other
+		// stack, where EditRemote moves it in place.
+		sels = slices.Clone(s)
+	}
+	made, madeText := b.version, b.text
+	b.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if ed.markedActive {
+		ed.UnmarkText()
+	}
+	ed.sync()
+	if sels != nil {
+		// Of the text the step made, and moved through the edits made
+		// after it before the editor followed.
+		sels = followSels(b, sels, made, madeText, ed.view.version, ed.view.text)
+		ed.sels = mergeSels(ed.clampSels(sels))
 	}
 	ed.reveal, ed.keepScrollX = revealFit, false
 	ed.needsBuild = true
@@ -482,8 +563,13 @@ func (ed *editor) copy(cut bool) {
 		}
 		text.WriteString(p)
 	}
-	lastClip = clipboard{text: text.String(), pieces: pieces, lines: whole}
-	ed.writeClipboard(lastClip.text)
+	clip := text.String()
+	lens := make([]int, len(pieces))
+	for i, p := range pieces {
+		lens[i] = len(p)
+	}
+	lastClip = clipboard{size: len(clip), sum: maphash.String(clipSeed, clip), pieces: lens, lines: whole}
+	ed.writeClipboard(clip)
 	if cut && !ed.o.readOnly {
 		ed.apply(edits, editOther, nil)
 	}
@@ -503,10 +589,11 @@ func (ed *editor) paste(text string, splitLines bool) {
 	pieces := []string{text}
 	whole := []bool{false}
 	clip := lastClip
+	copied := clip.holds(text)
 	switch {
-	case clip.text == text && len(clip.pieces) == len(ed.sels):
-		pieces, whole = clip.pieces, clip.lines
-	case clip.text == text && !slices.Contains(clip.lines, false):
+	case copied && len(clip.pieces) == len(ed.sels):
+		pieces, whole = clip.split(text), clip.lines
+	case copied && !slices.Contains(clip.lines, false):
 		// Whole lines, from one caret or several: pasted as lines above
 		// each caret's, as Zed's.
 		whole = []bool{true}
@@ -636,8 +723,9 @@ func (ed *editor) newline() bool {
 		// goes on at; at the line's end, Return stays a plain newline.
 		l := ed.language()
 		lineComment := l != nil && l.LineComment != "" && strings.HasPrefix(strings.TrimLeft(before, " \t"), l.LineComment)
+		hasFollowingText := strings.TrimSpace(after) != ""
 		trailing, marker := false, 0
-		if !lineComment && strings.TrimSpace(after) != "" {
+		if !lineComment && hasFollowingText {
 			marker, trailing = ed.inLineComment(s.start())
 		}
 		next := indent
@@ -655,7 +743,10 @@ func (ed *editor) newline() bool {
 			next = outdentOnce(next, ed.tabSize())
 		}
 		if lineComment {
-			next = indent + l.LineComment + " "
+			next = indent
+			if !ed.o.noCommentAtEnd || hasFollowingText {
+				next += l.LineComment + " "
+			}
 		} else if trailing {
 			lineComment = true
 			next += l.LineComment + " "
@@ -799,4 +890,28 @@ func outdentOnce(indent string, tab int) string {
 // off, as it was opened.
 func (ed *editor) autoclosedAt(off int, close string) bool {
 	return slices.ContainsFunc(ed.autoclosed, func(a autoclose) bool { return a.at == off && a.close == close })
+}
+
+// naming has the edits made until the returned func runs name their step
+// of undo step (as l10n's undoStep selects it), as "paste".
+func (ed *editor) naming(step string) (done func()) {
+	old := ed.step
+	ed.step = step
+	return func() { ed.step = old }
+}
+
+// commandSteps are the steps of undo the commands that aren't typing make,
+// by the names l10n's undoStep selects.
+var commandSteps = map[Command]string{
+	Cut: "cut", CutToLineEnd: "cut", Paste: "paste",
+	DeleteLine:  "deleteLines",
+	MoveLinesUp: "moveLines", MoveLinesDown: "moveLines",
+	DuplicateLinesUp: "duplicate", DuplicateLinesDown: "duplicate", DuplicateSelection: "duplicate",
+	JoinLines: "joinLines", Transpose: "transpose",
+	Indent: "indent", Outdent: "indent", Backtab: "indent",
+	ToggleComment: "comment", ToggleBlockComment: "comment",
+	SortLines: "sortLines", SortLinesCaseInsensitive: "sortLines", ReverseLines: "sortLines", UniqueLines: "sortLines",
+	Uppercase: "changeCase", Lowercase: "changeCase", TitleCase: "changeCase", SnakeCase: "changeCase",
+	KebabCase: "changeCase", CamelCase: "changeCase", PascalCase: "changeCase",
+	TrimTrailingWhitespace: "trimWhitespace",
 }

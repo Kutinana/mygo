@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/i18n"
+	"github.com/egoist/mygo/internal/civil"
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/style"
 )
@@ -27,7 +29,7 @@ func timeLooks() *timeLook {
 		return timeLook{
 			timeInputStyle: style.Of(
 				style.Direction(style.Horizontal), style.Align(style.Center), style.AlignSelf(style.Start), style.Padding(6, 8), style.MinHeight(28), style.NoShrink(true),
-				style.Radius(6), style.Background(style.Palette.Surface), style.BorderWidth(1), style.BorderColor(style.Palette.Border),
+				themedRadius(6), style.Background(style.Palette.Surface), style.BorderWidth(1), style.BorderColor(style.Palette.Border),
 				style.Invalid(style.BorderColor(style.Palette.Danger)),
 			),
 			timeSegmentStyle: style.Of(
@@ -106,7 +108,7 @@ func TimeInput(tm *Signal[time.Time]) Element {
 	set := func(h, m int) {
 		t := tm.Peek()
 		y, mo, d := t.Date()
-		next := time.Date(y, mo, d, h, m, t.Second(), t.Nanosecond(), t.Location())
+		next := civil.Time(y, mo, d, h, m, t.Second(), t.Nanosecond(), t.Location())
 		if !next.Equal(t) {
 			tm.Set(next)
 			e.userChanged(group.id)
@@ -138,6 +140,18 @@ func TimeInput(tm *Signal[time.Time]) Element {
 					// A finger types the digits on an on-screen keyboard's.
 					digits = &digitsEditor{e: e}
 					e.x(seg.id).widget = digits
+					e.x(seg.id).accOf().setRange = func(v float64) {
+						st.typed = ""
+						t, n := tm.Peek(), int(math.Round(v))
+						switch {
+						case k == 1:
+							set(t.Hour(), n)
+						case tf.twelve:
+							set(t.Hour()/12*12+n%12, t.Minute())
+						default:
+							set(n, t.Minute())
+						}
+					}
 				}
 				seg.OnFocus(func(in bool) {
 					st.typed = ""
@@ -374,7 +388,7 @@ func timeSegmentView(c *Context, f *formats, tm *Signal[time.Time], group Elemen
 		return m.DayPeriod()
 	})
 	// Named after the field's label too.
-	e.x(id).access = func(an *platform.AccessNode) {
+	e.x(id).accOf().access = func(an *platform.AccessNode) {
 		if gl := e.x(group.id).label; gl != "" {
 			an.Label = gl + " " + an.Label
 		}
@@ -408,13 +422,13 @@ func timeSegmentView(c *Context, f *formats, tm *Signal[time.Time], group Elemen
 			if tf.twelve {
 				h, lo, hi = (h+11)%12+1, 1, 12
 			}
-			x.min, x.max, x.now = float64(lo), float64(hi), float64(h)
+			x.accOf().min, x.accOf().max, x.accOf().now = float64(lo), float64(hi), float64(h)
 		case 1:
-			x.min, x.max, x.now = 0, 59, float64(t.Minute())
+			x.accOf().min, x.accOf().max, x.accOf().now = 0, 59, float64(t.Minute())
 		case 2:
-			x.value = tf.am
+			x.accOf().value = tf.am
 			if t.Hour() >= 12 {
-				x.value = tf.pm
+				x.accOf().value = tf.pm
 			}
 		}
 		e.mark(id, dirtyAccess)

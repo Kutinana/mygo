@@ -515,3 +515,284 @@ func tableTester(t *testing.T, doc *Document, w, h float32) *ui.Tester {
 	focusEditor(t, tt)
 	return tt
 }
+
+// Pressing Enter with a selection touching a table keeps the table's
+// cells and rows intact: inside a kept row it deletes the selected text
+// and runs table Enter in one undo step; across a whole table it clears
+// the row style instead of leaving empty header rows; across a paragraph
+// into a table it splits the paragraph while preserving the table.
+func TestTableEnterWithSelection(t *testing.T) {
+	allParas := func(txt Text) []Paragraph {
+		var out []Paragraph
+		for _, p := range txt.Paragraphs() {
+			out = append(out, p)
+		}
+		return out
+	}
+
+	t.Run("inside a body cell deletes selection and adds a row", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| Time | Talk | Notes |\n| --- | --- | --- |\n| 9:00 | Welcome & coffee | Desk |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		before := doc.Text().Markdown()
+		p1 := doc.Text().paraStart(1)
+		// Select "Welcome" in the middle cell.
+		start := p1 + len("9:00\t")
+		doc.SetSelection(start, start+len("Welcome"))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		cells := tableCells(doc.Text())
+		if len(cells) != 3 {
+			t.Fatalf("rows after Enter in cell: %d (%q), want 3", len(cells), cells)
+		}
+		if len(cells[1]) != 3 || cells[1][0] != "9:00" || cells[1][1] != " & coffee" || cells[1][2] != "Desk" {
+			t.Fatalf("edited row: %q", cells[1])
+		}
+		if len(cells[2]) != 3 || cells[2][0] != "" || cells[2][1] != "" || cells[2][2] != "" {
+			t.Fatalf("added row: %q", cells[2])
+		}
+		if ps := allParas(doc.Text()); ps[0].Style.Row != HeaderRow || ps[1].Style.Row != BodyRow || ps[2].Style.Row != BodyRow {
+			t.Fatalf("row styles: %v %v %v", ps[0].Style.Row, ps[1].Style.Row, ps[2].Style.Row)
+		}
+		// Caret is in the new row's first cell, and one Undo restores everything.
+		tt.Type("10:00")
+		if got := tableCells(doc.Text())[2][0]; got != "10:00" {
+			t.Fatalf("typed in new row: %q", got)
+		}
+		doc.Undo()
+		doc.Undo()
+		if got := doc.Text().Markdown(); got != before {
+			t.Fatalf("after single Undo of Enter:\n%s\nwant:\n%s", got, before)
+		}
+	})
+
+	t.Run("inside header cell does not duplicate HeaderRow", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| Time | Talk | Notes |\n| --- | --- | --- |\n| 9:00 | Keynote | Desk |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		start := len("Time\t")
+		doc.SetSelection(start, start+len("Talk"))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		ps := allParas(doc.Text())
+		if len(ps) != 3 {
+			t.Fatalf("paragraphs: %d, want 3", len(ps))
+		}
+		if ps[0].Style.Row != HeaderRow || ps[1].Style.Row != BodyRow || ps[2].Style.Row != BodyRow {
+			t.Fatalf("row styles: %v %v %v, want HeaderRow BodyRow BodyRow", ps[0].Style.Row, ps[1].Style.Row, ps[2].Style.Row)
+		}
+		cells := tableCells(doc.Text())
+		if len(cells[0]) != 3 || cells[0][0] != "Time" || cells[0][1] != "" || cells[0][2] != "Notes" {
+			t.Fatalf("header cells: %q", cells[0])
+		}
+		if len(cells[1]) != 3 || cells[1][0] != "" || cells[1][1] != "" || cells[1][2] != "" {
+			t.Fatalf("inserted body row: %q", cells[1])
+		}
+	})
+
+	t.Run("across cells keeps tabs and adds a row", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		p1 := doc.Text().paraStart(1)
+		doc.SetSelection(p1, p1+len("1\t2"))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		cells := tableCells(doc.Text())
+		if len(cells) != 3 {
+			t.Fatalf("rows: %d (%q), want 3", len(cells), cells)
+		}
+		if len(cells[1]) != 3 || cells[1][0] != "" || cells[1][1] != "" || cells[1][2] != "3" {
+			t.Fatalf("row 1 after cross-cell Enter: %q", cells[1])
+		}
+		if len(cells[2]) != 3 {
+			t.Fatalf("added row: %q", cells[2])
+		}
+	})
+
+	t.Run("all text of last row exits the table", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		p1 := doc.Text().paraStart(1)
+		doc.SetSelection(p1, doc.Text().Len())
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		ps := allParas(doc.Text())
+		if len(ps) != 2 || ps[0].Style.Row != HeaderRow || ps[1].Style.Row != NoRow {
+			t.Fatalf("paragraphs after clearing last row with Enter: %+v", ps)
+		}
+		if got := plainOf(ps[1]); got != "" {
+			t.Fatalf("exited paragraph text: %q, want empty", got)
+		}
+	})
+
+	t.Run("select all on table alone leaves plain paragraphs", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		before := doc.Text().Markdown()
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Key(0, ui.KeyEnter)
+
+		if got := doc.Text().String(); got != "\n" {
+			t.Fatalf("text after Cmd+A Enter: %q, want %q", got, "\n")
+		}
+		noRows(t, "Cmd+A Enter", doc.Text())
+		doc.Undo()
+		if got := doc.Text().Markdown(); got != before {
+			t.Fatalf("after Undo:\n%s\nwant:\n%s", got, before)
+		}
+	})
+
+	t.Run("whole table selected inside document leaves no rows", func(t *testing.T) {
+		doc, tt := tableDoc(t)
+		defer tt.Close()
+		text := doc.Text()
+		doc.SetSelection(text.paraStart(1), text.paraStart(4))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		if got := doc.Text().String(); got != "Before.\n\nAfter." {
+			t.Fatalf("left %q, want %q", got, "Before.\n\nAfter.")
+		}
+		noRows(t, "whole table Enter", doc.Text())
+	})
+
+	t.Run("from paragraph before into table splits paragraph and keeps table", func(t *testing.T) {
+		doc, tt := tableDoc(t)
+		defer tt.Close()
+		text := doc.Text()
+		// Select from "ore." in Before. through "a\tb" in header row.
+		doc.SetSelection(3, text.paraStart(1)+len("a\tb"))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		ps := allParas(doc.Text())
+		if len(ps) != 6 {
+			t.Fatalf("paragraphs: %d (%q), want 6", len(ps), doc.Text().String())
+		}
+		if ps[0].Style.Row != NoRow || plainOf(ps[0]) != "Bef" || ps[1].Style.Row != NoRow || plainOf(ps[1]) != "" {
+			t.Fatalf("paragraphs before table: %q (%v), %q (%v)", plainOf(ps[0]), ps[0].Style.Row, plainOf(ps[1]), ps[1].Style.Row)
+		}
+		if cells := tableCells(doc.Text()); len(cells) != 3 || len(cells[0]) != 2 || cells[0][0] != "" || cells[0][1] != "" {
+			t.Fatalf("table cells after cross-boundary Enter: %q", cells)
+		}
+	})
+
+	t.Run("reversed selection from After into table keeps table intact", func(t *testing.T) {
+		doc, tt := tableDoc(t)
+		defer tt.Close()
+		text := doc.Text()
+		// Reversed: anchor in "After.", caret in "4" of last body row.
+		doc.SetSelection(text.paraStart(4)+2, text.paraStart(3)+len("3\t"))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		cells := tableCells(doc.Text())
+		if len(cells) != 4 || len(cells[2]) != 2 || cells[2][0] != "3" || cells[2][1] != "" || len(cells[3]) != 2 {
+			t.Fatalf("table cells: %q", cells)
+		}
+		ps := allParas(doc.Text())
+		last := ps[len(ps)-1]
+		if last.Style.Row != NoRow || plainOf(last) != "ter." {
+			t.Fatalf("After paragraph: %q (row=%v), want %q (NoRow)", plainOf(last), last.Style.Row, "ter.")
+		}
+	})
+
+	t.Run("bold selection in cell does not carry bold typing into new row", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| a | b |\n| --- | --- |\n| **bold** | ok |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		p1 := doc.Text().paraStart(1)
+		doc.SetSelection(p1, p1+len("bold"))
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+		tt.Type("plain")
+
+		p2 := doc.Text().paraStart(2)
+		if w := doc.Text().AttributesAt(p2).Weight; w != 0 {
+			t.Fatalf("new row typing weight = %d, want 0", w)
+		}
+	})
+
+	t.Run("selecting only cell separator still adds a row", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		doc.SetSelection(1, 2) // the tab in "a\tb"
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		cells := tableCells(doc.Text())
+		if len(cells) != 3 || cells[0][0] != "a" || cells[0][1] != "b" || len(cells[1]) != 2 || cells[2][0] != "1" {
+			t.Fatalf("cells after Enter on tab: %q", cells)
+		}
+	})
+
+	t.Run("from empty paragraph above table into header does not split header", func(t *testing.T) {
+		doc := NewDocument(TextOf(
+			Paragraph{},
+			rowPara(ParagraphStyle{Row: HeaderRow, Columns: "--"}, Run{Text: "a\tb"}),
+			rowPara(ParagraphStyle{Row: BodyRow, Columns: "--"}, Run{Text: "1\t2"}),
+		))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		doc.SetSelection(0, 2) // "\na"
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		ps := allParas(doc.Text())
+		if len(ps) != 3 || ps[0].Style.Row != HeaderRow || ps[1].Style.Row != BodyRow || ps[2].Style.Row != BodyRow {
+			t.Fatalf("row styles after empty+header Enter: %v", []TableRow{ps[0].Style.Row, ps[1].Style.Row, ps[2].Style.Row})
+		}
+		if cells := tableCells(doc.Text()); len(cells) != 3 || len(cells[0]) != 2 || cells[0][1] != "b" || len(cells[1]) != 2 {
+			t.Fatalf("table cells: %q", cells)
+		}
+	})
+
+	t.Run("select all on paragraph followed by table leaves plain paragraphs", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("Before.\n\n| a | b |\n| --- | --- |\n| 1 | 2 |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Key(0, ui.KeyEnter)
+
+		if got := doc.Text().String(); got != "\n" {
+			t.Fatalf("text after Cmd+A Enter: %q, want %q", got, "\n")
+		}
+		noRows(t, "Cmd+A Enter", doc.Text())
+	})
+
+	t.Run("select all on paragraph followed by table and Backspace leaves no rows", func(t *testing.T) {
+		doc := NewDocument(ParseMarkdown("Before.\n\n| a | b |\n| --- | --- |\n| 1 | 2 |"))
+		tt := tableTester(t, doc, 600, 300)
+		defer tt.Close()
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Key(0, ui.KeyBackspace)
+
+		if got := doc.Text().String(); got != "" {
+			t.Fatalf("text after Cmd+A Backspace: %q, want empty", got)
+		}
+		noRows(t, "Cmd+A Backspace", doc.Text())
+	})
+
+	t.Run("from paragraph start through whole table leaves plain paragraphs before After", func(t *testing.T) {
+		doc, tt := tableDoc(t)
+		defer tt.Close()
+		text := doc.Text()
+		endOfTable := text.paraStart(3) + len("3\t4")
+		doc.SetSelection(0, endOfTable)
+		tt.Frame()
+		tt.Key(0, ui.KeyEnter)
+
+		if got := doc.Text().String(); got != "\n\nAfter." {
+			t.Fatalf("left %q, want %q", got, "\n\nAfter.")
+		}
+		noRows(t, "0..endOfTable Enter", doc.Text())
+	})
+}

@@ -98,7 +98,8 @@ func (e *engine) along(id nodeID, dir navShape) navShape {
 // whether it is expanded, the page it is the current one of.
 type accessDescriber interface{ describe(n *platform.AccessNode) }
 
-// tabOrder returns the elements Tab goes through, in tree order, and
+// tabOrder returns the elements Tab goes through, in tree order (as
+// eachChildInOrder goes through a node's children), and
 // where those inside id start and end among them.
 func (e *engine) tabOrder(id nodeID) (order []nodeID, start, end int) {
 	var walk func(nodeID)
@@ -113,9 +114,7 @@ func (e *engine) tabOrder(id nodeID) (order []nodeID, start, end int) {
 		if n != id && nd.flags&(flagFocusable|flagTextInput) != 0 && nd.flags&flagDisabled == 0 && (e.skipTab == nil || !e.skipTab(n)) {
 			order = append(order, n)
 		}
-		for c := nd.first; c != 0; c = e.n(c).next {
-			walk(c)
-		}
+		e.eachChildInOrder(n, walk)
 		if n == id {
 			end = len(order)
 		}
@@ -141,17 +140,29 @@ func (e *engine) skipsTab(id nodeID) bool {
 			return e.groupEntry(g) != id
 		}
 	}
-	if x == nil || x.rove == 0 || e.ext[x.rove] == nil {
+	g := e.roveOf(id)
+	if g == 0 {
 		return false
 	}
-	return e.tabStop(x.rove) != id
+	return e.tabStop(g) != id
 }
 
-// tabStop returns the member of the group g that Tab stops at: its stop,
-// or while that one takes no focus, as disabled, its first that does.
+// tabStop returns the member of the group g that Tab stops at: its radio
+// button chosen in a radio group, else its stop, or while that one takes
+// no focus, as disabled, its first that does.
 func (e *engine) tabStop(g nodeID) nodeID {
 	members := e.roving(g)
-	stop := e.ext[g].stop
+	x := e.ext[g]
+	stop := x.more.stop
+	if x.more.rove == roveChosen {
+		stop = 0
+		for _, m := range members {
+			if r, ok := e.ext[m].widget.(radioOn); ok && r.on.Peek() {
+				stop = m
+				break
+			}
+		}
+	}
 	for _, m := range members {
 		if m == stop {
 			return m
@@ -164,11 +175,15 @@ func (e *engine) tabStop(g nodeID) nodeID {
 }
 
 // roving returns the members of the group id that take the focus: the
-// elements inside it that do, but those disabled or hidden.
+// elements inside it that do, but those disabled or hidden, and in a
+// radio group, the radio buttons alone: the arrows click the one they
+// move to, which a button beside a choice must not be.
 func (e *engine) roving(id nodeID) []nodeID {
+	x := e.ext[id]
+	radios := x != nil && x.more.rove == roveChosen
 	var items []nodeID
 	e.eachShown(id, func(n nodeID) {
-		if f := e.n(n).flags; n != id && f&(flagFocusable|flagTextInput) != 0 && f&flagDisabled == 0 {
+		if f := e.n(n).flags; n != id && f&(flagFocusable|flagTextInput) != 0 && f&flagDisabled == 0 && (!radios || e.isRadio(n)) {
 			items = append(items, n)
 		}
 	})
@@ -200,9 +215,7 @@ func (e *engine) eachShown(id nodeID, fn func(nodeID)) {
 		return
 	}
 	fn(id)
-	for c := n.first; c != 0; c = e.n(c).next {
-		e.eachShown(c, fn)
-	}
+	e.eachChildInOrder(id, func(c nodeID) { e.eachShown(c, fn) })
 }
 
 // eachIn calls fn with id and the elements inside it, in tree order,
@@ -226,6 +239,20 @@ func (e *engine) disabledIn(id, top nodeID) bool {
 		}
 	}
 	return false
+}
+
+// aroundDisabled returns id, or the element around the outermost
+// disabled one of id and its ancestors: where scrolls, pans and
+// pinches over a disabled element go, as they pass to what is around
+// it rather than stop there as presses do.
+func (e *engine) aroundDisabled(id nodeID) nodeID {
+	at := id
+	for ; id != 0; id = e.n(id).parent {
+		if e.n(id).flags&flagDisabled != 0 {
+			at = e.n(id).parent
+		}
+	}
+	return at
 }
 
 // widgetOf returns the widget of the nearest of id and its ancestors

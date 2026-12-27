@@ -58,13 +58,26 @@ func TestConfigPublisher(t *testing.T) {
 }
 
 // TestNSISCloseApp checks the functions with which the installer and the
-// uninstaller quit the app, silent ones too.
+// uninstaller quit the app, silent ones too, and that declining the
+// prompt restores the stack and exits cleanly instead of calling Abort.
 func TestNSISCloseApp(t *testing.T) {
-	script := nsisCloseApp(&Config{Name: "My App"})
-	for _, s := range []string{"Function CloseApp\n", "Function un.CloseApp\n", "IfSilent close\n", "$$env:MYGO_APP_SCRIPT"} {
+	script := nsisCloseApp()
+	for _, s := range []string{
+		"Function CloseApp\n",
+		"Function un.CloseApp\n",
+		"IfSilent close\n",
+		"$$env:MYGO_APP_SCRIPT",
+		`MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(MYGO_APP_RUNNING)" IDOK close` + "\n" +
+			"  Pop $2\n  Pop $1\n  Pop $0\n  SetErrorLevel 1\n  Quit\n",
+		`MessageBox MB_OK|MB_ICONSTOP "$(MYGO_APP_STILL_RUNNING)" /SD IDOK` + "\n" +
+			"  Pop $2\n  Pop $1\n  Pop $0\n  SetErrorLevel 2\n  Quit\n",
+	} {
 		if !strings.Contains(script, s) {
 			t.Errorf("no %q in:\n%s", s, script)
 		}
+	}
+	if strings.Contains(script, "\n  Abort\n") {
+		t.Errorf("CloseApp must not call Abort (leaves the installer on the abort page with an unbalanced stack):\n%s", script)
 	}
 	for _, s := range []string{
 		"$_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)",
@@ -83,7 +96,7 @@ func TestNSISCloseApp(t *testing.T) {
 	// shorter than an NSIS string.
 	var written strings.Builder
 	first, _, _ := strings.Cut(script, "FunctionEnd")
-	for _, line := range strings.Split(first, "\n") {
+	for line := range strings.SplitSeq(first, "\n") {
 		if text, ok := strings.CutPrefix(line, "  FileWrite $2 "); ok {
 			if len(text) > 1000 {
 				t.Errorf("line of %d characters: %s", len(text), text)
@@ -128,7 +141,7 @@ func TestWindowsInstaller(t *testing.T) {
 	// installer.
 	listed, _ := os.ReadFile(filepath.Join(dir, "signed.txt"))
 	var signed []string
-	for _, line := range strings.Split(strings.TrimSpace(string(listed)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(listed)), "\n") {
 		signed = append(signed, filepath.Base(strings.Trim(line, "\r \"")))
 	}
 	if len(signed) != 3 || signed[0] != "Setup Test.exe" || signed[1] == signed[0] || signed[1] == signed[2] || signed[2] != "setup-test-setup-2.0.0-amd64.exe" {
@@ -144,6 +157,10 @@ func TestWindowsInstaller(t *testing.T) {
 		`!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(MYGO_DESKTOP_SHORTCUT)"`,
 		`LangString MYGO_DESKTOP_SHORTCUT ${LANG_ENGLISH} "Create a desktop shortcut"`,
 		`LangString MYGO_DESKTOP_SHORTCUT ${LANG_SIMPCHINESE} "创建桌面快捷方式"`,
+		`LangString MYGO_APP_RUNNING ${LANG_ENGLISH} "Setup Test is running. Close it to continue?"`,
+		`LangString MYGO_APP_RUNNING ${LANG_SIMPCHINESE} "Setup Test正在运行。是否关闭它以继续？"`,
+		`LangString MYGO_APP_STILL_RUNNING ${LANG_ENGLISH} "Setup Test is still running. Quit it, then try again."`,
+		`LangString MYGO_APP_STILL_RUNNING ${LANG_SIMPCHINESE} "Setup Test仍在运行。请先退出，然后重试。"`,
 	} {
 		if n := strings.Count(string(script), want); n != 1 {
 			t.Errorf("installer.nsi has %d of %q, want one", n, want)
@@ -717,6 +734,62 @@ Var RemoveDataBox
 		// unused.
 		if b, err := exec.Command(tool, "-V2", nsi).CombinedOutput(); err != nil || strings.Contains(strings.ToLower(string(b)), "warning") {
 			t.Errorf("makensis: %v\n%s", err, b)
+		}
+	}
+}
+
+// TestNSISAssociationsAfterInstallerHooks checks that Explorer is notified
+// after installer hooks have made their own association changes.
+func TestNSISAssociationsAfterInstallerHooks(t *testing.T) {
+	dir := t.TempDir()
+	include := filepath.Join(dir, "installer.nsh")
+	if err := os.WriteFile(include, []byte(`!macro customInstall
+!macroend
+!macro customUnInstall
+!macroend
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{
+		Name:       "Associations Test",
+		Identifier: "com.example.associations",
+		Version:    "1.0.0",
+		root:       dir,
+		URLSchemes: []string{"association"},
+		FileAssociations: []FileAssociation{{
+			Ext:  []string{"assoc"},
+			Name: "Association File",
+		}},
+		Windows: Windows{InstallerInclude: "installer.nsh"},
+	}
+	exe := c.executableName() + ".exe"
+	script, err := installerScript(c, `C:\out\setup.exe`, exe, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notify := "SHChangeNotify"
+	for _, section := range []struct {
+		name, hook string
+	}{
+		{"install", "!insertmacro customInstall\n"},
+		{"uninstall", "!insertmacro customUnInstall\n"},
+	} {
+		start := strings.Index(script, "\nSection\n")
+		if section.name == "uninstall" {
+			start = strings.Index(script, "\nSection \"Uninstall\"\n")
+		}
+		if start < 0 {
+			t.Fatalf("no %s section in script:\n%s", section.name, script)
+		}
+		end := strings.Index(script[start:], "\nSectionEnd\n")
+		if end < 0 {
+			t.Fatalf("no end of %s section in script:\n%s", section.name, script)
+		}
+		sectionScript := script[start : start+end]
+		hookAt := strings.Index(sectionScript, section.hook)
+		notifyAt := strings.Index(sectionScript, notify)
+		if hookAt < 0 || notifyAt < 0 || notifyAt < hookAt {
+			t.Errorf("%s section notifies Explorer after %s:\n%s", section.name, section.hook, sectionScript)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/egoist/mygo/internal/platform"
@@ -38,6 +39,22 @@ func TestThumbButtonTipAndFlags(t *testing.T) {
 	if b.tip[258] != 'x' || b.tip[259] != 0 {
 		t.Error("a long tooltip is not cut to 259 runes and a zero")
 	}
+	// An emoji fitting exactly at 259 UTF-16 code units must be kept whole.
+	exact := strings.Repeat("x", 257) + "😀"
+	b.setTip(exact)
+	if got := string(utf16.Decode(b.tip[:259])); got != exact || b.tip[259] != 0 {
+		t.Errorf("exact emoji tooltip = %q (tip[259]=%#x), want %q", got, b.tip[259], exact)
+	}
+	// An emoji straddling the 259-unit boundary must be dropped whole rather than
+	// leaving an unpaired high surrogate before the terminating NUL.
+	prefix := strings.Repeat("x", 258)
+	b.setTip(prefix + "😀")
+	if b.tip[258] != 0 || b.tip[259] != 0 {
+		t.Errorf("straddling emoji left non-zero units at [258:260]: %#x, %#x", b.tip[258], b.tip[259])
+	}
+	if got := string(utf16.Decode(b.tip[:258])); got != prefix {
+		t.Errorf("straddling emoji tooltip = %q, want %q", got, prefix)
+	}
 	b.setTip("")
 	if b.tip[0] != 0 {
 		t.Error("an empty tooltip is not empty")
@@ -54,6 +71,22 @@ func TestThumbButtonTipAndFlags(t *testing.T) {
 	b.setFlags(false, false)
 	if b.flags != 0 { // THBF_ENABLED
 		t.Errorf("flags = %#x, want THBF_ENABLED", b.flags)
+	}
+}
+
+// TestThumbButtonCommand checks both forms of THBN_CLICKED. Ignoring a
+// nonzero lParam dropped thumbnail toolbar clicks on Windows 10.
+func TestThumbButtonCommand(t *testing.T) {
+	old := thumbClicked
+	defer func() { thumbClicked = old }()
+	w := &window{b: &Backend{}, opts: &platform.WindowOptions{}, hwnd: 0x1234}
+	for _, lp := range []uintptr{0, w.hwnd} {
+		var clicks []uint16
+		thumbClicked = func(_ *window, id uint16) { clicks = append(clicks, id) }
+		w.message(wmCommand, thbnClicked<<16|2, lp)
+		if len(clicks) != 1 || clicks[0] != 2 {
+			t.Errorf("lParam = %#x: got clicks %v, want [2]", lp, clicks)
+		}
 	}
 }
 

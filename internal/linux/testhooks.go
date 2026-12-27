@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -649,6 +649,21 @@ func TestResizeCursor(handle uintptr) string {
 	return ""
 }
 
+// TestNotifyActive has GTK tell again that the window is active or not
+// (notify::is-active), as GDK does on X11 when a popover's grab takes X's
+// focus from the window and gives it back.
+func TestNotifyActive(handle uintptr) {
+	var notify func(obj ptr, name *byte)
+	if !bind(libGObject, &notify, "g_object_notify") {
+		return
+	}
+	for _, w := range theBackend.windows {
+		if w.win == handle && !w.popover && !w.closed {
+			notify(w.win, cs("is-active"))
+		}
+	}
+}
+
 // TestUsePortalShortcuts makes global shortcuts bind through the XDG desktop
 // portal, as on Wayland, and reports whether the desktop offers it.
 func TestUsePortalShortcuts(on bool) bool {
@@ -664,13 +679,17 @@ func descendants(widget ptr, f func(ptr)) {
 	}
 }
 
+var gtkButtonGetType func() uintptr
+
 // buttonsOf returns the title buttons under widget, GtkWindowControls'
 // buttons, in order, with their names: "minimize", "maximize" or "close".
 func buttonsOf(widget ptr) (names []string, buttons []ptr) {
-	var buttonType func() uintptr
-	mustBind(libGTK, &buttonType, "gtk_button_get_type")
+	if gtkButtonGetType == nil {
+		mustBind(libGTK, &gtkButtonGetType, "gtk_button_get_type")
+	}
+	buttonType := gtkButtonGetType()
 	descendants(widget, func(c ptr) {
-		if !gtkWidgetGetVisible(c) || !gTypeCheckInstanceIsA(c, buttonType()) {
+		if !gtkWidgetGetVisible(c) || !gTypeCheckInstanceIsA(c, buttonType) {
 			return
 		}
 		for _, name := range []string{"minimize", "maximize", "close"} {
@@ -752,6 +771,12 @@ func laidOut(w *window) {
 // window showing a web page, and without an X server.
 func TestClickSurface(handle uintptr, x, y float64) bool {
 	return clickSurface(handle, x, y, 1)
+}
+
+// TestMiddleClickSurface clicks (x, y), in DIPs, in a window showing
+// native UI with the middle mouse button, through XTEST.
+func TestMiddleClickSurface(handle uintptr, x, y float64) bool {
+	return clickSurface(handle, x, y, 2)
 }
 
 func clickSurface(handle uintptr, x, y float64, button uint32) bool {
@@ -1128,11 +1153,42 @@ func TestBackgroundThrottlingOff(handle uintptr, webView bool) (off bool, featur
 	}
 	settings := webkitWebViewGetSettings(web)
 	off = true
-	eachBackgroundFeature(func(f ptr) {
+	eachWebKitFeature(backgroundFeatures[:], func(f ptr) {
 		features++
 		off = off && !enabled(settings, f)
 	})
 	return off, features
+}
+
+// TestHighRefreshRate reports whether the page of a window, or of its web
+// view at index webView (or the window's own page when webView < 0), has
+// WebKitGTK's PreferPageRenderingUpdatesNear60FPS feature turned off, and
+// whether WebKitGTK exposes that feature.
+func TestHighRefreshRate(handle uintptr, webView int) (enabled, supported bool) {
+	w := windowByHandle(handle)
+	if w == nil {
+		return false, false
+	}
+	web := w.web
+	if webView >= 0 {
+		if webView >= len(w.webViews) {
+			return false, false
+		}
+		web = w.webViews[webView].web
+	}
+	if web == 0 {
+		return false, false
+	}
+	var isEnabled func(settings, f ptr) bool
+	if !bind(libWebKit, &isEnabled, "webkit_settings_get_feature_enabled") {
+		return false, false
+	}
+	settings := webkitWebViewGetSettings(web)
+	eachWebKitFeature([]string{highRefreshRateFeature}, func(f ptr) {
+		supported = true
+		enabled = !isEnabled(settings, f)
+	})
+	return enabled, supported
 }
 
 // TestMockCaptureDevices turns on a window's MediaStream and WebKit's
@@ -1223,6 +1279,16 @@ func TestTitleButtonBoxes(handle uintptr) [][2]int {
 // reads only the targets that are MIME types. It is called off the main
 // thread, which answers; ok is false off X11.
 func TestX11Selection(target string) (targets []string, value []byte, ok bool) {
+	return testX11Selection("CLIPBOARD", target)
+}
+
+// TestX11Primary reads PRIMARY with a separate X11 connection.
+func TestX11Primary() (value []byte, ok bool) {
+	_, value, ok = testX11Selection("PRIMARY", "UTF8_STRING")
+	return value, ok
+}
+
+func testX11Selection(selection, target string) (targets []string, value []byte, ok bool) {
 	if !xlib.ok {
 		return nil, nil, false
 	}
@@ -1258,12 +1324,12 @@ func TestX11Selection(target string) (targets []string, value []byte, ok bool) {
 	defer closeDisplay(dpy)
 	win := createWindow(dpy, defaultRoot(dpy), 0, 0, 1, 1, 0, 0, 0)
 	defer destroyWindow(dpy, win)
-	clipboard, prop := internAtom(dpy, cs("CLIPBOARD"), false), internAtom(dpy, cs("MYGO_SELECTION"), false)
+	sel, prop := internAtom(dpy, cs(selection), false), internAtom(dpy, cs("MYGO_SELECTION"), false)
 	// get converts the selection to a target and returns the property's
 	// format and items, false where the owner refused.
 	get := func(t uint64) (format int32, data []byte, n uint64, ok bool) {
-		convert(dpy, clipboard, t, prop, win, 0) // CurrentTime
-		var event [24]uint64                     // XEvent
+		convert(dpy, sel, t, prop, win, 0) // CurrentTime
+		var event [24]uint64               // XEvent
 		for {
 			nextEvent(dpy, unsafe.Pointer(&event[0]))
 			if int32(event[0]) == 31 { // SelectionNotify
@@ -1311,6 +1377,8 @@ type X11Hints struct {
 	OK bool
 	// States are the atoms of _NET_WM_STATE.
 	States []string
+	// Protocols are the atoms of WM_PROTOCOLS.
+	Protocols []string
 	// Desktop is _NET_WM_DESKTOP, -1 without it.
 	Desktop int64
 	// Input is the input hint of WM_HINTS, and HasInput whether it has one.
@@ -1321,6 +1389,10 @@ type X11Hints struct {
 	// zero without one; Aspect its minimum and maximum aspect ratios.
 	MaxSize [2]int
 	Aspect  [4]int
+	// MotifFunctions is the functions word of _MOTIF_WM_HINTS, and
+	// HasMotifFunctions whether MWM_HINTS_FUNCTIONS is set.
+	MotifFunctions    uint64
+	HasMotifFunctions bool
 	// Scale is xScale, the screen's pixels in one of GDK's.
 	Scale int
 }
@@ -1343,6 +1415,12 @@ func TestX11Hints(handle uintptr) X11Hints {
 	for _, a := range xCardinals(id, "_NET_WM_STATE") {
 		if p := atomName(xlib.dpy, a); p != 0 {
 			h.States = append(h.States, goStr(p))
+			xlib.free(p)
+		}
+	}
+	for _, a := range xCardinals(id, "WM_PROTOCOLS") {
+		if p := atomName(xlib.dpy, a); p != 0 {
+			h.Protocols = append(h.Protocols, goStr(p))
 			xlib.free(p)
 		}
 	}
@@ -1376,7 +1454,99 @@ func TestX11Hints(handle uintptr) X11Hints {
 			h.Aspect = [4]int{int(size.minAspectX), int(size.minAspectY), int(size.maxAspectX), int(size.maxAspectY)}
 		}
 	}
+	if m := xCardinals(id, "_MOTIF_WM_HINTS"); len(m) >= 2 && m[0]&(1<<0) != 0 {
+		h.HasMotifFunctions, h.MotifFunctions = true, m[1]
+	}
 	return h
+}
+
+// TestX11WindowID returns the X window ID of handle, or 0 off X11.
+func TestX11WindowID(handle uintptr) uint64 {
+	w := windowByHandle(handle)
+	if w == nil || !xlib.ok {
+		return 0
+	}
+	return w.xid()
+}
+
+// TestX11InputFocus returns the X window that currently holds the X11
+// keyboard input focus (XGetInputFocus), or 0 off X11.
+func TestX11InputFocus() uint64 {
+	if !xlib.ok {
+		return 0
+	}
+	var getFocus func(dpy ptr, focus *uint64, revertTo *int32) int32
+	if !bind(xlib.lib, &getFocus, "XGetInputFocus") {
+		return 0
+	}
+	var focus uint64
+	var revertTo int32
+	getFocus(xlib.dpy, &focus, &revertTo)
+	return focus
+}
+
+// TestX11SetInputFocus gives the X11 keyboard input focus to handle's X
+// window, for tests running on a bare X server without a window manager.
+func TestX11SetInputFocus(handle uintptr) {
+	w := windowByHandle(handle)
+	if w == nil || !xlib.ok {
+		return
+	}
+	id := w.xid()
+	if id == 0 {
+		return
+	}
+	var setFocus func(dpy ptr, focus uint64, revertTo int32, time uint64) int32
+	if !bind(xlib.lib, &setFocus, "XSetInputFocus") {
+		return
+	}
+	const revertToParent = 2
+	xlib.errorTrapPush(xlib.display)
+	setFocus(xlib.dpy, id, revertToParent, 0)
+	xlib.flush(xlib.dpy)
+	xlib.errorTrapPop(xlib.display)
+}
+
+// TestX11SendTakeFocus sends a WM_PROTOCOLS/WM_TAKE_FOCUS ClientMessage
+// directly to handle's X window, as ICCCM window managers (such as Openbox)
+// send when a Globally Active window is clicked.
+func TestX11SendTakeFocus(handle uintptr) {
+	w := windowByHandle(handle)
+	if w == nil || !xlib.ok {
+		return
+	}
+	id := w.xid()
+	s := w.gdkSurface()
+	if id == 0 || s == 0 {
+		return
+	}
+	var ev [24]uint64
+	b := unsafe.Pointer(&ev[0])
+	*(*int32)(b) = xClientMessageEvent
+	*(*int32)(unsafe.Add(b, xeSendEvent)) = 1
+	*(*ptr)(unsafe.Add(b, 24)) = xlib.dpy
+	*(*uint64)(unsafe.Add(b, xeWindow)) = id
+	*(*uint64)(unsafe.Add(b, 40)) = xatom("WM_PROTOCOLS")
+	*(*int32)(unsafe.Add(b, 48)) = 32
+	*(*uint64)(unsafe.Add(b, 56)) = xatom("WM_TAKE_FOCUS")
+	*(*uint64)(unsafe.Add(b, 64)) = uint64(xlib.serverTime(s))
+	xlib.errorTrapPush(xlib.display)
+	xlib.sendEvent(xlib.dpy, id, false, 0, b)
+	xlib.flush(xlib.dpy)
+	xlib.errorTrapPop(xlib.display)
+}
+
+// TestX11AddProtocol appends protocol to handle's WM_PROTOCOLS property,
+// simulating GDK rewriting WM_PROTOCOLS anew.
+func TestX11AddProtocol(handle uintptr, protocol string) {
+	w := windowByHandle(handle)
+	if w == nil || !xlib.ok {
+		return
+	}
+	if id := w.xid(); id != 0 {
+		xAppendAtoms(id, "WM_PROTOCOLS", "ATOM", xatom(protocol))
+		xlib.flush(xlib.dpy)
+	}
 }
 
 var gtkCriticals struct {
@@ -1496,4 +1666,123 @@ func TestX11StuckOwner(mime string) (stop func(), ok bool) {
 		close(done)
 		<-stopped
 	}, true
+}
+
+// TestHoldClipboardRead keeps the next synchronous read of the clipboard
+// waiting, once its data came, until a key is pressed in a window of
+// native UI, as a read of another app's clipboard does that answers
+// slower than the user types on. stop ends the wait.
+func TestHoldClipboardRead() (stop func()) {
+	stopped := false
+	testReadHeld = func() func() bool {
+		pressed := false
+		testSurfaceEvent = func(event ptr) {
+			if gdkEventGetEventType(event) == gdkKeyPress {
+				pressed = true
+			}
+		}
+		return func() bool {
+			if pressed || stopped {
+				testSurfaceEvent = nil
+			}
+			return pressed || stopped
+		}
+	}
+	return func() {
+		stopped = true
+		testReadHeld, testSurfaceEvent = nil, nil
+	}
+}
+
+// TestAddUserCSS loads css at the user's priority, as GTK does the user's
+// gtk.css, and returns a function that removes it.
+func TestAddUserCSS(css string) (remove func()) {
+	display := gdkDisplayGetDefault()
+	provider := gtkCSSProviderNew()
+	gtkCSSProviderLoadFromString(provider, cs(css))
+	gtkStyleContextAddProviderForDisplay(display, provider, priorityUser)
+	return func() {
+		gtkStyleContextRemoveProviderForDisplay(display, provider)
+		gObjectUnref(provider)
+	}
+}
+
+// TestResolvedDark reports whether the window background GTK resolves is
+// dark, and whether it resolves one.
+func TestResolvedDark() (dark, ok bool) {
+	if !bindThemeColors() {
+		return false, false
+	}
+	return resolvedDark()
+}
+
+// hoverHooks are GTK's functions TestHoveredTitleButtonColor needs, which
+// nothing else does.
+var hoverHooks struct {
+	setState   func(w ptr, flags int32, clear bool)
+	unsetState func(w ptr, flags int32)
+	color      func(w ptr, rgba *[4]float32)
+}
+
+// TestHoveredTitleButtonColor returns the color, as 8-bit RGBA, that the
+// title button name over the page of a window with a hidden title bar
+// takes while the pointer is over it, and false without that button.
+func TestHoveredTitleButtonColor(handle uintptr, name string) ([4]uint8, bool) {
+	if hoverHooks.color == nil {
+		if !bind(libGTK, &hoverHooks.setState, "gtk_widget_set_state_flags") ||
+			!bind(libGTK, &hoverHooks.unsetState, "gtk_widget_unset_state_flags") ||
+			!bind(libGTK, &hoverHooks.color, "gtk_widget_get_color") {
+			hoverHooks.color = nil
+			return [4]uint8{}, false
+		}
+	}
+	const prelight = 1 << 1 // GTK_STATE_FLAG_PRELIGHT, as under the pointer
+	names, buttons := titleButtons(windowByHandle(handle))
+	for i, n := range names {
+		if n != name {
+			continue
+		}
+		var c [4]float32
+		hoverHooks.setState(buttons[i], prelight, false)
+		hoverHooks.color(buttons[i], &c)
+		hoverHooks.unsetState(buttons[i], prelight)
+		var rgba [4]uint8
+		for j, v := range c {
+			rgba[j] = uint8(math.Round(float64(v) * 255))
+		}
+		return rgba, true
+	}
+	return [4]uint8{}, false
+}
+
+// TitleBarCompositor is what a hidden title bar's buttons depend on under
+// a Wayland compositor (titlebar.go).
+type TitleBarCompositor struct {
+	// PrefersServer reports a compositor besides KWin that prefers
+	// server-side decorations, and Tiles that it has shown no window of
+	// the app a window menu or minimizing, so that hidden title bars have
+	// no buttons.
+	PrefersServer, Tiles bool
+	// Capabilities are the window's GdkToplevelCapabilities, and Known
+	// reports that GTK has them (GTK 4.20) and the window is mapped.
+	Capabilities uint32
+	Known        bool
+	// Start and End are the window buttons of the desktop's layout.
+	Start, End string
+}
+
+// TestTitleBarCompositor tells what the window's compositor decides of its
+// hidden title bar's buttons.
+func TestTitleBarCompositor(handle uintptr) TitleBarCompositor {
+	w := windowByHandle(handle)
+	b := w.b
+	c := TitleBarCompositor{PrefersServer: b.prefersServerDecorations(), Tiles: b.compositorTiles()}
+	c.Start, c.End = buttonLayout()
+	if gdkToplevelGetCapabilities == nil {
+		bind(libGDK, &gdkToplevelGetCapabilities, "gdk_toplevel_get_capabilities")
+	}
+	if s := w.gdkSurface(); s != 0 && gdkToplevelGetCapabilities != nil && gtkWidgetGetMapped(w.win) {
+		c.Capabilities, c.Known = gdkToplevelGetCapabilities(s), true
+	}
+	return c
 }

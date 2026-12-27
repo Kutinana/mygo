@@ -108,8 +108,17 @@ func (t *touches) event(ev platform.SurfaceEvent) bool {
 	f, ok := t.fingers[ev.ID]
 	if ev.Kind == platform.TouchDown {
 		ok = false
-		for id := e.deepHit(p); id != 0; id = e.n(id).parent {
+		for id := e.pressHit(p); id != 0; id = e.n(id).parent {
+			// A disabled ancestor stops the finger there, as it
+			// stops a press: nothing inside it hears, and nothing
+			// around it hears through it.
+			if e.n(id).flags&flagDisabled != 0 {
+				break
+			}
 			if _, has := t.handler(id); has {
+				if e.disabledIn(id, 0) {
+					break
+				}
 				f, ok = finger{id, e.n(id).gen, p}, true
 				t.fingers[ev.ID] = f
 				break
@@ -135,6 +144,9 @@ func (t *touches) event(ev platform.SurfaceEvent) bool {
 	if !has || h.gen != f.gen {
 		return false
 	}
+	if phase == TouchMoved && e.disabledIn(f.id, 0) {
+		return false
+	}
 	// In the element's units, as its pose or its ancestors' show it.
 	r := e.absRect(f.id)
 	at, start := e.unpose(f.id, p), e.unpose(f.id, f.start)
@@ -144,8 +156,8 @@ func (t *touches) event(ev platform.SurfaceEvent) bool {
 		cw = float32(math.Hypot(float64(across.X-at.X), float64(across.Y-at.Y)))
 		ch = float32(math.Hypot(float64(down.X-at.X), float64(down.Y-at.Y)))
 	}
-	pressure := float32(ev.Pressure)
-	if pressure == 0 && phase < TouchEnded {
+	pressure := float32(min(max(ev.Pressure, 0), 1))
+	if pressure == 0 && !ev.PressureKnown && phase < TouchEnded {
 		pressure = 0.5
 	}
 	touch := Touch{ID: ev.ID, X: at.X - r.X, Y: at.Y - r.Y, StartX: start.X - r.X, StartY: start.Y - r.Y,

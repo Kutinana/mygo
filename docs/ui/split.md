@@ -69,6 +69,38 @@ methods to configure how the panes share space:
   ui.Split(sidebarWidth, filesPane, editorPane).Gap(8).Style(s.Width(s.Fill), s.Height(s.Fill))
   ```
 
+- `Collapsed(v)` hides the measured pane (the first, or the second with
+  `Second()`) and the divider while `v` is true, for a sidebar or an
+  inspector the user toggles: the other pane takes all the room, and
+  the size signal keeps its value for when the pane shows again. `v` is
+  a `bool` or a signal, function or memo giving one. The hidden pane is
+  not remade: its scroll positions and state stay, and the focus inside
+  it moves out.
+
+  ```go
+  sidebarHidden := ui.NewSignal(false)
+
+  ui.Split(sidebarWidth, filesPane, editorPane).Collapsed(sidebarHidden).Style(s.Width(s.Fill), s.Height(s.Fill))
+  ```
+
+- `Handle(v)` makes the band the divider is dragged by `v` DIPs thick,
+  centered on it (6 by default, or the gap when that is thicker), as an
+  app whose users find a thin divider hard to catch wants. The panes keep
+  their room.
+
+  ```go
+  ui.Split(sidebarWidth, filesPane, editorPane).Handle(12)
+  ```
+
+- `Label(v)` names the divider for assistive technology and `ui.Tester`
+  lookups, in place of the default `"Divider"` (localized in the
+  window's language). `v` is a `string`, or a function, signal or memo
+  giving one.
+
+  ```go
+  ui.Split(sidebarWidth, filesPane, editorPane).Label("Sidebar width").Style(s.Width(s.Fill), s.Height(s.Fill))
+  ```
+
 Keep the size signal in your app's state and save it to restore the
 layout on the next launch. The pointer shows a resize cursor over the
 divider, and Left/Right (or Up/Down) move it in 10 DIP steps while it
@@ -96,9 +128,37 @@ conflict, a pane's minimum wins over its maximum; when the container is
 smaller than both minimums together, give the window a minimum size
 (`WindowOptions.MinWidth`) that holds them.
 
+`LimitsFunc` takes a function of the room instead, for limits that depend
+on it, such as a sidebar that takes a fifth of the window at most. It gets
+the DIPs the panes and the divider share along the split, as the split is
+laid out, so the limits hold from the first frame and as the window is
+resized:
+
+```go
+ui.Split(sidebarWidth, filesPane, editorPane).LimitsFunc(func(room float32) ui.SplitLimits {
+	return ui.SplitLimits{FirstMin: 160, FirstMax: room / 5}
+}).Style(s.Width(s.Fill), s.Height(s.Fill))
+```
+
+The function runs whenever the split is laid out or its divider moves, so
+keep it a computation. It does not follow signals: for limits that depend
+on the app's state too, call `Limits` or `LimitsFunc` again in a
+`ui.Effect` that reads it, and the last call decides:
+
+```go
+split := ui.Split(sidebarWidth, filesPane, gridPane)
+ui.Effect(func() {
+	n := float32(columns.Get())
+	split.LimitsFunc(func(room float32) ui.SplitLimits {
+		return ui.SplitLimits{FirstMax: room / 5, SecondMin: n * 240}
+	})
+})
+```
+
 ## Accessibility
 
 Assistive technology sees the divider as a splitter (`RoleSplitter`)
-named `"Divider"`, which takes focus and moves with the arrow keys. Its
-value is its position from the start of the split, even with `Second()`,
-so increasing it moves it toward the end.
+named `"Divider"` in the window's language, or the name given to
+`Label`, which takes focus and moves with the arrow keys. Its value is
+its position from the start of the split, even with `Second()`, so
+increasing it moves it toward the end.

@@ -45,6 +45,8 @@ type NativeWebView = surface.WebView
 //	v, _ := win.NewWebView(mygo.WebViewOptions{})
 //	ui.OnCleanup(func() { v.Destroy() })
 //	ui.WebView(v)
+//
+// A Tester, having no window, shows a TestWebView in its place.
 func WebView(v NativeWebView) Element {
 	c := here()
 	el := c.add(kindBox).baseStyle(style.AlignSelf(style.Stretch))
@@ -106,7 +108,12 @@ func NativeView(v PlatformView) Element {
 // of a native module's interface that embeds native.View.
 type PlatformView interface {
 	// NativeView returns the view, an NSView* on macOS, or 0 once it is
-	// closed.
+	// closed. On Windows it is content DirectComposition shows (what
+	// IDCompositionVisual::SetContent takes: an IDXGISwapChain1 made with
+	// CreateSwapChainForComposition, which is scaled to the element, or an
+	// IDCompositionSurface), which the window holds a reference to while
+	// it shows it; the app draws it. A swap chain the app resizes is
+	// scaled again in the next frame, which Element.Repaint asks for.
 	NativeView() uintptr
 }
 
@@ -164,8 +171,9 @@ type webElem struct {
 	v   NativeWebView
 	// native is the web view's native side, as the last placement found
 	// it; opacity how opaque the hole painted it.
-	native  platform.WebView
-	opacity float32
+	native             platform.WebView
+	opacity            float32
+	contentW, contentH int32
 	// faded says an element around it, or it, faded out whole in the
 	// frame that painted it last, which painted no hole.
 	faded bool
@@ -219,14 +227,14 @@ func (w *webViews) show(id nodeID, v NativeWebView) {
 	x := e.x(id)
 	x.widget = we
 	x.role = platform.RoleGroup
-	x.draw = func(p *Painter, r Rect) { w.hole(p, we, r) }
-	x.onTabIn = func(back bool) {
+	x.moreOf().draw = func(p *Painter, r Rect) { w.hole(p, we, r) }
+	x.moreOf().onTabIn = func(back bool) {
 		if n := w.native(we); n != nil {
 			n.TabInto(back)
 		}
 	}
-	x.accessIn = func(t *platform.AccessTree, parent int) { w.access(we, t, parent) }
-	x.gone = func() {
+	x.accOf().accessIn = func(t *platform.AccessTree, parent int) { w.access(we, t, parent) }
+	x.moreOf().gone = func() {
 		w.elems = slices.DeleteFunc(w.elems, func(o *webElem) bool { return o == we })
 		w.dirty = true
 		e.wake()
@@ -275,7 +283,7 @@ func (w *webViews) hole(p *Painter, we *webElem, r Rect) {
 	// At the painter's opacity, which add gives it.
 	p.add(scene.Op{Kind: scene.OpHole, Rect: p.snap(b), Radii: e.holeRadii(we.id, r, p.scale), Continuous: continuousCorners})
 	// Nothing over the page is opaque (Painter.covered).
-	p.holes = append(p.holes, holeRect(p.s.Ops[len(p.s.Ops)-1], p.scale))
+	p.addHole(p.s.Ops[len(p.s.Ops)-1])
 	we.faded = false
 	if p.copying {
 		// A copy, as the one a drag paints under the pointer, tells
@@ -338,12 +346,19 @@ func (w *webViews) place() {
 		w.views = slices.DeleteFunc(w.views, func(p *platformView) bool { return p.gone })
 	}
 	if !w.dirty && w.moved == e.moved {
-		// Nothing moved; a web view destroyed or given to another window
-		// since leaves all the same.
+		// Nothing moved; a web view destroyed, given to another window,
+		// or whose swap chain resized since makes placement run again.
 		for _, we := range w.shown {
-			if w.native(we) != we.native {
+			n := w.native(we)
+			if n != we.native {
 				w.dirty = true
 				break
+			}
+			if cs, ok := n.(platform.ContentSizeWebView); ok {
+				if cw, ch := cs.ContentSize(); cw != we.contentW || ch != we.contentH {
+					w.dirty = true
+					break
+				}
 			}
 		}
 		if !w.dirty {
@@ -367,6 +382,7 @@ func (w *webViews) place() {
 	})
 	var list []platform.WebViewPlacement
 	var shown []*webElem
+	contentChanged := false
 	for _, we := range elems {
 		if !e.alive(we.id, we.gen) || !e.shown(we.id) || !e.n(we.id).painted && !we.faded {
 			continue
@@ -375,6 +391,12 @@ func (w *webViews) place() {
 		we.native = n
 		if n == nil {
 			continue
+		}
+		if cs, ok := n.(platform.ContentSizeWebView); ok {
+			if cw, ch := cs.ContentSize(); cw != we.contentW || ch != we.contentH {
+				we.contentW, we.contentH = cw, ch
+				contentChanged = true
+			}
 		}
 		b := e.contentBox(we.id)
 		clip := e.clipOf(we.id).Intersect(b)
@@ -412,7 +434,7 @@ func (w *webViews) place() {
 	}
 	w.shown = shown
 	e.windowWebViews(list)
-	if slices.EqualFunc(list, w.placed, samePlacement) {
+	if !contentChanged && slices.EqualFunc(list, w.placed, samePlacement) {
 		return
 	}
 	w.placed = list

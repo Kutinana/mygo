@@ -161,7 +161,7 @@ func (e *engine) scrollKeyIn(id nodeID, dx, dy, page float32, end int) bool {
 	if !can {
 		return false
 	}
-	if e.snap != nil && x.snap != nil && e.snap.notch(id, dx, dy) {
+	if e.snap != nil && x.scroll.snap != nil && e.snap.notch(id, dx, dy) {
 		// To the next place it rests at.
 		return true
 	}
@@ -169,9 +169,9 @@ func (e *engine) scrollKeyIn(id nodeID, dx, dy, page float32, end int) bool {
 		// Its wheel, which Shift would turn sideways.
 		took, mods := false, e.mods
 		e.mods = 0
-		e.handle(func() { took = x.onScroll(dx, dy) })
+		e.handle(func() { took = x.scroll.onScroll(dx, dy) })
 		e.mods = mods
-		if took && x.snap != nil && e.snap != nil {
+		if took && x.scroll.snap != nil && e.snap != nil {
 			e.snap.scrolled(id)
 		}
 		return took

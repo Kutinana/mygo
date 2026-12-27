@@ -31,6 +31,11 @@ Each row receives a `ui.ListRow` with:
   items come and go above it);
 - `r.Selected()` — whether the row is chosen (a binding reading it follows
   only that row);
+- `r.Focused()` — whether the keys are on the row while the list has the
+  keyboard focus, for a row that draws its own focus ring: the row the arrow
+  keys move from, which is the chosen row with `Select` and any row with
+  `SelectMany`; a list choosing no rows has none (a binding reading it
+  follows it);
 - `r.Element()` — the row's element, to attach handlers such as `ContextMenu`
   or a `Label`.
 
@@ -109,7 +114,9 @@ what is around it, as the list's own `OnPointer`, as before 1.0.
 - `OnActivate(fn)` runs `fn(item)` on a double click or when Enter is pressed
   on the chosen row.
 - `RowLabel(fn)` names items for assistive technology and enables type-ahead
-  selection while the list has the focus.
+  selection while the list has the focus. A row's name follows the signals
+  `fn` reads; a row the row function names with `Label` keeps that name,
+  and `fn` still serves type-ahead.
 - `DragSelect()` lets a drag over the rows choose them, with `SelectMany`:
   those from the row pressed to the one under the pointer, besides the rows
   chosen when Cmd (Ctrl on Linux and Windows) was held as it began. Held
@@ -121,6 +128,15 @@ what is around it, as the list's own `OnPointer`, as before 1.0.
   them, for the menu to act on the rows chosen; `MenuKeepsSelection()`
   leaves them as they are. Choosing one row (`Select` alone), a right-click
   chooses nothing.
+- `Toggles()`, with `SelectMany`, makes a click on a row take it into the
+  choice or out of it, as a Cmd-click does, with no key held: rows with
+  check boxes. `ToggleAt(fn)` does so only where `fn(item, at)` reports
+  true, `at` being where the click is in the row's box: on a check box at
+  the row's start, while a click past it chooses the row alone. Shift-clicks
+  still extend.
+- A row made a group (`r.Element().Group()`) shows its cells'
+  `s.GroupPressed` looks while it is pressed, and the press still goes to
+  the row, which chooses it.
 
 Files chosen by ID and deleted:
 
@@ -152,6 +168,10 @@ inspect what is in view:
 
 - `list.ScrollTo(i, align)` scrolls to show row `i` at `s.Start` (top),
   `s.Center` (middle), `s.End` (bottom), or `0` (as little as shows it whole).
+  Given an `Animation`, as `list.ScrollTo(i, align, ui.Smooth)`, it glides
+  there, and lands on the item that was at row `i` even as rows come or go
+  on the way; the wheel, or the app scrolling at once (`ScrollTo` without
+  one, `ScrollBy`, `ScrollToEnd`, `Reveal`), stops it.
 - `list.Reveal(i, y, h)` scrolls as little as shows the band `[y, y+h]` inside
   row `i` (such as a caret in a tall row).
 - `list.ScrollBy(dy)` scrolls by `dy` DIPs (positive down) and reports whether
@@ -166,21 +186,37 @@ inspect what is in view:
   state while the list scrolls away. It is asked at each layout, so keep
   the indexes rather than searching the items each time.
 
+As its items change, a list keeps the item at its top where it is, so
+that rows added or removed above it, as older messages loading, leave the
+rows in view in place. `KeepOffset(v)` keeps it at its offset instead
+while `v` (a bool, or a function, signal or memo of one) is true: for rows
+sorted again as they change, as a process monitor's, or for a list of the
+newest first, kept at its top as new items come above it while it shows
+its top. The rows' state, the choice and the row Shift chooses from still
+follow their items. `Table` and `OutlineTable` have it too.
+
+```go
+atTop := ui.NewSignal(true) // set from list.Visible() as the user scrolls
+ui.List(entries, func(e Entry) int { return e.ID }, entryRow).KeepOffset(atTop)
+```
+
 ## Following the end
 
 `FollowEnd()` starts the list at its end and keeps the end in view as rows
 come or grow while it shows it, as a chat or a log does. Scrolling away
 from the end stops following it, and scrolling back to it follows again.
-`FollowAnimation(a)` glides to the end as rows come instead of jumping
-there, as `a` says (`ui.Smooth`, a spring or a curve): a glide on its way
-goes on from where it is as more comes, the user scrolling stops it, and
-rows loading above (older messages) neither move the rows in view nor
-start one. Where the desktop asks for less motion the end shows at once.
+`FollowAnimation(a)` glides to the end as rows come or grow in view
+instead of jumping there, as `a` says (`ui.Smooth`, a spring or a curve):
+a glide on its way goes on from where it is as more comes, the user
+scrolling stops it, and rows loading above (older messages), or growing
+above the view, neither move the rows in view nor start one. Where the
+desktop asks for less motion the end shows at once.
 
 - `list.AtEnd()` reports whether the list showed its end in its last
   frame; a binding reading it follows it.
-- `list.ScrollToEnd()` scrolls to the end, which a list with `FollowEnd`
-  follows again.
+- `list.ScrollToEnd()` scrolls to the end as the rows are next placed, rows
+  added after the call (in the same handler) included; a list with
+  `FollowEnd` follows it again.
 - `list.HoldPlace()` keeps the list where it is in its next layout rather
   than following the end, as a fold opening in the last message does, for
   the line clicked to stay under the pointer; it follows again once it

@@ -110,6 +110,36 @@ must be finite and positive. Invalid scales give NaN positions and no ticks;
 edge if the next power is unrepresentable. The gallery's Charts page compares
 linear and log latencies and lets you adjust the symlog linear region.
 
+### Fixed color thresholds
+
+`chart.NewThreshold(100, 300)` classifies finite values into three
+buckets: below 100, from 100 up to 300, and 300 or above. Use the same
+scale across filters and time windows to keep the meaning of colors
+stable, as in a latency heat map with service targets. `NewThreshold`
+copies the supplied values into `Threshold.Cutoffs`. Keep the cutoffs
+finite and strictly increasing.
+
+```go
+latency := chart.NewThreshold(100, 300) // milliseconds
+palette := []s.Color{s.RGB(0, 128, 0), s.RGB(255, 128, 0), s.RGB(255, 0, 0)}
+columns := chart.NewLinear(0, float64(len(samples)))
+chart.Plot(chart.Axes{}, func(area ui.Element) {
+	for i, v := range samples {
+		if bucket, ok := latency.Index(v); ok {
+			chart.Rect(columns.Span(float64(i), float64(i+1)), chart.Span{Lo: 0, Hi: 1}).
+				Style(s.Background(palette[bucket]))
+		}
+	}
+}).Style(s.Height(32))
+```
+
+`Index` gives no bucket for NaN or infinity, so those cells can show
+a missing-data style. Use `Len` and `Bounds(i)` to build a legend from
+the same thresholds. The lower limit is inclusive and the upper limit
+is exclusive. Negative and positive infinity in those bounds indicate
+an open end. On a dashboard, add text labels for the ranges so that
+their meaning is available alongside the colors.
+
 ## The plot and its axes
 
 `chart.Plot` lays the plot's area out with an axis on each side that
@@ -439,6 +469,27 @@ amortizes to O(K) for K new samples, and storage is O(N/16 + R), where R is
 the finite-run count. Queries binary-search each run, skip whole blocks inside
 a pixel column, and scan blocks crossing a column boundary. For small data, a
 single query, frequently edited samples, or very many gaps, prefer `MinMax`.
+
+### Scaling Y to the current viewport
+
+`index.YExtent(lo, hi)` returns exact Y bounds of the samples whose X lies
+within the viewport, including both endpoints and duplicate X values. It
+uses the same index as `Query`, works before drawing or choosing a pixel
+width, and reports `ok == false` when the viewport contains no finite sample
+or its bounds are invalid.
+
+```go
+y := chart.NewLinear(0, 1) // the app's fallback scale
+if minY, maxY, ok := index.YExtent(lo, hi); ok {
+	y = chart.NewLinear(float64(minY), float64(maxY)).Nice(5)
+}
+```
+
+The extent describes sampled values inside the viewport. A curve can also
+pass through the viewport between samples, using the neighbors `Query`
+keeps for drawing. Use the app's scale policy for that case. The extent
+query checks each finite run, reads stored extrema for complete blocks,
+and visits individual samples at the ends of the matching ranges.
 
 ## Accessibility
 

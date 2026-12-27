@@ -61,7 +61,7 @@ func (s *System) breakLines(text []rune, style Style, spans []Span, width, inden
 				// overflows, as a word too long for a line does.
 			}
 			if pads {
-				if w, pad := paddedWidth(l, text, spans); w+pad > limit+1e-3 {
+				if w, pad := paddedWidth(l, text, spans, rtl); w+pad > limit+1e-3 {
 					narrow := e.shape(text[l.start:l.end], style, spansIn(spans, l.start, l.end), max(limit-pad, 1), rtl, wholeWords)
 					if len(narrow) > 0 && narrow[0].end > 0 && narrow[0].end != l.end-l.start {
 						offsetLines(narrow[:1], l.start)
@@ -83,14 +83,47 @@ func (s *System) breakLines(text []rune, style Style, spans []Span, width, inden
 }
 
 // padded reports whether a span pads its pieces of lines (Span.PaddingX,
-// Span.PaddingStart).
+// Span.PaddingStart) or has margins (Span.MarginLeft, Span.MarginRight).
 func padded(spans []Span) bool {
 	for _, sp := range spans {
-		if sp.PaddingX > 0 || sp.PaddingStart > 0 {
+		if sp.PaddingX > 0 || sp.PaddingStart > 0 || sp.MarginLeft > 0 || sp.MarginRight > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// margin returns the margin of span k at the visual left (left true) or
+// right of its pieces, on a line of a paragraph running right to left
+// when rtl, 0 past the spans.
+func (b lineBox) margin(k int, left bool) float32 {
+	if k < 0 || k >= len(b.spans) {
+		return 0
+	}
+	sp := &b.spans[k]
+	if sp.MarginLogical && b.rtl {
+		left = !left
+	}
+	if left {
+		return max(sp.MarginLeft, 0)
+	}
+	return max(sp.MarginRight, 0)
+}
+
+// between returns the room between span k's piece and span j's, at its
+// visual right on a line, after j's glyph running right to left when
+// rtl: k's padding there and j's, and their margins, but where they are
+// one box (Span.OpenEnd, Span.OpenStart). k < 0 is the start of the
+// line, where margins take no room.
+func (b lineBox) between(k, j int, kRTL, rtl bool) float32 {
+	if joined(b.spans, k, j) {
+		return 0
+	}
+	pad := b.pad(k, false, kRTL) + b.pad(j, true, rtl)
+	if k >= 0 {
+		pad += b.margin(k, false) + b.margin(j, true)
+	}
+	return pad
 }
 
 // padEnd returns the padding of span k at the logical end of its pieces
@@ -204,23 +237,22 @@ func (line *Line) BoxEdge(spans []Span, i int, left bool) (pad float32, closed b
 }
 
 // paddedWidth returns the width of the glyphs of a shaped line of a
-// paragraph text, the whitespace ending it left out, and the padding of
-// its spans' pieces.
-func paddedWidth(l shapedLine, text []rune, spans []Span) (w, pad float32) {
-	return linePaddedWidth(l, text, spans, false)
+// paragraph text, running right to left when rtl, the whitespace ending it
+// left out, and the padding and margins of its spans' pieces.
+func paddedWidth(l shapedLine, text []rune, spans []Span, rtl bool) (w, pad float32) {
+	return linePaddedWidth(l, text, spans, rtl, false)
 }
 
 // linePaddedWidth is paddedWidth, counting the whitespace ending the line
 // too when keepSpaces, as Params.KeepSpaces keeps it.
-func linePaddedWidth(l shapedLine, text []rune, spans []Span, keepSpaces bool) (w, pad float32) {
+func linePaddedWidth(l shapedLine, text []rune, spans []Span, rtl, keepSpaces bool) (w, pad float32) {
 	trim := l.end
 	if !keepSpaces {
 		for trim > l.start && hangs(text[trim-1]) {
 			trim--
 		}
 	}
-	// Where only the width counts, the paragraph's direction does not.
-	b, k, rtl := lineBox{spans, l.start, l.end, false}, -1, false
+	b, k, kRTL := lineBox{spans, l.start, l.end, rtl}, -1, false
 	for _, r := range l.runs {
 		for _, g := range r.glyphs {
 			if g.Cluster >= trim && g.Cluster < l.end {
@@ -231,14 +263,12 @@ func linePaddedWidth(l shapedLine, text []rune, spans []Span, keepSpaces bool) (
 				continue // the ellipsis, with the glyphs before it
 			}
 			if j := spanIndex(spans, g.Cluster); j != k {
-				if !joined(spans, k, j) {
-					pad += b.pad(k, false, rtl) + b.pad(j, true, g.RTL)
-				}
-				k, rtl = j, g.RTL
+				pad += b.between(k, j, kRTL, g.RTL)
+				k, kRTL = j, g.RTL
 			}
 		}
 	}
-	return w, pad + b.pad(k, false, rtl)
+	return w, pad + b.pad(k, false, kRTL)
 }
 
 // padLine moves the glyphs of a line, in visual order, apart by the
@@ -256,9 +286,7 @@ func padLine(line *Line, spans []Span, offset int) {
 		// The ellipsis goes with the glyphs before it.
 		if g.Runes > 0 {
 			if j := spanIndex(spans, g.Cluster-offset); j != k {
-				if !joined(spans, k, j) {
-					dx += b.pad(k, false, rtl) + b.pad(j, true, g.RTL)
-				}
+				dx += b.between(k, j, rtl, g.RTL)
 				k, rtl = j, g.RTL
 			}
 		}

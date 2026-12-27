@@ -6,9 +6,10 @@
 element is right-clicked (Control-clicked on macOS), on a long press on
 touchscreens, and below the element when the menu key or Shift+F10 is
 pressed while it or a descendant has the focus. The build function runs
-each time the menu opens, reading the app's current state without
-following it (`Peek` for signals); each item's `OnClick` runs after the
-menu closes:
+each time the menu opens, reading the app's current state (`Peek` for
+signals: the system's menus don't change as they show, and a drawn menu
+[follows](#following-the-apps-state) what it reads with `Get`); each
+item's `OnClick` runs after the menu closes:
 
 ```go
 row.ContextMenu(func(m *ui.Menu) {
@@ -136,6 +137,36 @@ the focus until it closes, returning focus to the element that had it.
   submenu then the menu; Tab and a press outside close the menu, with the
   outside press swallowed.
 
+### Following the app's state
+
+While a drawn menu shows, it follows the signals its build function
+reads with `Get`: the function runs again as they change, and the menu
+shows the items it adds then. The rows of the items at the top that stay
+the same are kept, with what their `Content` holds, so a field in the
+first item's `Content` filters the items after it as the user types,
+keeping its text and the focus:
+
+```go
+query := ui.NewSignal("")
+branch.PopoverMenuButton(func(m *ui.Menu) {
+	m.Item("Filter").Content(func(ui.MenuItemContent) {
+		ui.TextInput(query).Label("Filter branches")
+	})
+	for _, b := range branches {
+		if strings.Contains(b, query.Get()) {
+			m.Item(b).OnClick(func() { checkout(b) })
+		}
+	}
+})
+```
+
+The highlight stays on its item, on the item of its `ID`, or on the
+item now in its place; a menu left with no items closes. The menu keeps
+the look it opened with (`m.Style`, `m.ItemStyle`, `m.SeparatorStyle`,
+`m.MaxWidth`).
+
+### Style
+
 A drawn menu shows and goes at once. `m.Style` styles its panel and its
 submenus' over the theme's look: a radius, colors, or motion of its own:
 
@@ -154,6 +185,19 @@ both reach the submenus made after them:
 ```go
 m.ItemStyle(s.Padding(2, 8), s.Radius(6))
 m.SeparatorStyle(s.Margin(4, 8))
+```
+
+The highlight is the theme's: its `MenuHighlight`, with its
+`MenuHighlightText` on it, which are its `Accent` and `AccentText` left
+zero, as the system's menus highlight in its accent. A theme whose menus
+highlight as its rows hover sets them, and every menu drawn in the window,
+those of text fields and the options of selects and comboboxes among them,
+takes them, while its buttons and checked controls keep the accent:
+
+```go
+theme := ui.LightTheme()
+theme.MenuHighlight, theme.MenuHighlightText = s.Palette.SurfaceHover, s.Palette.Text
+c.SetTheme(theme)
 ```
 
 ### Every menu of a window

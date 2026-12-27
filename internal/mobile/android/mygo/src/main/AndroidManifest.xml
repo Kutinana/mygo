@@ -1,5 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Power.KeepRunning's short foreground service: a normal permission. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <application>
+        <!-- Power.KeepRunning keeps the app running a while in the background. -->
+        <service
+            android:name="dev.mygo.KeepRunningService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+        <!-- The tap of a notification's action that runs in the background. -->
+        <receiver
+            android:name="dev.mygo.NotificationActionReceiver"
+            android:exported="false" />
         <!-- The files the app shares (Shell.OpenPath). -->
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -5,6 +5,7 @@ package windows
 import (
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -368,8 +369,9 @@ func (e *uiaElement) supports(i int) bool {
 		}
 		return false
 	case ifaceSelection:
-		// A list, table or grid choosing its rows.
-		return (n.Role == platform.RoleList || n.Role == platform.RoleTree || n.Role.Tabular()) && n.States&platform.AccessSelectable != 0
+		// A tab list chooses its tab. Lists, trees and grids may choose rows.
+		return n.Role == platform.RoleTabList ||
+			(n.Role == platform.RoleList || n.Role == platform.RoleTree || n.Role.Tabular()) && n.States&platform.AccessSelectable != 0
 	case ifaceGrid, ifaceTable:
 		return n.Role.Tabular()
 	case ifaceGridItem, ifaceTableItem:
@@ -443,6 +445,9 @@ func (s *surface) accessRoot() *uiaElement {
 		t.quiet = true
 		s.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
 		t.quiet = false
+		if t.focus != 0 {
+			s.focusAccess()
+		}
 	}
 	return t.root
 }
@@ -470,6 +475,25 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 	}
 }
 
+// focusAccess reports the focused element after Windows reports the surface.
+func (s *surface) focusAccess() {
+	t := s.access
+	if t == nil || s.accessFocusPending {
+		return
+	}
+	s.accessFocusPending = true
+	s.w.b.post(func() {
+		s.accessFocusPending = false
+		focus, _, _ := procGetFocus.Call()
+		if s.w.closed || s.w.destroying || s.access != t || focus != s.hwnd || !listening() {
+			return
+		}
+		if e := t.nodes[t.focus]; e != nil && !e.dead {
+			raiseUIAFocus(t, e)
+		}
+	})
+}
+
 // destroyAccess disconnects the tree when the surface's window goes.
 func (s *surface) destroyAccess() {
 	t := s.access
@@ -494,6 +518,18 @@ func (e *uiaElement) disconnect() {
 	if has(procUiaDisconnectProvider) {
 		procUiaDisconnectProvider.Call(e.ptr(ifaceSimple))
 	}
+	// Clear n (including WebView) before tree so onPage stops reaching e.tree,
+	// and clear links so any COM reference kept past disconnect or
+	// destroyAccess cannot pin the unmounted subtree or uiaTree -> surface -> window.
+	e.n = platform.AccessNode{}
+	e.textRunes = nil
+	e.runesOf = ""
+	e.tree = nil
+	e.parent = nil
+	clear(e.children)
+	e.children = nil
+	clear(e.oldChildren)
+	e.oldChildren = nil
 	e.release()
 }
 
@@ -501,20 +537,40 @@ func (e *uiaElement) disconnect() {
 // those of old no longer in now, appended to added and removed emptied.
 func childChanges(old, now, added, removed []*uiaElement) ([]*uiaElement, []*uiaElement) {
 	added, removed = added[:0], removed[:0]
-	if slices.Equal(old, now) {
-		return added, removed // as on most frames, without comparing each with all
+	// A child occurs only once under a parent. Skip the siblings on either
+	// side of the change before comparing membership in the middle.
+	for len(old) > 0 && len(now) > 0 && old[0] == now[0] {
+		old, now = old[1:], now[1:]
 	}
-	for _, k := range old {
-		if !slices.Contains(now, k) {
-			removed = append(removed, k)
-		}
+	for len(old) > 0 && len(now) > 0 && old[len(old)-1] == now[len(now)-1] {
+		old, now = old[:len(old)-1], now[:len(now)-1]
 	}
-	for _, k := range now {
-		if !slices.Contains(old, k) {
-			added = append(added, k)
-		}
-	}
+	removed = appendMissing(removed, old, now)
+	added = appendMissing(added, now, old)
 	return added, removed
+}
+
+// appendMissing preserves event order. Small edits need no map, but a
+// large reorder must not scan all the siblings for every child.
+func appendMissing(dst, children, other []*uiaElement) []*uiaElement {
+	if min(len(children), len(other)) <= 16 {
+		for _, c := range children {
+			if !slices.Contains(other, c) {
+				dst = append(dst, c)
+			}
+		}
+		return dst
+	}
+	present := make(map[*uiaElement]bool, len(other))
+	for _, c := range other {
+		present[c] = true
+	}
+	for _, c := range children {
+		if !present[c] {
+			dst = append(dst, c)
+		}
+	}
+	return dst
 }
 
 // clearSlice empties s, letting go of what it held, and returns it to
@@ -529,6 +585,12 @@ func clearSlice[T any](s []T) []T {
 var listening = func() bool {
 	r, _, _ := procUiaClientsAreListening.Call()
 	return r != 0
+}
+
+var raiseUIAFocus = func(t *uiaTree, e *uiaElement) {
+	procUiaRaiseAutomationEvent.Call(e.ptr(ifaceSimple), uiaFocusChangedEvent)
+	// Clients that follow focus through WinEvents then ask the window for it.
+	procNotifyWinEvent.Call(eventObjectFocus, t.s.hwnd, uintptr(objidClient&0xffffffff), 0)
 }
 
 func (t *uiaTree) update(tree *platform.AccessTree) {
@@ -684,10 +746,7 @@ func (t *uiaTree) told(tree *platform.AccessTree, notify bool) {
 	if tree.Focus != t.focus {
 		t.focus = tree.Focus
 		if e := t.nodes[t.focus]; e != nil && notify {
-			procUiaRaiseAutomationEvent.Call(e.ptr(ifaceSimple), uiaFocusChangedEvent)
-			// Clients that follow the focus through WinEvents, as those of
-			// System.Windows.Automation, then ask the window for it.
-			procNotifyWinEvent.Call(eventObjectFocus, t.s.hwnd, uintptr(objidClient&0xffffffff), 0)
+			raiseUIAFocus(t, e)
 		}
 	}
 	if e := t.nodes[announcerID]; e != nil && notify && len(tree.Announcements) > 0 {
@@ -897,7 +956,7 @@ func initUIA() {
 	// identifier of its own.
 	uiaVtbls[ifaceSimple] = vtbl(
 		cb(func(this, p uintptr) uintptr { // get_ProviderOptions
-			if e := uiaOf(this); e.onPage() {
+			if e := uiaOf(this); !e.dead && e.onPage() {
 				if hr, ok := e.pageCall(uiaGetProviderOptions, p); ok {
 					return hr
 				}
@@ -941,7 +1000,7 @@ func initUIA() {
 				r, _, _ := procUiaHostProviderFromHwnd.Call(e.tree.s.hwnd, p)
 				return r
 			}
-			if e.onPage() {
+			if !e.dead && e.onPage() {
 				if hr, ok := e.pageCall(uiaGetHostRawElementProvider, p); ok {
 					return hr
 				}
@@ -1183,7 +1242,7 @@ func initUIA() {
 		rangeOf(rangeValue),
 		cb(func(this, p uintptr) uintptr { // get_IsReadOnly
 			n := uiaOf(this).n
-			setBool(p, n.Actions&platform.ActionIncrement == 0 || n.States&platform.AccessReadOnly != 0)
+			setBool(p, !canSetValue(n))
 			return sOK
 		}),
 		rangeOf(func(n platform.AccessNode) float64 { return n.Max }),
@@ -1198,7 +1257,8 @@ func initUIA() {
 			if e == nil {
 				return hr
 			}
-			if e.n.Actions&platform.ActionSetValue == 0 {
+			// A range's text describes the number. Only RangeValue sets it.
+			if e.n.Role.Ranged() || !canSetValue(e.n) {
 				return uiaInvalidOperation
 			}
 			return e.act(platform.AccessSetValue, wstr(s))
@@ -1209,7 +1269,7 @@ func initUIA() {
 		}),
 		cb(func(this, p uintptr) uintptr { // get_IsReadOnly
 			n := uiaOf(this).n
-			setBool(p, n.Actions&platform.ActionSetValue == 0 || n.States&platform.AccessReadOnly != 0)
+			setBool(p, n.Role.Ranged() || !canSetValue(n))
 			return sOK
 		}),
 	)
@@ -1240,17 +1300,24 @@ func initUIA() {
 	)
 }
 
-// setRangeValue moves a slider toward a value, as the arrow keys do.
+func canSetValue(n platform.AccessNode) bool {
+	return n.Actions&platform.ActionSetValue != 0 && n.States&platform.AccessReadOnly == 0
+}
+
+// SetValue gives the control the requested number in one action. The
+// control snaps it to its steps as it does when dragged.
 func (e *uiaElement) setRangeValue(v float64) uintptr {
 	switch {
-	case e.n.Actions&platform.ActionIncrement == 0:
+	case e.n.States&platform.AccessDisabled != 0:
+		return uiaElementNotEnabled
+	case !canSetValue(e.n):
 		return uiaInvalidOperation
-	case v > e.n.Now:
-		return e.act(platform.AccessIncrement, "")
-	case v < e.n.Now:
-		return e.act(platform.AccessDecrement, "")
+	case math.IsNaN(v) || math.IsInf(v, 0) || v < e.n.Min || v > e.n.Max:
+		return eInvalidArg
+	case v == e.n.Now:
+		return sOK
 	}
-	return sOK
+	return e.act(platform.AccessSetValue, strconv.FormatFloat(v, 'g', -1, 64))
 }
 
 // property fills in a property of the element, leaving the ones it has
@@ -1556,7 +1623,7 @@ func (e *uiaElement) pageCall(method int, args ...uintptr) (uintptr, bool) {
 // pageOfWindow returns the node of the page that WebView2 shows with the
 // window hwnd, a child of the surface's, if one does.
 func (t *uiaTree) pageOfWindow(hwnd uintptr) *uiaElement {
-	env4 := queryInterface(t.s.w.b.env, &iidICoreWebView2Environment4)
+	env4 := queryInterface(t.s.w.environment(), &iidICoreWebView2Environment4)
 	if env4 == 0 {
 		return nil
 	}

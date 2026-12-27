@@ -48,8 +48,11 @@ type WebViewOptions struct {
 	// instead of its page. It suits a document that fills its own height in
 	// a native reader, rather than a page that scrolls itself. The wheel
 	// and the touchpad over the web view scroll the native UI as over its
-	// own elements, on macOS, Windows and Linux; a touchpad's pinch still
-	// goes to the page.
+	// own elements, and on iOS and Android so does a finger's vertical
+	// drag; a pinch, a tap, a long press and a horizontal drag still go to
+	// the page. On Windows, a page taller than 8192 physical pixels lays
+	// out that tall, scrolled to the part that shows: measure its height
+	// with scrollY added.
 	ScrollToContainer bool
 }
 
@@ -132,12 +135,26 @@ func (v *WebView) Page() *Page { return v.w.pg }
 // Window returns the window the web view is in.
 func (v *WebView) Window() *Window { return v.w.host }
 
-// Focus gives the web view the keyboard, once it shows.
+// Focus gives the web view the keyboard, once it shows: one the window's
+// view does not show yet takes it as it does, unless another web view of
+// the window was focused since.
 func (v *WebView) Focus() {
 	onMain(func() {
-		if n, ok := v.w.native.(*webViewNative); ok {
-			n.web.Focus()
+		n, ok := v.w.native.(*webViewNative)
+		if !ok {
+			return
 		}
+		if !n.shown {
+			// Out of the window, where the platform gives it no keyboard.
+			v.w.host.focusShown = func() {
+				if n.shown {
+					v.Focus()
+				}
+			}
+			return
+		}
+		v.w.host.focusShown = nil
+		n.web.Focus()
 	})
 }
 
@@ -205,6 +222,13 @@ func (w *Window) placeWebViews(views []platform.WebViewPlacement) {
 	windows.Unlock()
 	if w.conn != nil {
 		w.conn.Surface.PlaceWebViews(views)
+	}
+	if w.focusShown != nil {
+		postMain(func() { // once the frame placing it is done
+			if f := w.focusShown; f != nil {
+				f()
+			}
+		})
 	}
 }
 
@@ -346,6 +370,12 @@ func (n *webViewNative) SetCaptureState(kind platform.CaptureKind, state platfor
 func (n *webViewNative) TogglePictureInPicture() {
 	n.web.TogglePictureInPicture()
 }
+func (n *webViewNative) SetMemoryTarget(target platform.MemoryTarget) {
+	n.web.SetMemoryTarget(target)
+}
+func (n *webViewNative) Suspend(cb func(error)) { n.web.Suspend(cb) }
+func (n *webViewNative) Resume()                { n.web.Resume() }
+func (n *webViewNative) IsSuspended() bool      { return n.web.IsSuspended() }
 func (n *webViewNative) PictureInPictureActive(cb func(bool)) {
 	n.web.PictureInPictureActive(cb)
 }

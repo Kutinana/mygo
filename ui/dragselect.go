@@ -17,11 +17,15 @@ type dragSel struct {
 }
 
 // dragAcross is what a drag choosing a table's cells (CellSelect) does
-// sideways: to chooses the columns to the window's x, and area returns
-// the part of the rows that scrolls sideways, in the window.
+// sideways: to chooses the columns to the window's x, area returns the
+// part of the rows that scrolls sideways, in the window, and
+// chosen/commit/clear keep a held press's columns in step with the rows.
 type dragAcross struct {
-	to   func(x float32)
-	area func() (x, w float32)
+	to     func(x float32)
+	area   func() (x, w float32)
+	chosen func(rowChosen bool, p Point) bool
+	commit func()
+	clear  func()
 }
 
 // dragScrollEdge is how near an edge of a scrolling element the pointer
@@ -82,7 +86,12 @@ func (l *ListElement[T, K]) dragPointer(i int, ev PointerEvent) {
 				// The press on a row chosen waited for the release: the
 				// drag goes from it, alone.
 				l.held = false
-				l.ch.choose(d.from)
+				reactive.Batch(func() {
+					l.ch.choose(d.from)
+					if l.across != nil && l.across.commit != nil {
+						l.across.commit()
+					}
+				})
 			}
 			if !d.extend {
 				// The press chose the row, or toggled it with Cmd: the
@@ -96,7 +105,7 @@ func (l *ListElement[T, K]) dragPointer(i int, ev PointerEvent) {
 		d.at = ev.Window
 		l.dragTo(ev.Window.Y)
 		l.dragScroll()
-	case PointerRelease:
+	case PointerRelease, PointerCancel:
 		l.endDrag()
 	}
 }
@@ -187,8 +196,8 @@ func (l *ListElement[T, K]) dragScroll() {
 	e := l.c.e
 	b := l.Bounds()
 	top, h := b.Y, b.H
-	if x := e.ext[l.id]; x != nil && x.bars != nil {
-		in := x.bars.inset.Physical(e.rtlAt(l.id))
+	if x := e.ext[l.id]; x != nil && x.scroll.bars != nil {
+		in := x.scroll.bars.inset.Physical(e.rtlAt(l.id))
 		top, h = top+in.Top, h-in.Top-in.Bottom
 	}
 	dy := dragScrollSpeed(d.at.Y-top, h)

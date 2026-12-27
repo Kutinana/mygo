@@ -38,6 +38,16 @@ func newBenchEditor(b *testing.B, text string, wrap bool) (*State, *tester) {
 	return st, tt
 }
 
+// Selecting a quote in a single line of compact JSON highlights many matches.
+func BenchmarkCodeEditorWrappedOccurrences(b *testing.B) {
+	_, tt := newBenchEditor(b, strings.Repeat(`"key":123,`, 100_000), true)
+	b.ReportAllocs()
+	for b.Loop() {
+		tt.Key(ui.Shift, ui.KeyRight)
+		tt.Key(ui.Shift, ui.KeyLeft)
+	}
+}
+
 // BenchmarkCodeEditorScroll renders the frames of scrolling a Go file of
 // 100,000 lines a few lines at a time: building, laying out the rows that
 // come into view, painting and drawing on the CPU.
@@ -71,27 +81,6 @@ func BenchmarkCodeEditorType(b *testing.B) {
 			tt.Type("x")
 		} else {
 			tt.Key(0, ui.KeyBackspace)
-		}
-	}
-}
-
-// BenchmarkCodeEditorMatchBracketLongLine matches the first pair on a 1 MiB
-// line of 524,288 "()" pairs with a cold cache, guarding against allocating
-// or caching a full per-line bracket summary before the first match returns.
-func BenchmarkCodeEditorMatchBracketLongLine(b *testing.B) {
-	st := &State{Buffer: NewBuffer(strings.Repeat("()", 524_288))}
-	st.Buffer.SetLanguage(LanguageNamed("go"))
-	tt := newTester(func() {
-		focus(View(st).Style(fillStyle))
-	}, 1200, 800)
-	tt.Frame()
-	b.ReportAllocs()
-	for b.Loop() {
-		st.ed.view.lines.m = nil
-		st.ed.view.bracketLines.reset()
-		o, c, ok := st.ed.matchBracket(0)
-		if !ok || o != 0 || c != 1 {
-			b.Fatalf("matchBracket(0) = (%d, %d, %v), want (0, 1, true)", o, c, ok)
 		}
 	}
 }
@@ -422,5 +411,49 @@ func BenchmarkCodeEditorTypeReplacements(b *testing.B) {
 				tt.Frame()
 			}
 		})
+	}
+}
+
+// BenchmarkReplaceAll times the command after find has shown the matches.
+func BenchmarkReplaceAll(b *testing.B) {
+	benchReplaceAll(b, 10000, true)
+}
+
+// Plain searches move existing matches through the edits instead of
+// invalidating the whole search as regular expressions do.
+func BenchmarkReplaceAllPlain(b *testing.B) {
+	for _, n := range []int{1000, 10000, 50000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) { benchReplaceAll(b, n, false) })
+	}
+}
+
+func benchReplaceAll(b *testing.B, n int, regex bool) {
+	src := strings.Repeat("2026-12-12 15:35:20 INFO request completed\n", n)
+	st := &State{Buffer: NewBuffer(src)}
+	tt := newTester(func() { focus(View(st).Style(fillStyle)) }, 800, 600)
+	f := &st.ed.find
+	f.open, f.regex, f.caseSens, f.stale = true, regex, true, true
+	f.query, f.replace = `(\d{4})-(\d{2})-(\d{2})`, "$3/$2/$1"
+	if !regex {
+		f.query, f.replace = "INFO", "DEBUG"
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		tt.Frame()
+		f.search(&st.ed)
+		if len(f.matches) != n {
+			b.Fatal("missing matches")
+		}
+		b.StartTimer()
+		f.replaceAll(&st.ed)
+		b.StopTimer()
+		// Start the next iteration with a fresh search. Otherwise undo
+		// maps every pending line through the entire inverse batch.
+		f.stale = true
+		if !st.Buffer.Undo() {
+			b.Fatal("nothing replaced")
+		}
+		b.StartTimer()
 	}
 }

@@ -9,7 +9,8 @@ import (
 
 // Theme holds the colors and metrics of a window. Styles name its colors
 // through style.Palette, so that they follow the theme the window shows;
-// Resolve gives a color as the theme shows it.
+// Resolve gives a color as the theme shows it. Components can associate
+// their own values with derived themes using NewThemeKey.
 type Theme struct {
 	Dark bool
 	// DisableAutoDimming keeps disabled elements at their opacity, which
@@ -17,6 +18,10 @@ type Theme struct {
 	// sets it shows being disabled in styles of its own (s.Disabled);
 	// input, focus and accessibility still follow the disabled state.
 	DisableAutoDimming bool
+	// DisabledOpacity is the share of their opacity disabled elements
+	// show at, as a design system's disabled controls fade to 0.64: half
+	// when zero or outside (0, 1].
+	DisabledOpacity float32
 	// Background fills the window.
 	Background style.Color
 	// Surface is the face of buttons, inputs and other controls;
@@ -71,8 +76,20 @@ type Theme struct {
 	// Text and Background.
 	Inverse     style.Color
 	InverseText style.Color
-	// Radius rounds the corners of controls, FontSize sizes text, and Font
-	// is its family ("" is the system's).
+	// MenuHighlight fills the item highlighted in the menus drawn in the
+	// window, their submenus and the options of selects and comboboxes,
+	// and MenuHighlightText is text on it. Left zero, they are Accent and
+	// AccentText, as the system's menus highlight in its accent; a theme
+	// whose menus highlight as its rows hover sets them, as SurfaceHover
+	// and Text.
+	MenuHighlight     style.Color
+	MenuHighlightText style.Color
+	// Radius rounds the corners of the built-in controls in the theme: 6
+	// in LightTheme and DarkTheme, which their corners are made for, so
+	// that those rounder or squarer than a button's (a menu's 8, a
+	// segment's 4) move with it, to no less than 0; a radius the app sets
+	// on an element stays. FontSize sizes text, and Font is its family
+	// ("" is the system's).
 	Radius   float32
 	FontSize float32
 	Font     string
@@ -84,12 +101,22 @@ type Theme struct {
 	Spacing float32
 	// TooltipDelay is how long the pointer rests on an element before its
 	// tooltip shows: 0 is 0.6 seconds, and a negative delay shows it at
-	// once. Within two thirds of it after a tip went, the next one shows
-	// at once.
+	// once.
 	TooltipDelay time.Duration
+	// TooltipWarm is for how long after a tooltip went the next one shows
+	// at once, without the delay, as it does when the pointer comes
+	// straight from an element whose tooltip shows: 0 is two thirds of
+	// the delay. With a negative one the pointer rests on every element
+	// for the whole delay, as suits the rows of a list, where Themed sets
+	// it for them alone.
+	TooltipWarm time.Duration
 
 	// followed is what WithPreferences changed, nil where it has not.
 	followed *followedTheme
+
+	// extensions is shared by derived themes. Only ThemeKey.With
+	// changes it, by copying, so Theme remains comparable.
+	extensions *themeExtensions
 }
 
 // followedTheme is a theme before and after following the desktop's
@@ -151,6 +178,16 @@ func (t *Theme) token(i int) style.Color {
 			return t.Resolve(t.InverseText)
 		}
 		return t.Resolve(t.Background)
+	case 21:
+		if t.MenuHighlight.IsSet() {
+			return t.MenuHighlight
+		}
+		return t.Accent
+	case 22:
+		if t.MenuHighlightText.IsSet() {
+			return t.MenuHighlightText
+		}
+		return t.AccentText
 	}
 	return style.Color{}
 }
@@ -337,4 +374,13 @@ func (t *Theme) follow(p Preferences) *Theme {
 		u.FontSize *= s
 	}
 	return u
+}
+
+// disabledOpacity returns the share of their opacity disabled elements
+// show at (DisabledOpacity).
+func (t *Theme) disabledOpacity() float32 {
+	if o := t.DisabledOpacity; o > 0 && o <= 1 {
+		return o
+	}
+	return 0.5
 }

@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -71,12 +71,26 @@ type Backend struct {
 	onX11, onWayland bool
 	// x11ID returns a GdkSurface's X11 window (gdk_x11_surface_get_xid).
 	x11ID func(surface ptr) ptr
-	// compositorDecorates reports a tiling Wayland compositor that
-	// decorates windows itself, and wants no buttons of GTK's (titlebar.go).
+	// compositorDecorates reports a Wayland compositor besides KWin that
+	// prefers server-side decorations: a tiling one, which wants no buttons
+	// of GTK's, unless compositorStacks tells a stacking one (titlebar.go).
+	// Checked lazily (prefersServerDecorations) only when a window or
+	// WindowButtons needs it, and skipped when the compositor does not
+	// advertise org_kde_kwin_server_decoration_manager.
+	hasServerDecoration bool
+	decorationsChecked  bool
 	compositorDecorates bool
+	// compositorStacks reports that the compositor offered a window a
+	// window menu or minimizing, as stacking ones do (compositorTiles),
+	// and capabilitiesBound that gdk_toplevel_get_capabilities was looked
+	// for.
+	compositorStacks, capabilitiesBound bool
 	// onKWin reports KWin under Wayland, which activates a layer surface
 	// that takes the keyboard on demand as it maps (layerMode).
 	onKWin bool
+	// layerMoving is the layer surface currently being moved or resized by
+	// the pointer, receiving zwp_relative_pointer_v1 deltas (layer.go).
+	layerMoving *window
 
 	// What the launcher entry shows (Window.SetProgressBar, badges).
 	launcher struct {
@@ -139,22 +153,29 @@ func (b *Backend) Init(h platform.AppHandler, opts platform.AppOptions) error {
 	if !gtkInitCheck() {
 		return errors.New("mygo: cannot open display (is DISPLAY or WAYLAND_DISPLAY set?)")
 	}
-	// Before any page loads, so that the first already has the desktop's
-	// prefers-color-scheme; Run then applies a source the app set.
-	followSystemScheme(gtkSettingsGetDefault())
 	display := gdkDisplayGetDefault()
 	var x11Type, waylandType func() uintptr
 	b.onX11 = bind(libGDK, &x11Type, "gdk_x11_display_get_type") && gTypeCheckInstanceIsA(display, x11Type()) &&
 		bind(libGDK, &b.x11ID, "gdk_x11_surface_get_xid") && loadXlib(display)
 	b.onWayland = bind(libGDK, &waylandType, "gdk_wayland_display_get_type") && gTypeCheckInstanceIsA(display, waylandType())
+	// Before any page loads, so that the first already has the desktop's
+	// prefers-color-scheme; Run then applies a source the app set.
+	// On Wayland, GTK 4.20+ already populates gtk-interface-color-scheme from
+	// the portal during gtk_init_check, so skip the synchronous D-Bus round-trip
+	// when GTK already knows the scheme (or is already dark).
+	settings := gtkSettingsGetDefault()
+	if scheme := interfaceColorScheme(settings); scheme != colorSchemeDark && !(b.onWayland && scheme != 0) {
+		followSystemScheme(settings)
+	}
 	// KWin prefers them too, but it draws title bars, with buttons where
 	// KDE's layout puts GTK's. It alone offers its title bars' palette.
 	var offers func(display ptr, global *byte) bool
-	b.onKWin = b.onWayland && bind(libGDK, &offers, "gdk_wayland_display_query_registry") &&
-		offers(display, cs("org_kde_kwin_server_decoration_palette_manager"))
-	// GTK has the compositor's default decoration mode once the display is
-	// open, and decides with it which windows it decorates.
-	b.compositorDecorates = b.onWayland && !b.onKWin && serverDecorates()
+	if b.onWayland && bind(libGDK, &offers, "gdk_wayland_display_query_registry") {
+		b.onKWin = offers(display, cs("org_kde_kwin_server_decoration_palette_manager"))
+		b.hasServerDecoration = offers(display, cs("org_kde_kwin_server_decoration_manager"))
+	} else {
+		b.hasServerDecoration = b.onWayland
+	}
 	initCallbacks()
 	// Something may have posted while GLib was loading: dispatch it.
 	b.signalable.Store(true)
@@ -255,6 +276,7 @@ func initCallbacks() {
 		initDownloadCallbacks()
 		initAuthCallbacks()
 		initContextMenuCallbacks()
+		initFileChooserCallbacks()
 		initMenuCallbacks()
 		initSystemCallbacks()
 		initClipboardCallbacks()
@@ -330,17 +352,19 @@ func (a appController) CancelBounce(int) {
 // SetDockMenu does nothing: there is no Dock.
 func (a appController) SetDockMenu(*platform.Menu) {}
 
-// SetDockIcon gives windows the icon on X11 (_NET_WM_ICON), those that
-// have none of their own. GTK 4 names windows' icons from the icon theme
-// alone, and Wayland compositors take them from the desktop entry.
+// SetDockIcon gives the app's icon to windows without one of their own.
 func (a appController) SetDockIcon(png []byte) error {
-	if _, err := pixbufFromPNG(png); err != nil {
-		return err
+	if png != nil {
+		pix, err := pixbufFromPNG(png)
+		if err != nil {
+			return err
+		}
+		gObjectUnref(pix)
 	}
 	a.b.dockIcon = png
 	for _, w := range a.b.windows {
 		if w.icon == nil {
-			w.applyIcon(png)
+			w.applyIcon()
 		}
 	}
 	return nil

@@ -21,6 +21,7 @@ import (
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/wait"
 	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -192,6 +193,69 @@ func TestContentDrawsAndHandlesInput(t *testing.T) {
 	}
 }
 
+func TestContentPointerSamples(t *testing.T) {
+	var got []ui.PointerEvent
+	_, _, surface := contentWindow(t, func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).OnPointer(func(ev ui.PointerEvent) {
+			got = append(got, ev)
+		})
+	})
+	input := []platform.SurfaceEvent{
+		{Kind: platform.PointerDown, X: 10, Y: 20, Clicks: 1, Pointer: platform.PointerPen, Pressure: 0.25, Time: 10.25, TiltX: -20, TiltY: 15, Twist: 90},
+		{Kind: platform.PointerMove, X: 12, Y: 22, Pointer: platform.PointerPen, Pressure: 0.5, Time: 10.50, TiltX: -30, TiltY: 20, Twist: 180},
+		{Kind: platform.PointerMove, X: 14, Y: 24, Pointer: platform.PointerPen, Pressure: 0.75, Time: 10.75, TiltX: -40, TiltY: 25, Twist: 270},
+		{Kind: platform.PointerUp, X: 14, Y: 24, Pointer: platform.PointerPen, Time: 11.00, TiltX: -40, TiltY: 25, Twist: 270},
+	}
+	onMain(func() {
+		for _, ev := range input {
+			surface.Send(ev)
+		}
+	})
+	want := []ui.PointerEvent{
+		{Kind: ui.PointerPress, X: 10, Y: 20, Window: ui.Point{X: 10, Y: 20}, Clicks: 1, Pointer: ui.PointerPen, Pressure: 0.25, Time: 10.25, TiltX: -20, TiltY: 15, Twist: 90},
+		{Kind: ui.PointerMove, X: 12, Y: 22, Window: ui.Point{X: 12, Y: 22}, Pointer: ui.PointerPen, Pressure: 0.5, Time: 10.50, TiltX: -30, TiltY: 20, Twist: 180},
+		{Kind: ui.PointerMove, X: 14, Y: 24, Window: ui.Point{X: 14, Y: 24}, Pointer: ui.PointerPen, Pressure: 0.75, Time: 10.75, TiltX: -40, TiltY: 25, Twist: 270},
+		{Kind: ui.PointerRelease, X: 14, Y: 24, Window: ui.Point{X: 14, Y: 24}, Clicks: 1, Pointer: ui.PointerPen, Time: 11.00, TiltX: -40, TiltY: 25, Twist: 270},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("pointer samples:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestContentPointerSampleCancel(t *testing.T) {
+	for _, ending := range []platform.SurfaceEvent{
+		{Kind: platform.PointerCancel},
+		{Kind: platform.SurfaceBlur},
+		{Kind: platform.PointerUp, Canceled: true, Pointer: platform.PointerPen, Time: 12.5, TiltX: 30, TiltY: -15, Twist: 270},
+	} {
+		t.Run(fmt.Sprint(ending.Kind), func(t *testing.T) {
+			var got []ui.PointerEvent
+			_, _, surface := contentWindow(t, func() {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).OnPointer(func(ev ui.PointerEvent) {
+					got = append(got, ev)
+				})
+			})
+			onMain(func() {
+				surface.Send(platform.SurfaceEvent{Kind: platform.PointerDown, Clicks: 1, Pointer: platform.PointerPen,
+					Pressure: 0.75, Time: 10.25, TiltX: -20, TiltY: 15, Twist: 90})
+				surface.Send(ending)
+				surface.Send(platform.SurfaceEvent{Kind: platform.PointerDown, Clicks: 1})
+				surface.Send(platform.SurfaceEvent{Kind: platform.PointerUp})
+			})
+			if len(got) != 4 {
+				t.Fatalf("got %d pointer events, want press, cancel, mouse press, mouse release: %+v", len(got), got)
+			}
+			if ev := got[1]; ev.Kind != ui.PointerCancel || ev.Pointer != ui.PointerPen || ev.Pressure != 0 ||
+				ev.Time != 0 || ev.TiltX != 0 || ev.TiltY != 0 || ev.Twist != 0 {
+				t.Errorf("cancel retained a stale pen sample: %+v", ev)
+			}
+			if ev := got[2]; ev.Pointer != ui.PointerMouse || ev.Pressure != 0.5 || ev.Time != 0 || ev.TiltX != 0 || ev.TiltY != 0 || ev.Twist != 0 {
+				t.Errorf("mouse press retained a stale pen sample: %+v", ev)
+			}
+		})
+	}
+}
+
 // Update changes what the view shows, in one frame; Invalidate with
 // nothing changed asks for a frame that draws nothing new.
 func TestContentInvalidateAndUpdate(t *testing.T) {
@@ -321,11 +385,16 @@ func testContentTitleBar(t *testing.T, style TitleBarStyle) {
 
 // TestContentFileDrop checks that files dropped on native UI go to the
 // element that takes them, and the others to OnFileDrop, when it has
-// listeners.
+// listeners, while passive OnFileDragHover observes without accepting.
 func TestContentFileDrop(t *testing.T) {
 	var zone []string
+	var hovered bool
 	view := func() {
-		ui.Box().Style(style.Width(100), style.Height(50)).OnFileDrop(func(files []string) { zone = files })
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).
+			OnFileDragHover(func(over bool) { hovered = over }).
+			Children(func() {
+				ui.Box().Style(style.Width(100), style.Height(50)).OnFileDrop(func(files []string) { zone = files })
+			})
 	}
 	w, _, s := contentWindow(t, view)
 	send := func(ev platform.SurfaceEvent) (taken bool) {
@@ -337,6 +406,9 @@ func TestContentFileDrop(t *testing.T) {
 	}
 	if send(platform.SurfaceEvent{Kind: platform.FileDragOver, X: 200, Y: 150}) {
 		t.Error("a window without OnFileDrop listeners took files outside of its drop zone")
+	}
+	if !hovered {
+		t.Error("the passive observer missed the drag outside the drop zone")
 	}
 	if !send(platform.SurfaceEvent{Kind: platform.FileDragOver, X: 20, Y: 20}) {
 		t.Error("the drop zone did not take files")
@@ -350,8 +422,77 @@ func TestContentFileDrop(t *testing.T) {
 		events[0].Paths[0] != "/a" || events[0].X != 200 || events[0].Y != 150 || zone != nil {
 		t.Errorf("dropped outside of the zone: events %+v, zone %q", events, zone)
 	}
+	if hovered {
+		t.Error("the passive observer stayed hovered after the drop")
+	}
 	if !send(platform.SurfaceEvent{Kind: platform.FileDrop, X: 20, Y: 20, Files: []string{"/b"}}) || len(events) != 1 || len(zone) != 1 || zone[0] != "/b" {
 		t.Errorf("dropped on the zone: events %d, zone %q", len(events), zone)
+	}
+}
+
+// TestContentFileDragHoverRevealsFileDrop exercises the desktop DataDragOver
+// and DataDrop fallback to FileDragOver and FileDrop in WindowHandler so a
+// drawer opened by OnFileDragHover stays open long enough for its OnFileDrop
+// child to receive the files.
+func TestContentFileDragHoverRevealsFileDrop(t *testing.T) {
+	open := ui.NewSignal(false)
+	var dropped []string
+	view := func() {
+		ui.Column().
+			Style(style.Height(160), style.Dynamic(func() style.Attr {
+				if open.Get() {
+					return style.Width(160)
+				}
+				return style.Width(12)
+			})).
+			OnFileDragHover(open.Set).
+			Children(func() {
+				ui.Show(open, func() {
+					ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).
+						OnFileDrop(func(files []string) { dropped = append(dropped, files...) })
+				})
+			})
+	}
+	_, _, s := contentWindow(t, view)
+	send := func(ev platform.SurfaceEvent) (taken bool) {
+		onMain(func() {
+			taken = s.Send(ev)
+			s.Frame()
+		})
+		return taken
+	}
+	over := &platform.DataDragEvent{
+		HasFiles: true,
+		Offer:    transfer.Offer{Formats: []transfer.Format{transfer.URIList}, Operations: transfer.Copy},
+	}
+	if send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: 6, Y: 60, Drag: over}) {
+		t.Fatal("collapsed passive observer accepted the file drag")
+	}
+	if !over.TrackHover || over.Operation != transfer.None || len(over.Formats) != 0 {
+		t.Fatalf("collapsed drag: track=%v op=%v formats=%v", over.TrackHover, over.Operation, over.Formats)
+	}
+	if !onMainValue(open.Peek) {
+		t.Fatal("passive hover did not open the drawer")
+	}
+	over2 := &platform.DataDragEvent{
+		HasFiles: true,
+		Offer:    transfer.Offer{Formats: []transfer.Format{transfer.URIList}, Operations: transfer.Copy},
+	}
+	if !send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: 80, Y: 60, Drag: over2}) || over2.Operation != transfer.Copy {
+		t.Fatalf("revealed drop zone did not accept files: op=%v", over2.Operation)
+	}
+	drop := &platform.DataDragEvent{
+		HasFiles: true,
+		Offer:    transfer.Offer{Formats: []transfer.Format{transfer.URIList}, Operations: transfer.Copy},
+	}
+	if !send(platform.SurfaceEvent{Kind: platform.DataDrop, X: 80, Y: 60, Drag: drop, Files: []string{"/tmp/example.txt"}}) {
+		t.Fatal("DataDrop fallback did not deliver files to the revealed OnFileDrop target")
+	}
+	if len(dropped) != 1 || dropped[0] != "/tmp/example.txt" {
+		t.Fatalf("dropped files %q, want [/tmp/example.txt]", dropped)
+	}
+	if onMainValue(open.Peek) {
+		t.Fatal("drawer stayed open after file delivery")
 	}
 }
 
@@ -587,7 +728,8 @@ func TestContentFollowsPreferences(t *testing.T) {
 	})
 	t.Cleanup(func() { onMain(func() { fb.SetPreferences(platform.Preferences{}) }) })
 	onMain(func() {
-		fb.SetPreferences(platform.Preferences{Accent: platform.Color{R: 255, G: 128, A: 255}, ReduceMotion: true, TextScale: 1.25,
+		fb.SetPreferences(platform.Preferences{Accent: platform.Color{R: 255, G: 128, A: 255}, ReduceMotion: true,
+			AlwaysShowScrollbars: true, TextScale: 1.25,
 			Pointer: platform.PointerCoarse, NoHover: true})
 	})
 	w.Update(func() { box.Repaint() })
@@ -595,7 +737,7 @@ func TestContentFollowsPreferences(t *testing.T) {
 	if !reduce {
 		t.Error("the content does not see less motion asked for")
 	}
-	if prefs.TextScale != 1.25 || accent != style.RGB(255, 128, 0) ||
+	if !prefs.AlwaysShowScrollbars || prefs.TextScale != 1.25 || accent != style.RGB(255, 128, 0) ||
 		prefs.Pointer != ui.PointerCoarse || prefs.AnyPointer != ui.PointerFine || prefs.Hover() || !prefs.AnyHover() {
 		t.Errorf("the content sees %+v, accent %v", prefs, accent)
 	}
@@ -677,5 +819,51 @@ func TestContentMenuRightToLeft(t *testing.T) {
 	}
 	if want := []string{"Left to right false", "Right to left true"}; !slices.Equal(got, want) {
 		t.Errorf("the menus shown are %q, want %q", got, want)
+	}
+}
+
+// TestCurrentWindow checks that CurrentWindow finds the window of the
+// native UI that runs, in its view and its handlers, whichever window is
+// focused, a flyout's own, and nil outside native UI and off the main
+// thread (#3632).
+func TestCurrentWindow(t *testing.T) {
+	type seen struct{ view, click *Window }
+	press := func(s *fake.Surface) {
+		onMain(func() {
+			s.Send(platform.SurfaceEvent{Kind: platform.PointerDown, X: 50, Y: 30})
+			s.Send(platform.SurfaceEvent{Kind: platform.PointerUp, X: 50, Y: 30})
+			s.Frame()
+		})
+	}
+	view := func(got *seen) func() {
+		return func() {
+			got.view = CurrentWindow()
+			ui.Button("Press").Style(style.Position(style.Absolute), style.Left(10), style.Top(10), style.Width(100), style.Height(40)).
+				OnClick(func() { got.click = CurrentWindow() })
+		}
+	}
+	var a, b seen
+	wa, _, sa := contentWindow(t, view(&a))
+	wb, _, sb := contentWindow(t, view(&b))
+	wb.Focus()
+	press(sa)
+	press(sb)
+	if a.view != wa || a.click != wa || b.view != wb || b.click != wb {
+		t.Errorf("window a saw %p, %p, want %p; window b saw %p, %p, want %p", a.view, a.click, wa, b.view, b.click, wb)
+	}
+
+	var f seen
+	fl, fw := testFlyout(t, FlyoutOptions{Parent: wa, Width: 150, Height: 100, Content: ui.View(view(&f))})
+	onMain(func() {})
+	frame(fw.FakeSurface())
+	press(fw.FakeSurface())
+	if f.view != fl || f.click != fl {
+		t.Errorf("the flyout saw %p, %p, want %p", f.view, f.click, fl)
+	}
+
+	var outside *Window
+	onMain(func() { outside = CurrentWindow() })
+	if outside != nil || CurrentWindow() != nil {
+		t.Errorf("outside native UI: %p on the main thread, %p off it", outside, CurrentWindow())
 	}
 }

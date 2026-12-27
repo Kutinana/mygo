@@ -3,9 +3,12 @@
 package web
 
 import (
+	"bytes"
+	"image"
 	"log"
 	"math"
 	"strconv"
+	"strings"
 	"syscall/js"
 	"unicode/utf8"
 
@@ -29,6 +32,18 @@ type surface struct {
 	ctx2d         js.Value
 	image         js.Value // ImageData of the frames drawn in memory
 	rgba          []byte
+	// dmgImages caches scratch ImageDatas by size, so PresentDamage
+	// doesn't allocate one per rect: damage rectangles often repeat
+	// (a button, a line of text), differing by a pixel as glyphs change.
+	dmgImages [8]dmgImage
+	dmgImageN int
+	// full asks the next PresentDamage for the whole frame: the 2D
+	// canvas lost what it showed, as when the browser evicts a tab's
+	// canvas in the background (contextlost) or restores the page.
+	full bool
+	// shownW and shownH are the size of the frame the 2D canvas shows: a
+	// frame of another size, the canvas resized and cleared, shows whole.
+	shownW, shownH int
 
 	// width and height are the canvas's size in DIPs, CSS pixels, and
 	// scale the device pixels of one.
@@ -41,7 +56,11 @@ type surface struct {
 	observer             js.Value
 	closed               bool
 	composing            bool
-	text                 platform.TextInputState
+	// ending tells that the textarea loses the focus a moment to end the
+	// browser's composition (endComposition): its events are not the
+	// content's.
+	ending bool
+	text   platform.TextInputState
 	// copied tells that a key copying went to the content, which the copy
 	// event that follows does not repeat.
 	copied bool
@@ -51,6 +70,10 @@ type surface struct {
 
 	// capture gives the content every key pressed first (CaptureKeys).
 	capture bool
+	// captured tells that the key that went down last did while capture was
+	// on: a shortcut recorder stops capturing at the press it records, whose
+	// repeats are not the browser's either.
+	captured bool
 
 	// downX and downY place the last press, where a context menu opens.
 	downX, downY float64
@@ -147,6 +170,21 @@ func (s *surface) listen() {
 			s.RequestFrame()
 		}
 	})
+	if s.gl == nil {
+		// A 2D canvas the browser took the memory of (Chrome does, of
+		// background tabs) comes back blank: the next frame paints it all.
+		// So does a page back from the back/forward cache.
+		renew := func() {
+			s.full = true
+			s.send(platform.SurfaceEvent{Kind: platform.SurfaceRenew})
+		}
+		s.on(c, "contextrestored", true, func(js.Value) { renew() })
+		s.on(js.Global(), "pageshow", true, func(e js.Value) {
+			if e.Get("persisted").Truthy() {
+				renew()
+			}
+		})
+	}
 	if s.gl != nil {
 		s.on(c, "webglcontextlost", false, func(e js.Value) { e.Call("preventDefault") })
 		s.on(c, "webglcontextrestored", true, func(js.Value) {
@@ -167,14 +205,20 @@ func (s *surface) listen() {
 		if !primary(e) {
 			return
 		}
+		if samples := coalescedPointerEvents(e); samples.Truthy() {
+			for i := range samples.Length() {
+				s.sendPointerSample(platform.PointerMove, samples.Index(i))
+			}
+		} else {
+			s.sendPointerSample(platform.PointerMove, e)
+		}
 		x, y := s.point(e)
-		pointer, pressure := device(e)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: y, Mods: s.mods(e), Pointer: pointer, Pressure: pressure})
 		// A button pressed or released while another is held comes as a
 		// move, which pointerdown and pointerup leave out; the desktop's
 		// windows hear each button.
 		if kind, b, ok := chord(e.Get("button").Int(), e.Get("buttons").Int()); ok {
-			ev := platform.SurfaceEvent{Kind: kind, X: x, Y: y, Button: b, Mods: s.mods(e), Pointer: pointer, Pressure: pressure}
+			ev := pointerSample(kind, e)
+			ev.X, ev.Y, ev.Button, ev.Mods = x, y, b, s.mods(e)
 			if kind == platform.PointerDown {
 				s.downX, s.downY = x, y
 				ev.Clicks = s.clicks.Press(b, x, y, uint32(e.Get("timeStamp").Float()), platform.DefaultDoubleClick)
@@ -205,8 +249,9 @@ func (s *surface) listen() {
 		b := buttonOf(button)
 		s.downX, s.downY = x, y
 		clicks := s.clicks.Press(b, x, y, uint32(e.Get("timeStamp").Float()), platform.DefaultDoubleClick) // browsers tell no double-click settings
-		pointer, pressure := device(e)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: x, Y: y, Button: b, Clicks: clicks, Mods: s.mods(e), Pointer: pointer, Pressure: pressure})
+		ev := pointerSample(platform.PointerDown, e)
+		ev.X, ev.Y, ev.Button, ev.Clicks, ev.Mods = x, y, b, clicks, s.mods(e)
+		s.send(ev)
 	})
 	s.on(c, "pointerup", true, func(e js.Value) {
 		s.touch(e, platform.TouchUp)
@@ -218,8 +263,9 @@ func (s *surface) listen() {
 			return
 		}
 		x, y := s.point(e)
-		pointer, _ := device(e)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: x, Y: y, Button: buttonOf(button), Mods: s.mods(e), Pointer: pointer})
+		ev := pointerSample(platform.PointerUp, e)
+		ev.X, ev.Y, ev.Button, ev.Mods = x, y, buttonOf(button), s.mods(e)
+		s.send(ev)
 	})
 	// The browser took the pointer, as a touch it scrolls or zooms the
 	// page with, or one the system took: its buttons go up with no
@@ -230,14 +276,14 @@ func (s *surface) listen() {
 			return
 		}
 		x, y := s.point(e)
-		pointer, _ := device(e)
+		pointer, _, _ := device(e)
 		s.send(cancelEvent(pointer, x, y, s.mods(e)))
 	})
 	s.on(c, "pointerleave", true, func(e js.Value) {
 		if !primary(e) {
 			return
 		}
-		pointer, _ := device(e)
+		pointer, _, _ := device(e)
 		s.send(platform.SurfaceEvent{Kind: platform.PointerLeave, Pointer: pointer})
 	})
 	// iOS sends a tap's mouse events even though its pointerdown was
@@ -297,52 +343,35 @@ func (s *surface) listen() {
 		}
 		e.Call("preventDefault")
 		x, y := s.point(e)
-		list := e.Get("dataTransfer").Get("files")
-		names := make([]string, list.Length())
-		reads := make([]any, list.Length())
-		for i := range names {
-			f := list.Index(i)
-			names[i] = f.Get("name").String()
-			reads[i] = f.Call("arrayBuffer")
+		droppedFiles := jsFileList(e.Get("dataTransfer").Get("files"))
+		if len(droppedFiles) == 0 {
+			s.send(platform.SurfaceEvent{Kind: platform.FileDragLeave})
+			return
 		}
-		var done js.Func
-		done = js.FuncOf(func(_ js.Value, args []js.Value) any {
-			done.Release()
-			results := args[0]
-			s.w.b.sync(func() {
-				// Folders have no bytes to read: they are left out.
-				var kept []string
-				var data [][]byte
-				for i, name := range names {
-					r := results.Index(i)
-					if r.Get("status").String() != "fulfilled" {
-						continue
-					}
-					buf := js.Global().Get("Uint8Array").New(r.Get("value"))
-					b := make([]byte, buf.Length())
-					js.CopyBytesToGo(b, buf)
-					kept, data = append(kept, name), append(data, b)
-				}
-				if s.closed {
-					return
-				}
-				if len(kept) == 0 {
-					s.send(platform.SurfaceEvent{Kind: platform.FileDragLeave})
-					return
-				}
-				s.send(platform.SurfaceEvent{Kind: platform.FileDrop, X: x, Y: y, Files: drops.add(kept, data)})
-			})
-			return nil
+		readJSFiles(s.w.b, droppedFiles, func(kept, _ []string, data [][]byte, _ error) {
+			if s.closed {
+				return
+			}
+			if len(kept) == 0 {
+				s.send(platform.SurfaceEvent{Kind: platform.FileDragLeave})
+				return
+			}
+			s.send(platform.SurfaceEvent{Kind: platform.FileDrop, X: x, Y: y, Files: drops.add(kept, data)})
 		})
-		js.Global().Get("Promise").Call("allSettled", reads).Call("then", done)
 	})
 
 	s.on(in, "focus", true, func(js.Value) {
+		if s.ending {
+			return
+		}
 		s.w.focused = true
 		s.w.h.Focused()
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
 	})
 	s.on(in, "blur", true, func(js.Value) {
+		if s.ending {
+			return
+		}
 		s.w.focused = false
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 		s.w.h.Blurred()
@@ -367,11 +396,17 @@ func (s *surface) listen() {
 	})
 	s.on(in, "compositionstart", true, func(js.Value) { s.composing = true })
 	s.on(in, "compositionupdate", true, func(e js.Value) {
+		if s.ending {
+			return
+		}
 		t := e.Get("data").String()
 		s.send(platform.SurfaceEvent{Kind: platform.TextComposition, Text: t, Caret: utf8.RuneCountInString(t)})
 	})
 	s.on(in, "compositionend", true, func(e js.Value) {
 		s.composing = false
+		if s.ending {
+			return
+		}
 		s.send(platform.SurfaceEvent{Kind: platform.TextComposition})
 		if t := e.Get("data"); t.Type() == js.TypeString && t.String() != "" {
 			s.send(platform.SurfaceEvent{Kind: platform.TextInput, Text: t.String()})
@@ -380,33 +415,178 @@ func (s *surface) listen() {
 	})
 	s.on(in, "copy", false, func(e js.Value) { s.copy(e, "copy") })
 	s.on(in, "cut", false, func(e js.Value) { s.copy(e, "cut") })
-	s.on(in, "paste", false, func(e js.Value) {
-		e.Call("preventDefault")
-		data := e.Get("clipboardData")
-		if data.IsNull() || data.IsUndefined() {
-			return
-		}
-		// The text formats pasted: plain text, HTML, and those of apps.
-		var reps []transfer.Representation
-		types := data.Get("types")
+	s.on(in, "paste", false, func(e js.Value) { s.paste(e) })
+}
+
+// paste reads the browser's clipboardData into the backend's clipboard before
+// forwarding the paste command. Plain text and HTML are read synchronously;
+// pasted images and files are read asynchronously via File.arrayBuffer(),
+// exposed as transfer.PNG (for Clipboard.ReadImage / ReadFormat) and as
+// virtual /mygo-drop paths (for Clipboard.ReadFiles / os.ReadFile).
+func (s *surface) paste(e js.Value) {
+	e.Call("preventDefault")
+	data := e.Get("clipboardData")
+	if data.IsNull() || data.IsUndefined() {
+		return
+	}
+	// The text formats pasted: plain text, HTML, and those of apps.
+	var reps []transfer.Representation
+	if types := data.Get("types"); !types.IsNull() && !types.IsUndefined() {
 		for i := range types.Length() {
-			f := types.Index(i).String()
-			if f == "Files" {
+			f := jsString(types.Index(i))
+			if f == "" || f == "Files" {
 				continue
 			}
-			if v := data.Call("getData", f).String(); v != "" {
+			if v := jsString(data.Call("getData", f)); v != "" {
 				reps = append(reps, transfer.Bytes(transfer.Format(f), []byte(v)))
 			}
 		}
+	}
+	text := jsString(data.Call("getData", "text/plain"))
+	pastedFiles := clipboardFiles(data)
+	if len(pastedFiles) == 0 {
 		s.w.b.mu.Lock()
-		s.w.b.clip = data.Call("getData", "text/plain").String()
+		s.w.b.clip = text
 		s.w.b.clipData = transfer.Data{}
 		if len(reps) > 0 {
 			s.w.b.clipData = transfer.New(transfer.NewItem(reps...))
 		}
 		s.w.b.mu.Unlock()
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommand, Text: "paste"})
+		return
+	}
+	readJSFiles(s.w.b, pastedFiles, func(kept, mimes []string, blobs [][]byte, _ error) {
+		if s.closed {
+			return
+		}
+		// The first image is the clipboard's image, as PNG (ReadImage),
+		// and in its own format: the browser makes PNG of the others, as
+		// it decodes what it shows, which leaves Go's decoders out of
+		// every app.
+		img := -1
+		for i, blob := range blobs {
+			if len(blob) > 0 && (strings.HasPrefix(mimes[i], "image/") || isPNG(blob)) {
+				img = i
+				break
+			}
+		}
+		if img < 0 || isPNG(blobs[img]) {
+			var png []byte
+			if img >= 0 {
+				png = blobs[img]
+			}
+			s.pasted(text, reps, kept, mimes, blobs, img, png)
+			return
+		}
+		browserPNG(s.w.b, blobs[img], mimes[img], func(png []byte) {
+			if !s.closed {
+				s.pasted(text, reps, kept, mimes, blobs, img, png)
+			}
+		})
 	})
+}
+
+// pasted keeps what was pasted on the clipboard, then pastes: the image
+// img of blobs (-1 for none) as png, unless nil, and in its own format,
+// the text formats reps, and the files kept, as paths of /mygo-drop.
+func (s *surface) pasted(text string, reps []transfer.Representation, kept, mimes []string, blobs [][]byte, img int, png []byte) {
+	var items []transfer.Item
+	var primaryReps []transfer.Representation
+	if img >= 0 {
+		if len(png) > 0 {
+			primaryReps = append(primaryReps, transfer.Bytes(transfer.PNG, png))
+		}
+		if mime := mimes[img]; mime != "" && mime != string(transfer.PNG) && !strings.ContainsAny(mime, "\x00\r\n") {
+			primaryReps = append(primaryReps, transfer.Bytes(transfer.Format(mime), blobs[img]))
+		}
+	}
+	primaryReps = append(primaryReps, reps...)
+	if len(primaryReps) > 0 {
+		items = append(items, transfer.NewItem(primaryReps...))
+	}
+	if len(kept) > 0 {
+		paths := drops.add(kept, blobs)
+		if fd, err := transfer.FileData(paths...); err == nil {
+			items = append(items, fd.Items()...)
+		}
+	}
+	s.w.b.mu.Lock()
+	s.w.b.clip = text
+	s.w.b.clipData = transfer.Data{}
+	if len(items) > 0 {
+		s.w.b.clipData = transfer.New(items...)
+	}
+	s.w.b.mu.Unlock()
+	s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommand, Text: "paste"})
+}
+
+func clipboardFiles(data js.Value) []js.Value {
+	var out []js.Value
+	if items := data.Get("items"); !items.IsNull() && !items.IsUndefined() {
+		for i := range items.Length() {
+			item := items.Index(i)
+			if item.IsNull() || item.IsUndefined() || jsString(item.Get("kind")) != "file" {
+				continue
+			}
+			f := item.Call("getAsFile")
+			if !f.IsNull() && !f.IsUndefined() {
+				out = append(out, f)
+			}
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return jsFileList(data.Get("files"))
+}
+
+var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+func isPNG(b []byte) bool {
+	return bytes.HasPrefix(b, pngMagic)
+}
+
+// browserPNG has the browser decode raw, an image of type mime, and
+// encode it as PNG (createImageBitmap, OffscreenCanvas), and calls done
+// on the main goroutine with the PNG, nil where it could not.
+func browserPNG(b *Backend, raw []byte, mime string, done func([]byte)) {
+	g := js.Global()
+	if g.Get("createImageBitmap").Type() != js.TypeFunction || g.Get("OffscreenCanvas").Type() != js.TypeFunction {
+		done(nil)
+		return
+	}
+	u8 := g.Get("Uint8Array").New(len(raw))
+	js.CopyBytesToJS(u8, raw)
+	blob := g.Get("Blob").New([]any{u8}, map[string]any{"type": mime})
+	var draw, read, got, fail js.Func
+	release := func() {
+		draw.Release()
+		read.Release()
+		got.Release()
+		fail.Release()
+	}
+	draw = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		bmp := args[0]
+		c := g.Get("OffscreenCanvas").New(bmp.Get("width"), bmp.Get("height"))
+		c.Call("getContext", "2d").Call("drawImage", bmp, 0, 0)
+		bmp.Call("close")
+		return c.Call("convertToBlob", map[string]any{"type": "image/png"})
+	})
+	read = js.FuncOf(func(_ js.Value, args []js.Value) any { return args[0].Call("arrayBuffer") })
+	got = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		buf := g.Get("Uint8Array").New(args[0])
+		png := make([]byte, buf.Length())
+		js.CopyBytesToGo(png, buf)
+		release()
+		b.sync(func() { done(png) })
+		return nil
+	})
+	fail = js.FuncOf(func(js.Value, []js.Value) any {
+		release()
+		b.sync(func() { done(nil) })
+		return nil
+	})
+	g.Call("createImageBitmap", blob).Call("then", draw).Call("then", read).Call("then", got).Call("catch", fail)
 }
 
 // lineHeight is how many DIPs a line of a wheel scrolls.
@@ -498,6 +678,48 @@ func primary(e js.Value) bool {
 	return p.Type() != js.TypeBoolean || p.Bool()
 }
 
+// coalescedPointerEvents returns the moves the browser merged into a
+// pointermove since the last frame, oldest first, its own the last, or
+// undefined where the browser tells none.
+func coalescedPointerEvents(e js.Value) js.Value {
+	if e.Get("getCoalescedEvents").Type() != js.TypeFunction {
+		return js.Undefined()
+	}
+	samples := e.Call("getCoalescedEvents")
+	if samples.Type() != js.TypeObject || samples.Length() == 0 {
+		return js.Undefined()
+	}
+	return samples
+}
+
+// sendPointerSample sends the pointer event e as one of kind.
+func (s *surface) sendPointerSample(kind platform.SurfaceEventKind, e js.Value) {
+	x, y := s.point(e)
+	ev := pointerSample(kind, e)
+	ev.X, ev.Y, ev.Mods = x, y, s.mods(e)
+	s.send(ev)
+}
+
+// pointerSample returns an event of kind with the device, pressure, time
+// and pen angles of the pointer event e.
+func pointerSample(kind platform.SurfaceEventKind, e js.Value) platform.SurfaceEvent {
+	pointer, pressure, pressureKnown := device(e)
+	time, tiltX, tiltY, twist := 0.0, 0, 0, 0
+	if v := e.Get("timeStamp"); v.Type() == js.TypeNumber {
+		time = v.Float()
+	}
+	if v := e.Get("tiltX"); v.Type() == js.TypeNumber {
+		tiltX = v.Int()
+	}
+	if v := e.Get("tiltY"); v.Type() == js.TypeNumber {
+		tiltY = v.Int()
+	}
+	if v := e.Get("twist"); v.Type() == js.TypeNumber {
+		twist = v.Int()
+	}
+	return platform.SurfaceEvent{Kind: kind, Pointer: pointer, Pressure: pressure, PressureKnown: pressureKnown, Time: time, TiltX: tiltX, TiltY: tiltY, Twist: twist}
+}
+
 // touch sends a finger's pointer event as a touch of kind, by its
 // pointerId, with the size of its contact, for the views that follow each
 // finger (platform.TouchDown): the primary finger is the pointer as well.
@@ -506,9 +728,14 @@ func (s *surface) touch(e js.Value, kind platform.SurfaceEventKind) {
 		return
 	}
 	x, y := s.point(e)
-	_, pressure := device(e)
+	_, pressure, pressureKnown := device(e)
 	w, h := contact(e)
-	s.send(platform.SurfaceEvent{Kind: kind, ID: uint64(e.Get("pointerId").Int()), X: x, Y: y, Mods: s.mods(e), Pressure: pressure, Width: w, Height: h})
+	time := 0.0
+	if v := e.Get("timeStamp"); v.Type() == js.TypeNumber {
+		time = v.Float()
+	}
+	s.send(platform.SurfaceEvent{Kind: kind, ID: uint64(e.Get("pointerId").Int()), X: x, Y: y, Mods: s.mods(e), Pressure: pressure,
+		PressureKnown: pressureKnown, Width: w, Height: h, Time: time})
 }
 
 // cancelEvent returns the event of a pointer the browser took (pointercancel)
@@ -538,7 +765,7 @@ func contact(e js.Value) (w, h float64) {
 
 // device returns the device of a pointer event (pointerType) and its
 // pressure, which browsers give a mouse too: 0.5 while a button is down.
-func device(e js.Value) (platform.PointerKind, float64) {
+func device(e js.Value) (platform.PointerKind, float64, bool) {
 	k := platform.PointerMouse
 	if t := e.Get("pointerType"); t.Type() == js.TypeString {
 		switch t.String() {
@@ -549,9 +776,9 @@ func device(e js.Value) (platform.PointerKind, float64) {
 		}
 	}
 	if p := e.Get("pressure"); p.Type() == js.TypeNumber {
-		return k, p.Float()
+		return k, p.Float(), k == platform.PointerPen
 	}
-	return k, 0
+	return k, 0, false
 }
 
 // chord returns the press or release of button, a DOM pointermove's, with
@@ -609,7 +836,9 @@ func (s *surface) mods(e js.Value) platform.Modifiers {
 func (s *surface) key(e js.Value, down bool) {
 	if down {
 		s.copied = false
+		s.captured = s.capture || s.captured && e.Get("repeat").Bool()
 	}
+	captured := s.captured
 	name, code := e.Get("key").String(), e.Get("code").String()
 	mods := s.mods(e)
 	if e.Get("isComposing").Bool() || e.Get("keyCode").Int() == 229 {
@@ -642,7 +871,7 @@ func (s *surface) key(e js.Value, down bool) {
 	}
 	k, physical, keyCode := keyOf(name, code), codeKey(code), platform.KeyCodeForDOM(code)
 	primary := mods&platform.ModCtrl != 0
-	if down && primary && mods&(platform.ModAlt|platform.ModShift) == 0 && !s.capture {
+	if down && primary && mods&(platform.ModAlt|platform.ModShift) == 0 && !captured {
 		switch k {
 		case platform.KeyV:
 			// The paste event brings the clipboard's text.
@@ -655,6 +884,11 @@ func (s *surface) key(e js.Value, down bool) {
 			return
 		}
 	}
+	if down && mods == platform.ModShift && k == platform.KeyInsert && !captured {
+		// Shift+Insert pastes, as Ctrl+V: the paste event brings the
+		// clipboard's text, which the content could not read itself.
+		return
+	}
 	kind := platform.KeyReleased
 	if down {
 		kind = platform.KeyPressed
@@ -664,7 +898,7 @@ func (s *surface) key(e js.Value, down bool) {
 		return
 	}
 	switch {
-	case s.capture:
+	case captured || s.capture:
 		// What the browser keeps for itself (Cmd+W, Cmd+T, Ctrl+Tab)
 		// it does anyway.
 		e.Call("preventDefault")
@@ -812,27 +1046,85 @@ func (s *surface) PresentPixels(pix []byte, stride, width, height int) {
 	if s.ctx2d.IsUndefined() || s.ctx2d.IsNull() || width <= 0 || height <= 0 {
 		return
 	}
-	// ImageData holds straight RGBA; frames are premultiplied BGRA.
-	n := 4 * width * height
-	if cap(s.rgba) < n {
-		s.rgba = make([]byte, n)
-	}
-	rgba := s.rgba[:n]
-	for y := range height {
-		src, dst := pix[y*stride:][:4*width], rgba[4*width*y:][:4*width]
-		for x := 0; x < 4*width; x += 4 {
-			b, g, r, a := src[x], src[x+1], src[x+2], src[x+3]
-			if a != 0 && a != 255 {
-				r, g, b = unpremul(r, a), unpremul(g, a), unpremul(b, a)
-			}
-			dst[x], dst[x+1], dst[x+2], dst[x+3] = r, g, b, a
-		}
-	}
+	s.full, s.shownW, s.shownH = false, width, height
+	rgba := s.straight(pix, stride, image.Rect(0, 0, width, height))
 	if s.image.IsUndefined() || s.image.Get("width").Int() != width || s.image.Get("height").Int() != height {
 		s.image = s.ctx2d.Call("createImageData", width, height)
 	}
 	js.CopyBytesToJS(s.image.Get("data"), rgba)
 	s.ctx2d.Call("putImageData", s.image, 0, 0)
+}
+
+// straight returns the pixels of r of a premultiplied BGRA frame as
+// straight RGBA, which ImageData holds, in s.rgba.
+func (s *surface) straight(pix []byte, stride int, r image.Rectangle) []byte {
+	n := 4 * r.Dx() * r.Dy()
+	if cap(s.rgba) < n {
+		s.rgba = make([]byte, n)
+	}
+	toStraightRGBA(s.rgba[:n], pix, stride, r)
+	return s.rgba[:n]
+}
+
+// toStraightRGBA writes the pixels of r of a premultiplied BGRA frame to
+// dst, rows of r's width, as straight RGBA.
+func toStraightRGBA(dst, pix []byte, stride int, r image.Rectangle) {
+	w := 4 * r.Dx()
+	for y := 0; y < r.Dy(); y++ {
+		src, out := pix[(r.Min.Y+y)*stride+4*r.Min.X:][:w], dst[w*y:][:w]
+		for x := 0; x < w; x += 4 {
+			b, g, rr, a := src[x], src[x+1], src[x+2], src[x+3]
+			if a != 0 && a != 255 {
+				rr, g, b = unpremul(rr, a), unpremul(g, a), unpremul(b, a)
+			}
+			out[x], out[x+1], out[x+2], out[x+3] = rr, g, b, a
+		}
+	}
+}
+
+func (s *surface) PresentDamage(pix []byte, stride, width, height int, damage []image.Rectangle) {
+	if s.gl != nil || s.full || width != s.shownW || height != s.shownH {
+		s.PresentPixels(pix, stride, width, height)
+		return
+	}
+	if s.ctx2d.IsUndefined() || s.ctx2d.IsNull() || width <= 0 || height <= 0 {
+		return
+	}
+	frame := image.Rect(0, 0, width, height)
+	for _, d := range damage {
+		d = d.Intersect(frame)
+		if d.Empty() {
+			continue
+		}
+		rgba := s.straight(pix, stride, d)
+		img := s.dmgScratch(d.Dx(), d.Dy())
+		js.CopyBytesToJS(img.Get("data"), rgba)
+		s.ctx2d.Call("putImageData", img, d.Min.X, d.Min.Y)
+	}
+}
+
+// dmgImage is a scratch ImageData of one size, reused across frames.
+type dmgImage struct {
+	w, h int
+	img  js.Value
+}
+
+// dmgScratch returns a scratch ImageData of dw×dh, reusing a cached one
+// when a rectangle of that size was uploaded before.
+func (s *surface) dmgScratch(dw, dh int) js.Value {
+	for i := 0; i < s.dmgImageN; i++ {
+		if d := &s.dmgImages[i]; d.w == dw && d.h == dh {
+			return d.img
+		}
+	}
+	img := s.ctx2d.Call("createImageData", dw, dh)
+	if s.dmgImageN < len(s.dmgImages) {
+		s.dmgImages[s.dmgImageN] = dmgImage{dw, dh, img}
+		s.dmgImageN++
+	} else {
+		s.dmgImages[0] = dmgImage{dw, dh, img}
+	}
+	return img
 }
 
 func unpremul(c, a byte) byte { return byte(min(255, (int(c)*255+int(a)/2)/int(a))) }
@@ -870,6 +1162,9 @@ func (s *surface) SetCursor(c platform.Cursor) {
 // the focused textarea changes, in the layout of the input's keyboard.
 // Keys of a hardware keyboard come either way.
 func (s *surface) SetTextInput(t platform.TextInputState) {
+	if s.leftComposition(t) {
+		s.endComposition()
+	}
 	if mode := inputMode(t); mode != inputMode(s.text) {
 		s.input.Call("setAttribute", "inputmode", mode)
 	}
@@ -886,6 +1181,36 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 	st.Set("left", ftoa(t.Caret.X)+"px")
 	st.Set("top", ftoa(t.Caret.Y)+"px")
 	st.Set("height", ftoa(max(t.Caret.H, 1))+"px")
+}
+
+// leftComposition reports whether the content ended what the browser
+// composes as t follows the input it was composed in: the focus left that
+// input, which committed it or gave it up.
+func (s *surface) leftComposition(t platform.TextInputState) bool {
+	if !s.composing || t.Active && t.Client == s.text.Client {
+		return false
+	}
+	if c := s.text.Client; c != nil {
+		_, marked := c.MarkedRange()
+		return !marked
+	}
+	return true
+}
+
+// endComposition ends the browser's composition, which it ends only as
+// the textarea loses the focus: else the input method goes on composing
+// the word the content committed, which the next input would get again.
+// What the browser sends meanwhile is the content's already.
+func (s *surface) endComposition() {
+	if !js.Global().Get("document").Get("activeElement").Equal(s.input) {
+		return
+	}
+	s.ending = true
+	s.input.Call("blur")
+	s.focus()
+	s.ending = false
+	s.composing = false
+	s.input.Set("value", "")
 }
 
 // inputMode returns the textarea's inputmode for t: none while nothing
@@ -908,6 +1233,7 @@ func inputMode(t platform.TextInputState) string {
 	case platform.KeyboardSearch:
 		return "search"
 	}
+	// Both the default keyboard and KeyboardASCII use the text inputmode.
 	return "text"
 }
 

@@ -42,13 +42,23 @@ func (s scrollbar) Thumb() (start, length float32) {
 	content := max(s.Content, s.View)
 	length = room
 	if content > 0 {
-		length = max(room*s.View/content, min(s.Style.MinLength, room))
+		length = room * s.View / content
+		if r := s.Style.MaxLengthRatio; r > 0 && r < 1 {
+			length = min(length, room*r)
+		}
+		length = min(max(length, s.Style.MinLength), room)
 	}
 	start = pos + inset
 	if reach := content - s.View; reach > 0 {
 		start += (room - length) * max(0, min(s.Offset/reach, 1))
 	}
 	return start, length
+}
+
+// onThumb reports whether pos, along the bar, is on the thumb.
+func (s scrollbar) onThumb(pos float32) bool {
+	start, length := s.Thumb()
+	return pos >= start && pos <= start+length
 }
 
 // OffsetAt returns the offset that brings the thumb's start to start.

@@ -16,7 +16,7 @@ func TransformedScene() *scene.Scene {
 		s.Ops[i].Transform = m
 	}
 	if len(s.Glyphs) > 0 {
-		s.Glyphs[0].Transform = scene.Rotation(15)
+		s.SetGlyphTransform(&s.Glyphs[0], scene.Rotation(15))
 	}
 	return s
 }
@@ -38,7 +38,7 @@ func PerspectiveScene() *scene.Scene {
 		s.Ops[i].Transform = m
 	}
 	if len(s.Glyphs) > 0 {
-		s.Glyphs[0].Transform = scene.Matrix(1, 0, 0.3, 1, 0, 0)
+		s.SetGlyphTransform(&s.Glyphs[0], scene.Matrix(1, 0, 0.3, 1, 0, 0))
 	}
 	return s
 }
@@ -100,6 +100,25 @@ func TranslatedScenes() []*scene.Scene {
 		s.Clear = scene.Color{R: 100, G: 120, B: 160, A: 80}
 		for i := range s.Ops {
 			s.Ops[i].Transform = m
+		}
+		ss = append(ss, s)
+	}
+	return ss
+}
+
+// ScaledGlyphsScenes are the reference scene with its glyphs scaled
+// along the axes by a little, as an animation draws text from the mask
+// of a nearby size: shrunk by up to a tenth, or grown by less than half
+// a percent, which Direct3D samples by the area each pixel covers (#2713).
+func ScaledGlyphsScenes() []*scene.Scene {
+	var ss []*scene.Scene
+	for _, k := range [][2]float32{{0.96, 0.96}, {0.92, 0.99}, {1.004, 1.004}} {
+		s := Scene()
+		m := scene.Translation(3.25, 1.75).Mul(scene.Scaling(k[0], k[1]))
+		for i := range s.Ops {
+			if s.Ops[i].Kind == scene.OpGlyphs {
+				s.Ops[i].Transform = m
+			}
 		}
 		ss = append(ss, s)
 	}

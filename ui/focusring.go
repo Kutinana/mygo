@@ -17,10 +17,10 @@ type ringOpts struct {
 // ringOf returns the ring options of id, made on first use.
 func (e *engine) ringOf(id nodeID) *ringOpts {
 	x := e.x(id)
-	if x.ring == nil {
-		x.ring = &ringOpts{}
+	if x.more.ring == nil {
+		x.moreOf().ring = &ringOpts{}
 	}
-	return x.ring
+	return x.more.ring
 }
 
 // FocusRing sets whether MyGo rings the element while it has the
@@ -132,7 +132,8 @@ func (e *engine) dimsItself(id nodeID) bool {
 }
 
 // dimDisabled returns the style r, which id resolved disabled itself, at
-// half its opacity, with what is inside it: the theme's look of what is
+// the theme's share of its opacity (DisabledOpacity, half by default),
+// with what is inside it: the theme's look of what is
 // disabled. It is r when id's Disabled style sets an opacity of its own,
 // or its theme turns dimming off (DisableAutoDimming).
 func (e *engine) dimDisabled(id nodeID, r uint32) uint32 {
@@ -144,7 +145,7 @@ func (e *engine) dimDisabled(id nodeID, r uint32) uint32 {
 	if !ok {
 		o = 1
 	}
-	s.Opacity = style.Frac(o * 0.5)
+	s.Opacity = style.Frac(o * e.themeOf(id).disabledOpacity())
 	s.mark(sa.UOpacity)
 	return e.styles.intern(s)
 }
@@ -171,8 +172,8 @@ func (e *engine) ringWidth() float32 {
 // outside the edge it rings, in DIPs: negative for a ring inside it.
 func (e *engine) ringOutset(id nodeID) float32 {
 	off := e.theme.FocusRingOffset
-	if x := e.ext[id]; x != nil && x.ring != nil && x.ring.offsetSet {
-		off = x.ring.offset
+	if x := e.ext[id]; x != nil && x.more.ring != nil && x.more.ring.offsetSet {
+		off = x.more.ring.offset
 	}
 	return off + e.ringWidth()
 }
@@ -188,8 +189,8 @@ func (e *engine) ringReach(id nodeID) float32 {
 func (p *Painter) ringAround(id nodeID, r Rect, radii [4]float32) {
 	t := p.e.theme
 	c := t.Focus
-	if x := p.e.ext[id]; x != nil && x.ring != nil && x.ring.color.IsSet() {
-		c = x.ring.color
+	if x := p.e.ext[id]; x != nil && x.more.ring != nil && x.more.ring.color.IsSet() {
+		c = x.more.ring.color
 	}
 	w, d := p.e.ringWidth(), p.e.ringOutset(id)
 	o := Rect{r.X - d, r.Y - d, r.W + 2*d, r.H + 2*d}

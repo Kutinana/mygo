@@ -69,7 +69,7 @@ func isURLScheme(s string) bool {
 // handlesScheme reports whether URLs of scheme reach OnOpenURL.
 func handlesScheme(scheme string) bool {
 	scheme = strings.ToLower(scheme)
-	for _, s := range strings.Split(packageURLSchemes, ",") {
+	for s := range strings.SplitSeq(packageURLSchemes, ",") {
 		if s != "" && strings.EqualFold(s, scheme) {
 			return true
 		}
@@ -157,14 +157,12 @@ func fileArgs(args []string, wd string) []string {
 }
 
 // deliverArgs passes the URLs among args to OnOpenURL and the files to
-// OnOpenFile.
+// OnOpenFiles and OnOpenFile.
 func deliverArgs(args []string, wd string) {
 	for _, u := range urlArgs(args) {
 		fire1(&App.onOpenURL, u)
 	}
-	for _, f := range fileArgs(args, wd) {
-		fire1(&App.onOpenFile, f)
-	}
+	deliverOpenFiles(fileArgs(args, wd))
 }
 
 // RegisterURLScheme makes the app the handler of the URLs of scheme for the

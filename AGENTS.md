@@ -60,11 +60,12 @@ wire protocol, TypeScript generation, and the checklist for adding features.
 go build ./... && GOOS=linux go build ./... && GOOS=windows go build ./...  # all must pass
 go vet ./... && GOOS=linux go vet ./... && GOOS=windows go vet ./...
 go vet -tags mygo_noinspector ./...        # production builds, without the inspector of native UI
+go test -tags mygo_devbrowser -run DevBrowser .   # the browser tabs of mygo dev, in its builds alone
+go fix -slicesbackward=false -stditerators=false ./...  # modern Go idioms (and per GOOS, tags): CI fails on what go fix -diff prints
 GOOS=js GOARCH=wasm go vet $(GOOS=js GOARCH=wasm go list ./... | grep -v /cmd/mygo)  # browsers, all but the CLI
 GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$(xcrun --sdk iphoneos --find clang) -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64" go vet ./...  # iPhones (Xcode)
 GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC=$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android26-clang go vet ./...  # Android (the NDK)
 go test ./...                              # core (fake backend), tsgen, CLI, accelerator
-git ls-files -- '*.test' '*.test.exe'      # must be empty; CI rejects tracked Go test binaries
 go build -trimpath -tags mygo_noinspector -ldflags "-s -w -X github.com/egoist/mygo.production=1" -o /tmp/counter-native ./examples/counter-native  # an app's release size, as the benchmarks build it
 MYGO_E2E=1 go test ./internal/e2e          # real GUI tests (macOS desktop session)
 bun install && bun run test && bun run typecheck   # the workspace, from the root
@@ -89,10 +90,14 @@ go run ./examples/markdown-chat            # Markdown replies streaming in (ui/m
 go run ./examples/notes                    # the rich text editor (ui/richtext), in a notes app
 go run ./examples/terminal                 # a terminal (downloads libghostty-vt once)
 go run ./examples/loading                  # loading.dev's 29 indicators (plugins/loading)
+go run ./examples/lottie                   # a Lottie animation, played in native UI (plugins/lottie)
 go run ./examples/permissionflow           # the system's permissions, asked for and guided to (plugins/permissionflow)
 go run ./examples/render                   # a video of native UI, drawn on the GPU (plugins/render); -preview plays it in a window
 go run ./plugins/automation/cmd/mygo-automation skills   # the automation CLI's guide, for agents driving an app
+go run ./cmd/mygo skills                  # the guides for agents the CLI serves to apps (cmd/mygo/skills)
 go run ./examples/sf-symbols               # the system's SF Symbols on macOS (plugins/sfsymbols)
+go run ./examples/screencapture            # a display or a window, taken and shown (plugins/screencapture)
+MYGO_SCREENCAPTURE=1 go test -run TestDevice ./plugins/screencapture   # real captures: asks for Screen Recording on macOS, through the portals on Linux
 go run ./cmd/mygo native build -target host examples/rust-native  # build a package's Rust/Zig library for go run and go test (cargo)
 go run ./cmd/mygo native build ./pkg       # its libraries for every platform, into mygo-plugin.json, ready to publish
 go generate ./plugins/terminal             # build libghostty-vt for every platform (with Zig), write Ghostty's themes
@@ -103,7 +108,6 @@ go generate ./cmd/mygo                     # the Mandarin readings of slugs (cmd
 go generate ./internal/l10n                # MyGo's own strings: their functions, and the packages of translations in locales/
 go generate ./plugins/glass                # recompile the glass plugin's shaders (on macOS, on Windows, and on Linux to SPIR-V with glslangValidator)
 bun run --cwd website dev                  # the website, with docs/ at /docs (see website/README.md)
-bun run website:test && bun run website:typecheck && bun run website:build   # website worker tests, strict typecheck, and production build (or: bun run website:check)
 bun scripts/bench.ts run [--e2e]           # benchmarks and app sizes, medians of 6 runs (CI: bench.yml, /measures)
 go run ./benchmarks/run -out benchmarks/results.json  # MyGo, GPUI, GPUI Fast and egui on the same apps, for /benchmarks (opens windows, on a real Mac)
 go run ./internal/idlemem app...           # apps' memory once idle, with their webviews' processes
@@ -166,6 +170,12 @@ Windows GUI tests need Windows with the WebView2 Runtime (a GitHub Actions
   and `plugins/game/gamepad`, which reads controllers. The loading plugin
   is Go only too, loading.dev's indicators drawn with `ui.Painter` on
   ui's public API: keep them as loading-dev draws them in a browser.
+  The lottie plugin is Go only too, a subset of Lottie JSON (shape, solid,
+  null and precomposition layers) that it plays, drawn with `ui.Painter`
+  on ui's public API: keep `Load` refusing what it would draw wrong, its
+  frames matching lottie-ios's snapshots (`TestMatchesReferenceRenders`),
+  and measure what share of real files loads with `TestCorpus`
+  (`LOTTIE_CORPUS`).
   The sfsymbols plugin is Go only too: on macOS it rasterizes the system's
   SF Symbols through purego, and elsewhere it has none (`Image` says so).
   The automation plugin is Go only too, gated with the inspector
@@ -174,7 +184,8 @@ Windows GUI tests need Windows with the WebView2 Runtime (a GitHub Actions
   `surface.Automate`, which it sets. Its command line client for agents,
   `mygo-automation` (`plugins/automation/cmd/mygo-automation`, the code
   in `internal/automationcli`), uses the socket alone and Go's standard
-  library; keep its embedded `SKILL.md` true to its commands.
+  library; keep its embedded `SKILL.md` true to its commands, and its copy
+  that `mygo skills` serves (`cmd/mygo/skills/automation`) the same.
   The location, imagepicker, camera, videoplayer, biometrics, sensors and
   push plugins are for phones, with Swift and Kotlin beside the Go, which
   their `mygo-plugin.json`'s `mobile` names: they reach it with
@@ -194,6 +205,11 @@ Windows GUI tests need Windows with the WebView2 Runtime (a GitHub Actions
   when asked. Its tests check frames against the CPU renderer's and the
   files' tracks; Media Foundation and GStreamer run on temp-runner and in
   Docker.
+  The screencapture plugin is Go only too: ScreenCaptureKit through
+  purego on macOS, Windows.Graphics.Capture through COM on Windows, and
+  xdg-desktop-portal with PipeWire, loaded through purego, on Linux;
+  errors.ErrUnsupported elsewhere. Its unit tests never reach the screen;
+  `TestDevice` (`MYGO_SCREENCAPTURE=1`) does, and the system asks first.
 - The `dist/` of npm packages is not committed: run `bun run build` after
   `bun install` (CI and releases do). Commit `internal/bridge/bridge.js`
   whenever its sources change, and keep the generated clients of examples

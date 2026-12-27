@@ -88,6 +88,42 @@ func clickNotification(t *testing.T, n *Notification) {
 	onMain(func() { fb.ClickNotification(n.id) })
 }
 
+// A replaced notification's Close removes neither its replacement
+// nor its backend entry: showing a second notification with the
+// same ID replaces the first, and the first closing afterwards (or
+// a never-shown notification with that ID) must leave the shown one
+// and its clicks alone.
+func TestNotificationStaleClose(t *testing.T) {
+	first := showNotification(t, NotificationOptions{ID: "stale-close", Body: "first"})
+	second := showNotification(t, NotificationOptions{ID: "stale-close", Body: "second"})
+	clicked := 0
+	second.OnClick(func() { clicked++ })
+	// A never-shown notification with the shown ID closes nothing.
+	NewNotification(NotificationOptions{ID: "stale-close", Body: "ghost"}).Close()
+	first.Close()
+	if got := fb.Notification("stale-close"); got == nil || got.Body != "second" {
+		t.Fatalf("after the replaced notification closed, shown = %v, want the replacement", got)
+	}
+	clickNotification(t, second)
+	if clicked != 1 {
+		t.Errorf("replacement clicks after stale Close: %d", clicked)
+	}
+}
+
+// A notification of an earlier run, which outlives it, is closed by a
+// new notification with its ID: nothing of this run holds that ID.
+func TestNotificationCloseEarlierRun(t *testing.T) {
+	earlier := showNotification(t, NotificationOptions{ID: "earlier-run", Body: "earlier"})
+	// The run that showed it has ended.
+	notifications.Lock()
+	delete(notifications.byID, earlier.id)
+	notifications.Unlock()
+	NewNotification(NotificationOptions{ID: "earlier-run"}).Close()
+	if got := fb.Notification("earlier-run"); got != nil {
+		t.Fatalf("the earlier run's notification is still shown: %v", got)
+	}
+}
+
 // TestNotificationCloseOnClick: a click reaches the notification's
 // listeners, which may Close it, as macOS keeps it otherwise, and show
 // another, as answering a message does, which stays.
@@ -172,6 +208,31 @@ func TestNotificationOptionsReachTheBackend(t *testing.T) {
 	}
 	if got.Group != "chat:ada" {
 		t.Errorf("Group = %q, want chat:ada", got.Group)
+	}
+	if got.Level != platform.NotificationActive {
+		t.Errorf("Level = %v, want the default, active", got.Level)
+	}
+}
+
+// TestNotificationLevelReachesTheBackend checks that each level reaches
+// the backend as the platform's level of the same name.
+func TestNotificationLevelReachesTheBackend(t *testing.T) {
+	for _, tc := range []struct {
+		level NotificationLevel
+		want  platform.NotificationLevel
+	}{
+		{NotificationActive, platform.NotificationActive},
+		{NotificationPassive, platform.NotificationPassive},
+		{NotificationTimeSensitive, platform.NotificationTimeSensitive},
+	} {
+		n := showNotification(t, NotificationOptions{Title: "level", Level: tc.level})
+		got := fb.Notification(n.id)
+		if got == nil {
+			t.Fatalf("level %v: the notification did not reach the backend", tc.level)
+		}
+		if got.Level != tc.want {
+			t.Errorf("level %v reached the backend as %v, want %v", tc.level, got.Level, tc.want)
+		}
 	}
 }
 
@@ -281,5 +342,127 @@ func TestAppNotificationClick(t *testing.T) {
 	onMain(func() { fb.ClickNotification("chat:grace") })
 	if want := []string{"notification", "app chat:ada", "app chat:grace"}; !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestNotificationsInOrder: the fake backend lists notifications in the
+// order they were shown, one replaced by another of its ID last, as apptest
+// reports them.
+func TestNotificationsInOrder(t *testing.T) {
+	ClearNotifications()
+	t.Cleanup(ClearNotifications)
+	for _, id := range []string{"a", "b", "c", "a"} {
+		showNotification(t, NotificationOptions{ID: id})
+	}
+	var ids []string
+	for _, n := range fb.Notifications() {
+		ids = append(ids, n.ID)
+	}
+	if want := []string{"b", "c", "a"}; !slices.Equal(ids, want) {
+		t.Errorf("notifications %q, want %q", ids, want)
+	}
+}
+
+// TestNotificationAction: a tap of an action reaches the notification's
+// OnAction, then App.OnNotificationAction with the notification's ID, and
+// is no click. The notification is gone: its Close removes nothing, not a
+// notification shown since with its ID either.
+func TestNotificationAction(t *testing.T) {
+	var got []string
+	off := App.OnNotificationAction(func(id, action string) { got = append(got, "app "+id+" "+action) })
+	defer off()
+	offClick := App.OnNotificationClick(func(id string) { got = append(got, "app click "+id) })
+	defer offClick()
+	n := showNotification(t, NotificationOptions{ID: "mail/7", Title: "Ada", Actions: []NotificationAction{
+		{ID: "read", Title: "Mark as read"},
+		{ID: "open", Title: "Open", Foreground: true},
+	}})
+	n.OnAction(func(action string) { got = append(got, "notification "+action) })
+	n.OnClick(func() { got = append(got, "notification click") })
+	onMain(func() { fb.ClickNotificationAction("mail/7", "read") })
+	if want := []string{"notification read", "app mail/7 read"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if fb.Notification("mail/7") != nil {
+		t.Error("the notification stayed after its action")
+	}
+	notifications.Lock()
+	_, held := notifications.byID["mail/7"]
+	notifications.Unlock()
+	if held {
+		t.Error("the core still holds the notification after its action")
+	}
+
+	// A notification shown since with the ID stays when the old one closes.
+	again := showNotification(t, NotificationOptions{ID: "mail/7", Title: "Ada again"})
+	n.Close()
+	if got := fb.Notification("mail/7"); got == nil || got.Title != "Ada again" {
+		t.Errorf("after the acted-on notification closed, shown = %v, want the new one", got)
+	}
+	again.Close()
+
+	// One of an earlier run reaches App.OnNotificationAction alone.
+	got = nil
+	onMain(func() { fb.ClickNotificationAction("mail/earlier-run", "open") })
+	if want := []string{"app mail/earlier-run open"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestNotificationActionsShown: Show gives the backend the actions, in
+// their order, with their options.
+func TestNotificationActionsShown(t *testing.T) {
+	actions := []NotificationAction{
+		{ID: "read", Title: "Mark as read"},
+		{ID: "reply", Title: "Reply", Foreground: true},
+		{ID: "delete", Title: "Delete", Destructive: true},
+	}
+	showNotification(t, NotificationOptions{ID: "actions-shown", Actions: actions})
+	shown := fb.Notification("actions-shown")
+	if shown == nil {
+		t.Fatal("not shown")
+	}
+	want := []platform.NotificationAction{
+		{ID: "read", Title: "Mark as read"},
+		{ID: "reply", Title: "Reply", Foreground: true},
+		{ID: "delete", Title: "Delete", Destructive: true},
+	}
+	if !slices.Equal(shown.Actions, want) {
+		t.Errorf("shown actions %+v, want %+v", shown.Actions, want)
+	}
+	showNotification(t, NotificationOptions{ID: "no-actions"})
+	if a := fb.Notification("no-actions").Actions; a != nil {
+		t.Errorf("a notification without actions has %+v", a)
+	}
+}
+
+// TestNewNotificationActions: NewNotification copies the actions, leaves
+// out those without an ID or Title and those whose ID an earlier one has,
+// and keeps the first 3 of the rest.
+func TestNewNotificationActions(t *testing.T) {
+	actions := []NotificationAction{
+		{ID: "a", Title: "A"},
+		{ID: "", Title: "No ID"},
+		{ID: "no-title"},
+		{ID: "a", Title: "A again"},
+		{ID: "b", Title: "B", Foreground: true},
+		{ID: "c", Title: "C", Destructive: true},
+		{ID: "d", Title: "D"},
+	}
+	n := NewNotification(NotificationOptions{Actions: actions})
+	want := []NotificationAction{
+		{ID: "a", Title: "A"},
+		{ID: "b", Title: "B", Foreground: true},
+		{ID: "c", Title: "C", Destructive: true},
+	}
+	if !slices.Equal(n.opts.Actions, want) {
+		t.Errorf("actions %+v, want %+v", n.opts.Actions, want)
+	}
+	actions[0].Title = "changed"
+	if n.opts.Actions[0].Title != "A" {
+		t.Error("NewNotification did not copy the actions")
+	}
+	if n := NewNotification(NotificationOptions{}); n.opts.Actions != nil {
+		t.Errorf("no actions became %+v", n.opts.Actions)
 	}
 }

@@ -127,6 +127,14 @@ func (t *Tester) DragRegionAt(p Point) bool {
 	return t.e.event(platform.SurfaceEvent{Kind: platform.DragRegionAt, X: float64(p.X), Y: float64(p.Y)})
 }
 
+// SurfaceScrollsAt reports whether a vertical finger drag at p with motion
+// dy (> 0 down, < 0 up) is taken by scrollable or vertically draggable
+// content rather than an enclosing native sheet.
+func (t *Tester) SurfaceScrollsAt(p Point, dy float32) bool {
+	t.e.enableTouch()
+	return t.e.event(platform.SurfaceEvent{Kind: platform.SurfaceScrollsAt, X: float64(p.X), Y: float64(p.Y), DY: float64(dy)})
+}
+
 // DragFiles drags files from another app over p without dropping them,
 // as from Finder, and reports whether an element there takes them.
 func (t *Tester) DragFiles(p Point) bool {
@@ -147,8 +155,8 @@ func (t *Tester) DropFiles(p Point, paths ...string) bool {
 // DragData drags data of another app over p without dropping it, and
 // reports whether an element there takes it (OnDataDrop).
 func (t *Tester) DragData(p Point, data transfer.Data, ops transfer.Operation) bool {
-	d := &platform.DataDragEvent{Offer: transfer.Offer{Formats: data.Formats(), Operations: ops}, Data: data}
-	return t.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: float64(p.X), Y: float64(p.Y), Drag: d})
+	d := &platform.DataDragEvent{Offer: transfer.Offer{Formats: data.Formats(), Operations: ops, Suggested: suggestedOperation(t.e.mods)}, Data: data}
+	return t.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: float64(p.X), Y: float64(p.Y), Mods: platform.Modifiers(t.e.mods), Drag: d})
 }
 
 // DragDataOut drags the data DragData dragged over the window out of it.
@@ -157,9 +165,9 @@ func (t *Tester) DragDataOut() { t.send(platform.SurfaceEvent{Kind: platform.Dat
 // DropData drops data of another app at p, offering ops, and returns
 // the operation the element taking it chose, None when none took it.
 func (t *Tester) DropData(p Point, data transfer.Data, ops transfer.Operation) transfer.Operation {
-	d := &platform.DataDragEvent{Offer: transfer.Offer{Formats: data.Formats(), Operations: ops}, Data: data}
-	t.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: float64(p.X), Y: float64(p.Y), Drag: d})
-	if !t.send(platform.SurfaceEvent{Kind: platform.DataDrop, X: float64(p.X), Y: float64(p.Y), Drag: d}) {
+	d := &platform.DataDragEvent{Offer: transfer.Offer{Formats: data.Formats(), Operations: ops, Suggested: suggestedOperation(t.e.mods)}, Data: data}
+	t.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: float64(p.X), Y: float64(p.Y), Mods: platform.Modifiers(t.e.mods), Drag: d})
+	if !t.send(platform.SurfaceEvent{Kind: platform.DataDrop, X: float64(p.X), Y: float64(p.Y), Mods: platform.Modifiers(t.e.mods), Drag: d}) {
 		return transfer.None
 	}
 	return d.Operation

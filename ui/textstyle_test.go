@@ -406,9 +406,11 @@ func TestFixedLineHeight(t *testing.T) {
 		Column().Style(style.LineHeight(3), style.Align(style.Start)).Children(func() {
 			Text("a\nb").Label("small").Style(style.FontSize(10), style.FixedLineHeight(30))
 			Text("a\nb").Label("large").Style(style.FontSize(20), style.FixedLineHeight(30))
+			// Under the font's ascent and descent, as display titles set tight: still 30 a line.
+			Text("a\nb").Label("tight").Style(style.FontSize(32), style.FixedLineHeight(30))
 		})
-	}, 300, 200)
-	for _, s := range []string{"small", "large"} {
+	}, 300, 300)
+	for _, s := range []string{"small", "large", "tight"} {
 		r, _ := tt.Find(s)
 		if r.H < 59.5 || r.H > 60.5 {
 			t.Errorf("%s: two lines of 30 DIPs are %v high", s, r.H)
@@ -419,13 +421,20 @@ func TestFixedLineHeight(t *testing.T) {
 // Balance wraps a text in as many lines as it would take, of about the
 // same length: the last is not a word alone.
 func TestBalancedText(t *testing.T) {
-	const s = "Balanced headings wrap their words evenly over lines x"
+	const words = "Balanced headings wrap their words evenly over"
+	const s = words + " x"
+	// A column a pixel wider than the words but the last, which plain
+	// text then holds alone on its last line, in any font.
+	width := NewSignal[float32](1000)
 	tt := NewTester(func() {
-		Column().Style(style.Width(240), style.Align(style.Start)).Children(func() {
+		Column().Style(style.Width(func() float32 { return width.Get() }), style.Align(style.Start)).Children(func() {
+			Text(words).Label("words").Style(style.FontSize(20))
 			Text(s).Label("plain").Style(style.FontSize(20))
 			Text(s).Label("balanced").Style(style.FontSize(20), style.Balance(true))
 		})
-	}, 400, 400)
+	}, 1000, 400)
+	width.Set(float32(math.Ceil(float64(layoutOf(t, tt, "words").Width))) + 1)
+	tt.Frame()
 	pl, bl := layoutOf(t, tt, "plain").Lines, layoutOf(t, tt, "balanced").Lines
 	if len(pl) < 2 || len(bl) != len(pl) {
 		t.Fatalf("%d lines plain, %d balanced", len(pl), len(bl))
@@ -813,7 +822,8 @@ func TestMorphShadow(t *testing.T) {
 	value.Set("ba")
 	tt.Frame()
 	tt.Advance(20 * time.Millisecond)
-	gs := tt.scene().Glyphs
+	sc := tt.scene()
+	gs := sc.Glyphs
 	if len(gs) != 4 {
 		t.Fatalf("halfway from ab to ba, %d glyphs paint, want 2 and their shadows", len(gs))
 	}
@@ -822,7 +832,8 @@ func TestMorphShadow(t *testing.T) {
 		if sh.Color != sceneColor(red) || g.Color == sh.Color {
 			t.Fatalf("shadow %d in %v, its glyph in %v", i, sh.Color, g.Color)
 		}
-		if dx, dy := sh.X+sh.Transform.X-(g.X+g.Transform.X), sh.Y+sh.Transform.Y-(g.Y+g.Transform.Y); dx < 4 || dx > 6 || dy < 6 || dy > 8 {
+		shm, gm := sc.GlyphTransform(&sh), sc.GlyphTransform(&g)
+		if dx, dy := sh.X+shm.X-(g.X+gm.X), sh.Y+shm.Y-(g.Y+gm.Y); dx < 4 || dx > 6 || dy < 6 || dy > 8 {
 			t.Errorf("shadow %d is %v,%v from its glyph, want 5,7", i, dx, dy)
 		}
 	}

@@ -368,7 +368,7 @@ func TestListChoiceOfSeveralFollowsItsItems(t *testing.T) {
 	tt.Key(Shift, KeyDown)
 	sbChosen(t, set, "c", "d", "e", "f")
 	var shown []string
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Role == platform.RoleListItem && n.States&platform.AccessSelected != 0 {
 			shown = append(shown, n.Label)
 		}
@@ -378,35 +378,96 @@ func TestListChoiceOfSeveralFollowsItsItems(t *testing.T) {
 	}
 }
 
-// TestListKeepOffset sorts a keyed list again under its place: the list
-// goes along with the item at its top, as the choice and the row Shift
-// chooses from follow their items.
+// TestListKeepOffset sorts a keyed list again under its place, which
+// stays with KeepOffset, as the choice and the row Shift chooses from
+// follow their items; without it, the list goes along with the item at
+// its top.
 func TestListKeepOffset(t *testing.T) {
 	ids := make([]int, 200)
 	for i := range ids {
 		ids[i] = 1000 + i
 	}
 	items := NewSignalFunc(ids, nil)
+	keep := NewSignal(true)
 	set := NewSet[int]()
 	var l *ListElement[int, int]
 	tt := NewTester(func() {
-		l = List(items, self, func(id int, r ListRow) { Textf("Item %d", id) }).RowHeight(30).SelectMany(set)
+		l = List(items, self, func(id int, r ListRow) { Textf("Item %d", id) }).RowHeight(30).SelectMany(set).KeepOffset(keep)
 	}, 300, 400)
 	l.ScrollTo(100, style.Start)
 	tt.Frame()
 	tt.Click("Item 1102")
 	sbChosen(t, set, 1102)
-	first, _ := l.Visible()
-	rev := slices.Clone(ids)
+	// Sorted the other way: the list stays at row 100, not with item 1100.
+	rev := slices.Clone(items.Peek())
 	slices.Reverse(rev)
 	items.Set(rev)
 	tt.Frame()
-	if f, _ := l.Visible(); f != len(ids)-1-first {
-		t.Errorf("sorted again, the first row in view is %d, not %d", f, len(ids)-1-first)
+	if first, _ := l.Visible(); first != 100 {
+		t.Errorf("sorted again, the first row in view is %d", first)
+	}
+	if _, ok := tt.Find("Item 1099"); !ok {
+		t.Fatalf("row 100 shows no item 1099: %q", tt.Texts())
 	}
 	// Shift chooses from item 1102, now at row 97, to item 1099.
 	clickWith(tt, "Item 1099", Shift)
 	sbChosen(t, set, 1099, 1100, 1101, 1102)
+
+	// Without KeepOffset, the list goes along with the item at its top.
+	keep.Set(false)
+	tt.Frame()
+	first, _ := l.Visible()
+	rev = slices.Clone(items.Peek())
+	slices.Reverse(rev)
+	items.Set(rev)
+	tt.Frame()
+	if f, _ := l.Visible(); f != len(ids)-1-first {
+		t.Errorf("without KeepOffset, sorted again, the first row in view is %d, not %d", f, len(ids)-1-first)
+	}
+}
+
+// A list of the newest first, kept at its offset while it shows its top,
+// shows the items that come above; scrolled down, it keeps its item.
+func TestListKeepOffsetAtTop(t *testing.T) {
+	items := NewSignalFunc(ints(100), nil)
+	atTop := NewSignal(true)
+	var l *ListElement[int, int]
+	tt := NewTester(func() {
+		l = List(items, self, func(id int, r ListRow) { Textf("Item %d", id) }).RowHeight(20).KeepOffset(atTop)
+	}, 300, 300)
+	tt.Frame()
+	items.Set(append([]int{-5, -4, -3, -2, -1}, items.Peek()...))
+	tt.Frame()
+	if first, _ := l.Visible(); first != 0 {
+		t.Errorf("at the top, 5 items came above: the first row shown is %d", first)
+	}
+	l.ScrollTo(20, style.Start)
+	tt.Frame()
+	atTop.Set(false)
+	items.Set(append([]int{-7, -6}, items.Peek()...))
+	tt.Frame()
+	if first, _ := l.Visible(); first != 22 {
+		t.Errorf("scrolled down, 2 items came above: the first row shown is %d, not 22", first)
+	}
+}
+
+// A Table keeps its offset as its rows are sorted again, as a List does.
+func TestTableKeepOffset(t *testing.T) {
+	items := NewSignalFunc(ints(200), nil)
+	cols := []TableColumn{{Title: "Name"}}
+	var tb *TableElement[int, int]
+	tt := NewTester(func() {
+		tb = Table(items, self, cols, func(i, col int) { Textf("Item %d", i) }).KeepOffset(true)
+	}, 300, 400)
+	tb.Rows.ScrollTo(20, style.Start)
+	tt.Frame()
+	rev := slices.Clone(items.Peek())
+	slices.Reverse(rev)
+	items.Set(rev)
+	tt.Frame()
+	if first, _ := tb.Rows.Visible(); first != 20 {
+		t.Errorf("sorted again, the first row in view is %d, not 20", first)
+	}
 }
 
 func TestListTypeToChooseLeavesShortcuts(t *testing.T) {
@@ -448,7 +509,7 @@ func TestTableChoosesSeveral(t *testing.T) {
 	clickWith(tt, "File 3", Shift)
 	clickWith(tt, "File 6", Cmd)
 	sbChosen(t, set, 1, 2, 3, 6)
-	if n := accessNode(t, tt.Access(), platform.RoleTable, ""); n.States&platform.AccessMultiselectable == 0 {
+	if n := accessNode(t, tt.accessTree(), platform.RoleTable, ""); n.States&platform.AccessMultiselectable == 0 {
 		t.Errorf("the table: %+v", n)
 	}
 }
@@ -458,7 +519,7 @@ func TestAccessibilityOfListsChoosingSeveral(t *testing.T) {
 	tt := NewTester(sbSeveral(set, nil), 300, 400)
 	tt.Click("Row 2")
 	clickWith(tt, "Row 4", Shift)
-	tree := tt.Access()
+	tree := tt.accessTree()
 	if l := accessNode(t, tree, platform.RoleList, ""); l.States&platform.AccessMultiselectable == 0 {
 		t.Errorf("the list: %+v", l)
 	}

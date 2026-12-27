@@ -2,6 +2,7 @@ package ui
 
 import (
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/reactive"
 	"github.com/egoist/mygo/style"
 )
 
@@ -100,35 +101,71 @@ func ToggleGroup(fn func()) *ChoiceElement {
 		// Segments, to assistive technology too, as AppKit's subrole
 		// AXSegment says.
 		e.x(n).states |= platform.AccessSegment
-		if nd.style == nd.base {
-			e.setStyle(n, segment)
+		if nd.app == 0 {
+			e.setBase(n, segment)
 		}
-		nd.base = segment
 	})
 	ch := &ChoiceElement{Element: el}
-	for _, m := range e.roveIn(id) {
+	for _, m := range e.roveIn(id, roveStop) {
 		ch.items = append(ch.items, Element{c: c, id: m, gen: e.n(m).gen})
 	}
 	el.OnKey(func(k KeyEvent) bool { return e.groupKey(id, k, false) })
 	return ch
 }
 
+// roveKind says how a group is one stop of Tab (roveIn): not at all, at
+// the member it stops at last, or at its radio button chosen.
+type roveKind uint8
+
+const (
+	roveNone roveKind = iota
+	roveStop
+	roveChosen
+)
+
 // roveIn makes the members of the group id one stop of Tab, the first
-// the one Tab stops at until rove moves it.
-func (e *engine) roveIn(id nodeID) []nodeID {
+// the one Tab stops at until rove moves it. Its members are the elements
+// inside it that take the focus (a radio group's, its radio buttons
+// alone), those that come later too, and those disabled or hidden, which
+// may take it later; it returns those there as it is made.
+func (e *engine) roveIn(id nodeID, how roveKind) []nodeID {
 	e.skipTab = e.skipsTab
-	members := e.roving(id)
-	for _, m := range members {
-		e.x(m).rove = id
-	}
-	if len(members) > 0 {
-		e.x(id).stop = members[0]
-	}
+	e.x(id).moreOf().rove = how
+	var members []nodeID
+	e.eachIn(id, func(n nodeID) {
+		if n != id && e.n(n).flags&(flagFocusable|flagTextInput) != 0 {
+			members = append(members, n)
+		}
+	})
 	return members
 }
 
+// roveOf returns the outermost group inside which id is one stop of Tab
+// with the others (roveIn), 0 for none.
+func (e *engine) roveOf(id nodeID) nodeID {
+	g := nodeID(0)
+	for p := e.n(id).parent; p != 0; p = e.n(p).parent {
+		if x := e.ext[p]; x != nil && x.more.rove != roveNone && (x.more.rove != roveChosen || e.isRadio(id)) {
+			g = p
+		}
+	}
+	return g
+}
+
+// isRadio reports whether id is a radio button, a Radio, a RadioBase or
+// an element of its role: a member of the radio group around it, as
+// another control there is not.
+func (e *engine) isRadio(id nodeID) bool {
+	x := e.ext[id]
+	if x == nil {
+		return false
+	}
+	_, ok := x.widget.(radioOn)
+	return ok || x.role == RoleRadio
+}
+
 // rove makes at the member of the group id that Tab stops at.
-func (e *engine) rove(id, at nodeID) { e.x(id).stop = at }
+func (e *engine) rove(id, at nodeID) { e.x(id).moreOf().stop = at }
 
 // groupKey moves the focus among the members of the group id as the
 // arrows ask, round, and Home and End to the ends; choose clicks the
@@ -257,8 +294,11 @@ func Radio[T comparable](selected *Signal[T], value T, label string) Element {
 // RadioGroup returns a column of the radio buttons that fn makes (Radio,
 // RadioBase), which are one stop of Tab: Tab goes to the one chosen, or
 // the first while none is, and the arrows choose among them, round, as
-// do Home and End. Assistive technology sees a radio group; name it with
-// Label. Make it a row with s.Direction(s.Horizontal).
+// do Home and End. Another control among them, as a button beside a
+// choice, is a stop of Tab of its own, which the arrows pass over; a
+// choice of your own that is no RadioBase needs Role(RoleRadio).
+// Assistive technology sees a radio group; name it with Label. Make it a
+// row with s.Direction(s.Horizontal).
 //
 //	size := ui.NewSignal("Medium")
 //	ui.RadioGroup(func() {
@@ -272,25 +312,9 @@ func RadioGroup(fn func()) Element {
 	el := c.add(kindBox).baseStyle(toggleLooksOf().group).Role(RoleRadioGroup).control()
 	id := el.id
 	el.Children(fn)
-	members := e.roveIn(id)
-	var ons []*Memo[bool]
-	for _, m := range members {
-		if r, ok := e.x(m).widget.(radioOn); ok {
-			ons = append(ons, r.on)
-		} else {
-			ons = append(ons, nil)
-		}
-	}
-	// Tab stops at the one chosen.
-	Effect(func() {
-		at := nodeID(0)
-		for i, on := range ons {
-			if on != nil && on.Get() {
-				at = members[i]
-			}
-		}
-		e.rove(id, at)
-	})
+	// Tab stops at the one chosen, among the radio buttons there as Tab
+	// comes, those a For or a Show makes later too.
+	e.roveIn(id, roveChosen)
 	el.OnKey(func(k KeyEvent) bool { return e.groupKey(id, k, true) })
 	return el
 }
@@ -320,17 +344,29 @@ func CheckboxGroup(label string, fn func()) Element {
 			Text(label)
 		})
 		list := c.add(kindBox).baseStyle(l.checks).Role(RoleGroup).Label(label)
+		// The check boxes in it tell it as they come and go, those a For
+		// or a Show makes later too (checkboxMade).
+		cg := &checkGroup{list: list, members: reactive.NewSignal(0).OwnedWrite()}
+		e.x(list.id).widget = cg
+		if checkboxMade == nil {
+			checkboxMade = (*engine).checkboxJoined
+		}
 		list.Children(fn)
-		var boxes []*Signal[bool]
-		e.eachShown(list.id, func(n nodeID) {
-			if x := e.ext[n]; x != nil && x.role == RoleCheckBox {
-				if b, ok := x.widget.(*Signal[bool]); ok {
-					boxes = append(boxes, b)
+		boxes := func() []*Signal[bool] {
+			var boxes []*Signal[bool]
+			e.eachShown(list.id, func(n nodeID) {
+				if x := e.ext[n]; x != nil && x.role == RoleCheckBox {
+					if b, ok := x.widget.(*Signal[bool]); ok {
+						boxes = append(boxes, b)
+					}
 				}
-			}
-		})
+			})
+			return boxes
+		}
 		// 0 none checked, 1 all, 2 some.
 		state := NewMemo(func() int {
+			cg.members.Get()
+			boxes := boxes()
 			on := 0
 			for _, b := range boxes {
 				if b.Get() {
@@ -360,7 +396,7 @@ func CheckboxGroup(label string, fn func()) Element {
 			p.partRing(hid, r, 4)
 		})
 		Effect(func() { head.FocusVisible(); box.Repaint() })
-		e.x(hid).access = func(n *platform.AccessNode) {
+		e.x(hid).accOf().access = func(n *platform.AccessNode) {
 			if state.Peek() == 2 {
 				n.States |= platform.AccessMixed
 			}
@@ -372,7 +408,7 @@ func CheckboxGroup(label string, fn func()) Element {
 		head.OnClick(func() {
 			all := state.Peek() != 1
 			changed := false
-			for _, b := range boxes {
+			for _, b := range boxes() {
 				changed = changed || b.Peek() != all
 				b.Set(all)
 			}
@@ -384,4 +420,36 @@ func CheckboxGroup(label string, fn func()) Element {
 		})
 	})
 	return g
+}
+
+// checkGroup is the list of a CheckboxGroup: members wakes its state as
+// check boxes join it and leave.
+type checkGroup struct {
+	list    Element
+	members *reactive.Signal[int]
+}
+
+func (g *checkGroup) moved() {
+	if g.list.node() == 0 {
+		return
+	}
+	g.members.Set(g.members.Peek() + 1)
+}
+
+// checkboxMade hears a Checkbox made, set by the first CheckboxGroup, so
+// that apps without one link none of it.
+var checkboxMade func(e *engine, id nodeID)
+
+// checkboxJoined tells the CheckboxGroups the check box id is in, each
+// of those nested too, which all check it, that it came, and again as it
+// goes.
+func (e *engine) checkboxJoined(id nodeID) {
+	for p := e.n(id).parent; p != 0; p = e.n(p).parent {
+		if x := e.ext[p]; x != nil {
+			if g, ok := x.widget.(*checkGroup); ok {
+				g.moved()
+				OnCleanup(g.moved)
+			}
+		}
+	}
 }

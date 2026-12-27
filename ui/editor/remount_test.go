@@ -22,6 +22,21 @@ func inkOf(img *image.RGBA) int {
 	return n
 }
 
+func TestEditorFirstFrameScale(t *testing.T) {
+	st := &State{Buffer: NewBuffer("one\ntwo")}
+	show := ui.NewSignal(false)
+	tt := ui.NewTester(func() {
+		ui.Show(show, func() { View(st).Style(fillStyle) })
+	}, 400, 200)
+	defer tt.Close()
+	tt.SetScale(2)
+	show.Set(true)
+	tt.Frame()
+	if top := st.LineTop(1); top != 19.5 {
+		t.Fatalf("second line at %v on the first frame at scale 2, want 19.5", top)
+	}
+}
+
 // An editor a Dynamic makes again of the same State paints its lines: the
 // old one's cleanup, run after the new one is made, leaves it (#3081).
 func TestViewMadeAgainByDynamic(t *testing.T) {
@@ -103,7 +118,8 @@ func TestDiffViewMadeAgainByDynamic(t *testing.T) {
 			// The diff's own and its new side's editor's.
 			t.Errorf("run %d: %d watches of the new text, want 2", i, got)
 		}
-		if got, want := len(d.Old.wake), map[DiffLayout]int{DiffSplit: 1, DiffUnified: 0}[layout]; got != want {
+		if got, want := len(d.Old.wake), map[DiffLayout]int{DiffSplit: 2, DiffUnified: 1}[layout]; got != want {
+			// The diff's own, and its old side's editor's in a split view.
 			t.Errorf("run %d, layout %v: %d watches of the old text, want %d", i, layout, got, want)
 		}
 	}

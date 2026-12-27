@@ -87,6 +87,26 @@ func TestTouchesDisabled(t *testing.T) {
 	}
 }
 
+// A disabled ancestor turns its inside off for fingers as it does
+// for presses: no touch reaches a handler inside it, and none
+// passes through it to a handler around it.
+func TestTouchesDisabledAncestor(t *testing.T) {
+	var inner, outer []Touch
+	tt := NewTester(func() {
+		Box().Style(style.Width(300), style.Height(300)).OnTouch(func(f Touch) { outer = append(outer, f) }).Children(func() {
+			Box().Style(style.Width(200), style.Height(200)).Disabled(true).Children(func() {
+				Box().Style(style.Width(100), style.Height(100)).OnTouch(func(f Touch) { inner = append(inner, f) })
+			})
+		})
+	}, 300, 300)
+	tt.Touch(1, TouchBegan, Point{50, 50})
+	tt.Touch(1, TouchMoved, Point{60, 50})
+	tt.Frame()
+	if len(inner) != 0 || len(outer) != 0 {
+		t.Errorf("inside a disabled ancestor: inner %+v, outer %+v", inner, outer)
+	}
+}
+
 // Fingers landing and lifting quickly, as Windows sends a two-finger
 // tap once it decided it is no gesture of its own, and one landing with
 // the ID of one that lifted, are heard as they come, each from its
@@ -167,5 +187,21 @@ func TestTouchesScaled(t *testing.T) {
 	tt.e.event(platform.SurfaceEvent{Kind: platform.TouchDown, ID: 4, X: 100, Y: 100, Width: 60, Height: 80})
 	if s := seen[len(seen)-1]; s.Width != 30 || s.Height != 40 || s.X != 50 {
 		t.Errorf("zoomed by 2: at %v, %v x %v, want at 50, 30 x 40", s.X, s.Width, s.Height)
+	}
+}
+
+// A real in-contact zero-pressure touch sample survives when PressureKnown is
+// set, while an unknown zero while touching still defaults to 0.5.
+func TestTouchesZeroPressure(t *testing.T) {
+	var seen []Touch
+	tt := NewTester(func() {
+		Box().Style(style.Width(200), style.Height(200)).OnTouch(func(f Touch) { seen = append(seen, f) })
+	}, 200, 200)
+	tt.e.event(platform.SurfaceEvent{Kind: platform.TouchDown, ID: 1, X: 50, Y: 50, Pressure: 0, PressureKnown: true})
+	tt.e.event(platform.SurfaceEvent{Kind: platform.TouchMove, ID: 1, X: 60, Y: 50, Pressure: 0, PressureKnown: true})
+	tt.e.event(platform.SurfaceEvent{Kind: platform.TouchMove, ID: 1, X: 70, Y: 50, Pressure: 0})
+	tt.e.event(platform.SurfaceEvent{Kind: platform.TouchUp, ID: 1, X: 70, Y: 50, Pressure: 0})
+	if len(seen) != 4 || seen[0].Pressure != 0 || seen[1].Pressure != 0 || seen[2].Pressure != 0.5 || seen[3].Pressure != 0 {
+		t.Fatalf("touch pressures: %+v; want began=0, known move=0, unknown move=0.5, ended=0", seen)
 	}
 }

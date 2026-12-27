@@ -23,12 +23,12 @@ func TestWheelNotchGlides(t *testing.T) {
 	}
 	notch()
 	tt.Advance(wheelDuration / 3)
-	mid := tt.e.x(sv.id).scrollY
+	mid := tt.e.x(sv.id).scroll.scrollY
 	if mid <= 0 || mid >= 40 {
 		t.Fatalf("a third of the way through the glide, it scrolled %v of 40", mid)
 	}
 	tt.Advance(wheelDuration)
-	if got := tt.e.x(sv.id).scrollY; got != 40 {
+	if got := tt.e.x(sv.id).scroll.scrollY; got != 40 {
 		t.Fatalf("a notch of 40 DIPs scrolled %v", got)
 	}
 	// Two notches in a row go twice as far.
@@ -36,7 +36,7 @@ func TestWheelNotchGlides(t *testing.T) {
 	tt.Advance(time.Millisecond)
 	notch()
 	tt.Advance(2 * wheelDuration)
-	if got := tt.e.x(sv.id).scrollY; got != 120 {
+	if got := tt.e.x(sv.id).scroll.scrollY; got != 120 {
 		t.Fatalf("two more notches scrolled to %v, want 120", got)
 	}
 	if tt.FrameRequested() {
@@ -113,4 +113,47 @@ func TestWheelLandsExactly(t *testing.T) {
 			t.Fatalf("a notch glided to %v, want %v", s.Y(), to)
 		}
 	}
+}
+
+// A wheel spun fast sends a notch just before each frame, as AppKit
+// delivers the notches it coalesced right before the display's refresh.
+// Each notch adds to the glide from where its ease is by then, so every
+// frame moves a good share of what the notches have left to go: the
+// content follows the wheel from the second frame, rather than crawling
+// and then coasting on for thousands of DIPs once the wheel stops.
+func TestWheelFastNotchesKeepUp(t *testing.T) {
+	const notch, notches = 50, 12
+	spin := func(t *testing.T, tt *Tester, at func() float32) {
+		p := Point{50, 50}
+		tt.MoveTo(p)
+		t0 := tt.now
+		var last time.Time
+		for i := 1; i <= notches; i++ {
+			frame := t0.Add(time.Duration(i) * refresh)
+			last = frame.Add(-200 * time.Microsecond)
+			tt.h.clock = last
+			wheelNotch(tt, p, notch)
+			tt.frameAt(frame)
+			if behind := float32(i*notch) - at(); i >= 3 && behind > 4*notch {
+				t.Fatalf("frame %d: scrolled %v of %v, %v behind the wheel", i, at(), i*notch, behind)
+			}
+		}
+		// Once the wheel stops, the last notch's glide ends on time.
+		tt.frameAt(last.Add(wheelDuration))
+		if got := at(); got != notches*notch || tt.FrameRequested() {
+			t.Fatalf("after the wheel stopped: scrolled %v of %v, frames asked for %v", got, notches*notch, tt.FrameRequested())
+		}
+	}
+	t.Run("ScrollView", func(t *testing.T) {
+		s := NewScrollState()
+		tt := wheelView(s)
+		defer tt.Close()
+		tt.Frame()
+		spin(t, tt, s.Y)
+	})
+	t.Run("List", func(t *testing.T) {
+		tt, l := listWheelView()
+		defer tt.Close()
+		spin(t, tt, func() float32 { return listOffset(tt, l) })
+	})
 }

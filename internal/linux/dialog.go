@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -103,6 +103,16 @@ type dialogs struct{ b *Backend }
 func parentWindow(pw platform.Window) ptr {
 	if w, ok := pw.(*window); ok && w != nil && !w.closed && !w.popover {
 		return w.win
+	}
+	return 0
+}
+
+// fileDialogParent returns a GtkWindow that GtkFileDialog can safely pass
+// to the desktop portal's xdg-foreign exporter (exportableWindow), omitting
+// layer-shell surfaces that would trigger a fatal Wayland protocol error.
+func fileDialogParent(pw platform.Window) ptr {
+	if w, ok := pw.(*window); ok {
+		return w.exportableWindow()
 	}
 	return 0
 }
@@ -230,7 +240,7 @@ func (d dialogs) ShowOpenDialog(parent platform.Window, o *platform.OpenDialogOp
 	}
 	var paths []string
 	d.b.awaitDialog(func(cancellable, data ptr) {
-		start(dlg, parentWindow(parent), cancellable, cbAsyncReady, data)
+		start(dlg, fileDialogParent(parent), cancellable, cbAsyncReady, data)
 	}, func(res ptr) {
 		var gerr ptr
 		r := finish(dlg, res, &gerr)
@@ -256,7 +266,7 @@ func (d dialogs) ShowSaveDialog(parent platform.Window, o *platform.SaveDialogOp
 	defer gObjectUnref(dlg)
 	path := ""
 	d.b.awaitDialog(func(cancellable, data ptr) {
-		gtkFileDialogSave(dlg, parentWindow(parent), cancellable, cbAsyncReady, data)
+		gtkFileDialogSave(dlg, fileDialogParent(parent), cancellable, cbAsyncReady, data)
 	}, func(res ptr) {
 		var gerr ptr
 		f := gtkFileDialogSaveFinish(dlg, res, &gerr)

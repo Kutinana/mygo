@@ -69,13 +69,14 @@ func Toolbar(fn func()) Element {
 	el := c.add(kindBox).baseStyle(l.toolbarStyle).Role(RoleToolbar).FocusGroup(Horizontal)
 	id := el.id
 	tb := &toolbar{c: c, e: e, id: id}
+	// Before fn, whose ToolbarOverflow finds it.
+	e.x(id).widget = tb
 	el.Children(func() {
 		fn()
 		tb.more = buttonBase(c).baseStyle(buttonStyle.get(), l.more).Label(l10n.More).Menu(tb.menu)
 		tb.more.Children(func() { chevrons(c) })
 		e.n(tb.more.id).flags |= flagHidden
 	})
-	e.x(id).widget = tb
 	// The buttons fn made lose their face, under what the app styled,
 	// those hidden too, which may show later, and those a Show, For or
 	// Dynamic in it makes later.
@@ -126,14 +127,52 @@ func Toolbar(fn func()) Element {
 	return el
 }
 
-// toolbar is what a Toolbar keeps: its overflow button, more, and the
-// controls it hid, over, as they did not fit.
+// toolbar is what a Toolbar keeps: its overflow button, more, the
+// controls it hid, over, as they did not fit, and what ToolbarOverflow
+// adds to its menu, extra.
 type toolbar struct {
-	c    *Context
-	e    *engine
-	id   nodeID
-	more Element
-	over []hid
+	c     *Context
+	e     *engine
+	id    nodeID
+	more  Element
+	over  []hid
+	extra []func(m *Menu)
+	// flats are the base styles the toolbar's look went over, by node.
+	flats   map[nodeID]flatStyle
+	sweepAt int
+}
+
+// flatStyle is the base style a node had before a toolbar's look.
+type flatStyle struct {
+	gen  uint32
+	base uint32
+}
+
+// ToolbarOverflow adds rows to the overflow menu of the Toolbar it is
+// made in: commands that belong in that menu rather than on the bar, as a
+// toolbar's secondary ones. build makes them as the menu opens, after the
+// controls that did not fit, set apart by a separator, and their OnClick
+// runs as they are chosen. The overflow button then shows even where
+// every control fits, taking its room on the bar.
+//
+//	ui.Toolbar(func() {
+//		ui.Button("Bold").OnClick(app.bold)
+//		ui.ToolbarOverflow(func(m *ui.Menu) {
+//			m.Item("Reset layout").OnClick(app.resetLayout)
+//		})
+//	})
+func ToolbarOverflow(build func(m *Menu)) {
+	c := cur()
+	e := c.e
+	for id := c.parent; id != 0; id = e.n(id).parent {
+		if x := e.ext[id]; x != nil {
+			if tb, ok := x.widget.(*toolbar); ok {
+				tb.extra = append(tb.extra, build)
+				return
+			}
+		}
+	}
+	panic("ui: ToolbarOverflow is made outside a Toolbar")
 }
 
 // toolbarMadeIn returns what flattens the buttons a Show, For or Dynamic
@@ -161,9 +200,11 @@ func (tb *toolbar) flatten(top nodeID) {
 	}
 	e.eachIn(top, func(n nodeID) {
 		nd := e.n(n)
+		x := e.ext[n]
+		base := tb.flatBase(n, nd)
 		var flat style.Attr
-		switch x := e.ext[n]; {
-		case split != 0 && nd.base == split:
+		switch {
+		case split != 0 && base == split:
 			flat = l.splitFlat
 			// Its line shows with its face, and its segments, without the
 			// group's border, round as a button and a shade darker under
@@ -172,27 +213,31 @@ func (tb *toolbar) flatten(top nodeID) {
 			lead, trail := segmentCorners(e, n, 6)
 			for s := nd.first; s != 0; s = e.n(s).next {
 				sn := e.n(s)
+				sx := e.ext[s]
+				sbase := tb.flatBase(s, sn)
 				look := l.splitLine
-				if sx := e.ext[s]; sx != nil && sx.role == RoleButton {
+				if sx != nil && (sx.role == RoleButton || sx.role == RoleMenuButton) {
 					look = style.Of(l.splitSegment, trail)
 					if s == nd.first {
 						look = style.Of(l.splitSegment, lead, l.toolbarPad)
 					}
 				}
-				sn.base = e.styles.with(sn.base, look)
+				tb.keepFlat(s, sn, sbase)
+				sn.base = e.styles.with(sbase, look)
 				// The app's style over the toolbar's look.
 				e.setStyle(s, e.composeStyle(s))
 			}
-		case x == nil || x.role != RoleButton && x.role != RoleMenuButton || e.styles.get(nd.base).Background != style.Palette.Surface:
+		case x == nil || x.role != RoleButton && x.role != RoleMenuButton || e.styles.get(base).Background != style.Palette.Surface:
 			return
 		default:
 			flat = l.toolbarFlat
-			if p := e.styles.get(nd.base).Padding; p.Top == buttonPadY && p.Bottom == buttonPadY && p.Left == buttonPadX && p.Right == buttonPadX {
+			if p := e.styles.get(base).Padding; p.Top == buttonPadY && p.Bottom == buttonPadY && p.Left == buttonPadX && p.Right == buttonPadX {
 				flat = style.Of(flat, l.toolbarPad)
 			}
 		}
-		f := e.styles.with(nd.base, flat)
+		f := e.styles.with(base, flat)
 		styled := nd.style != nd.base
+		tb.keepFlat(n, nd, base)
 		nd.base = f
 		if styled {
 			// The app's style over the toolbar's look.
@@ -212,6 +257,122 @@ type hid struct {
 // hides reports whether the toolbar still hides h.
 func (tb *toolbar) hides(h hid) bool {
 	return tb.e.alive(h.id, h.gen) && tb.e.overHidden(h.id)
+}
+
+// releaseChild keeps the overflow button in the toolbar.
+func (tb *toolbar) releaseChild(e *engine, child, to nodeID) bool {
+	return child != tb.more.node()
+}
+
+// adoptChild keeps the overflow button last.
+func (tb *toolbar) adoptChild(e *engine, child, from, before nodeID) (nodeID, bool) {
+	m := tb.more.node()
+	if child == m {
+		return 0, false
+	}
+	if m != 0 && (before == 0 || before == m) {
+		before = m
+	}
+	return before, true
+}
+
+// movedChild updates what a move in or out of the toolbar changed.
+func (tb *toolbar) movedChild(e *engine, child, from, to nodeID) {
+	if child == tb.more.node() {
+		return
+	}
+	was, is := e.within(from, tb.id), e.within(to, tb.id)
+	if was && !is {
+		tb.releaseOver(child)
+		tb.unflatten(child)
+	}
+	if is {
+		tb.flatten(child)
+	}
+	e.mark(tb.id, dirtyLayout|dirtyPaint|dirtyAccess)
+}
+
+// releaseOver takes child and what is inside it out of the overflow list.
+func (tb *toolbar) releaseOver(child nodeID) {
+	e := tb.e
+	kept := tb.over[:0]
+	for _, h := range tb.over {
+		if h.id == child || e.within(h.id, child) {
+			if e.alive(h.id, h.gen) {
+				if x := e.ext[h.id]; x != nil && x.over {
+					e.n(h.id).flags &^= flagHidden
+					x.over = false
+				}
+			}
+			continue
+		}
+		kept = append(kept, h)
+	}
+	tb.over = kept
+}
+
+// flatBase returns the base style n had before the toolbar's look.
+func (tb *toolbar) flatBase(n nodeID, nd *node) uint32 {
+	if tb.flats != nil {
+		if f, ok := tb.flats[n]; ok && f.gen == nd.gen {
+			return f.base
+		}
+	}
+	return nd.base
+}
+
+// eachStyleID passes keep the base styles the toolbar's look went over,
+// which it gives back (unflatten): the window keeps them.
+func (tb *toolbar) eachStyleID(t *styleTable) {
+	for n, f := range tb.flats {
+		t.keep(&f.base)
+		if t.moving {
+			tb.flats[n] = f
+		}
+	}
+}
+
+// keepFlat remembers the base style n had before the toolbar's look.
+func (tb *toolbar) keepFlat(n nodeID, nd *node, base uint32) {
+	if tb.flats == nil {
+		tb.flats = make(map[nodeID]flatStyle)
+		tb.sweepAt = 32
+	}
+	if f, ok := tb.flats[n]; !ok || f.gen != nd.gen {
+		tb.flats[n] = flatStyle{gen: nd.gen, base: base}
+		// Sweep on growth, not every time a new For row is styled.
+		if len(tb.flats) >= tb.sweepAt {
+			for id, f := range tb.flats {
+				if !tb.e.alive(id, f.gen) {
+					delete(tb.flats, id)
+				}
+			}
+			tb.sweepAt = max(32, 2*len(tb.flats))
+		}
+	}
+}
+
+// unflatten takes the toolbar's look off top and what is inside it.
+func (tb *toolbar) unflatten(top nodeID) {
+	e := tb.e
+	e.eachIn(top, func(n nodeID) {
+		if tb.flats == nil {
+			return
+		}
+		nd := e.n(n)
+		f, ok := tb.flats[n]
+		if !ok || f.gen != nd.gen {
+			return
+		}
+		styled := nd.style != nd.base
+		nd.base = f.base
+		delete(tb.flats, n)
+		if styled {
+			e.setStyle(n, e.composeStyle(n))
+		} else {
+			e.setStyle(n, nd.base)
+		}
+	})
 }
 
 // overflowOf returns the overflow button of the toolbar that hid id, or
@@ -262,7 +423,7 @@ func (tb *toolbar) show() {
 // hid too, so that it gets the room for them where there is some.
 func (tb *toolbar) measureContent(maxW, maxH float32) (float32, float32) {
 	e := tb.e
-	s := e.style(tb.id)
+	gap, _ := e.style(tb.id).gaps()
 	more := tb.more.node()
 	var w, h float32
 	n := 0
@@ -270,7 +431,7 @@ func (tb *toolbar) measureContent(maxW, maxH float32) (float32, float32) {
 		if c == more || e.style(c).outOfFlow() {
 			return
 		}
-		cw, ch := e.measure(c, inf, maxH)
+		cw, ch := tb.measure(c, maxH)
 		w += cw
 		h = max(h, ch)
 		n++
@@ -283,10 +444,27 @@ func (tb *toolbar) measureContent(maxW, maxH float32) (float32, float32) {
 			add(h.id)
 		}
 	}
+	if len(tb.extra) > 0 && more != 0 {
+		// The overflow button shows whatever fits.
+		cw, ch := e.measure(more, inf, maxH)
+		w += cw
+		h = max(h, ch)
+		n++
+	}
 	if n > 1 {
-		w += s.Gap * float32(n-1)
+		w += gap * float32(n-1)
 	}
 	return min(w, maxW), h
+}
+
+// measure returns the size of control c, its margins around it.
+func (tb *toolbar) measure(c nodeID, maxH float32) (float32, float32) {
+	w, h := tb.e.measure(c, inf, maxH)
+	if m := &tb.e.style(c).Margin; m.IsSet() {
+		w += noAuto(m.Left) + noAuto(m.Right)
+		h += noAuto(m.Top) + noAuto(m.Bottom)
+	}
+	return w, h
 }
 
 // fit hides the controls that do not fit in iw, from the last, and shows
@@ -312,7 +490,7 @@ func (tb *toolbar) fit(iw, ih float32) {
 			e.mark(tb.id, dirtyPaint|dirtyAccess)
 		}
 	}()
-	s := e.style(tb.id)
+	gap, _ := e.style(tb.id).gaps()
 	var kids []nodeID
 	var widths []float32
 	total := float32(0)
@@ -320,24 +498,24 @@ func (tb *toolbar) fit(iw, ih float32) {
 		if e.style(c).outOfFlow() {
 			continue
 		}
-		w, _ := e.measure(c, inf, ih)
+		w, _ := tb.measure(c, ih)
 		if len(kids) > 0 {
-			total += s.Gap
+			total += gap
 		}
 		total += w
 		kids, widths = append(kids, c), append(widths, w)
 	}
-	if total <= iw+0.5 {
+	if total <= iw+0.5 && len(tb.extra) == 0 {
 		return
 	}
 	mw, _ := e.measure(more, inf, ih)
-	room := iw - mw - s.Gap
+	room := iw - mw - gap
 	used := float32(0)
 	fits := 0
 	for ; fits < len(kids); fits++ {
 		w := widths[fits]
 		if fits > 0 {
-			w += s.Gap
+			w += gap
 		}
 		if used+w > room+0.5 {
 			break
@@ -382,6 +560,14 @@ func (tb *toolbar) menu(m *Menu) {
 			m.items = append(m.items[:n], append([]*MenuItem{{kind: platform.MenuItemSeparator}}, m.items[n:]...)...)
 		}
 		group = g
+	}
+	for _, build := range tb.extra {
+		n := len(m.items)
+		build(m)
+		if len(m.items) > n && n > 0 && m.items[n].kind != platform.MenuItemSeparator && m.items[n-1].kind != platform.MenuItemSeparator {
+			// The app's set apart from the controls.
+			m.items = append(m.items[:n], append([]*MenuItem{{kind: platform.MenuItemSeparator}}, m.items[n:]...)...)
+		}
 	}
 }
 

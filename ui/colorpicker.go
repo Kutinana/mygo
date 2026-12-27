@@ -107,15 +107,15 @@ func colorLooks() *colorLook {
 	return colorLookOf.get(func() colorLook {
 		return colorLook{
 			colorPickerStyle: style.Of(style.Gap(10), style.Width(240), style.NoShrink(true)),
-			colorSquareStyle: style.Of(style.Height(160), style.Radius(6), style.Cursor(style.CursorCrosshair)),
+			colorSquareStyle: style.Of(style.Height(160), themedRadius(6), style.Cursor(style.CursorCrosshair)),
 			colorSliderStyle: style.Of(style.Height(16), style.Padding(0, 6)),
 			colorRowStyle:    style.Of(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)),
-			colorChipStyle:   style.Of(style.Width(28), style.Height(28), style.Radius(6), style.BorderWidth(1), style.BorderColor(style.Palette.Border), style.Overflow(style.Clip), style.NoShrink(true)),
+			colorChipStyle:   style.Of(style.Width(28), style.Height(28), themedRadius(6), style.BorderWidth(1), style.BorderColor(style.Palette.Border), style.Overflow(style.Clip), style.NoShrink(true)),
 			colorSwatchRow:   style.Of(style.Direction(style.Horizontal), style.Gap(6)),
-			colorSwatchStyle: style.Of(style.Grow(1), style.Height(20), style.Radius(6),
+			colorSwatchStyle: style.Of(style.Grow(1), style.Height(20), themedRadius(6),
 				style.Checked(style.BorderWidth(2), style.BorderColor(style.Palette.Text))),
 			colorWellStyle: style.Of(
-				style.Padding(4), style.Radius(6), style.Background(style.Palette.Surface), style.BorderWidth(1), style.BorderColor(style.Palette.Border),
+				style.Padding(4), themedRadius(6), style.Background(style.Palette.Surface), style.BorderWidth(1), style.BorderColor(style.Palette.Border),
 				style.NoShrink(true), style.AlignSelf(style.Start),
 				style.Hover(style.Background(style.Palette.SurfaceHover)),
 			),
@@ -169,6 +169,12 @@ func ColorPicker(color *Signal[style.Color]) Element {
 		sq.Step(1)
 		sq.Label(func() string { return f.texts().Saturation() })
 		sqID := sq.id
+		e.x(sqID).accOf().setRange = func(v float64) {
+			x := hsv.Peek()
+			x.s = v / 100
+			choose(x)
+		}
+		e.touchOf(sqID).drags = panX | panY
 		sq.OnPointer(func(ev PointerEvent) {
 			if ev.Kind == PointerCancel || ev.Button != 0 {
 				return
@@ -202,8 +208,10 @@ func ColorPicker(color *Signal[style.Color]) Element {
 		sq.Draw(func(p *Painter, r Rect) {
 			x := hsv.Peek()
 			hue := hsva{x.h, 1, 1, 1}.color()
-			p.FillGradient(r, LinearGradient{From: style.RGB(255, 255, 255), To: hue, Angle: 90}, 6)
-			p.FillGradient(r, LinearGradient{From: style.RGBA(0, 0, 0, 0), To: style.RGB(0, 0, 0), Angle: 180}, 6)
+			// Its corners, the theme's (themedRadius).
+			rad := e.style(sqID).Radius
+			p.FillGradient(r, LinearGradient{From: style.RGB(255, 255, 255), To: hue, Angle: 90}, rad)
+			p.FillGradient(r, LinearGradient{From: style.RGBA(0, 0, 0, 0), To: style.RGB(0, 0, 0), Angle: 180}, rad)
 			// The color chosen, ringed.
 			cx, cy := r.X+r.W*float32(x.s), r.Y+r.H*float32(1-x.v)
 			const d = 14
@@ -218,8 +226,8 @@ func ColorPicker(color *Signal[style.Color]) Element {
 			}
 			sat, bri := math.Round(x.s*100), math.Round(x.v*100)
 			ax := e.x(sqID)
-			ax.min, ax.max, ax.now = 0, 100, sat
-			ax.value = f.formatted(fmtKey{locale, fmtColorValue, int64(sat)*1000 + int64(bri)}, func() string {
+			ax.accOf().min, ax.accOf().max, ax.accOf().now = 0, 100, sat
+			ax.accOf().value = f.formatted(fmtKey{locale, fmtColorValue, int64(sat)*1000 + int64(bri)}, func() string {
 				return f.texts().ColorValue(sat/100, bri/100)
 			})
 			sq.Repaint()
@@ -227,7 +235,7 @@ func ColorPicker(color *Signal[style.Color]) Element {
 		})
 		// The hue, and the opacity.
 		hues := [...]style.Color{style.RGB(255, 0, 0), style.RGB(255, 255, 0), style.RGB(0, 255, 0), style.RGB(0, 255, 255), style.RGB(0, 0, 255), style.RGB(255, 0, 255), style.RGB(255, 0, 0)}
-		channelSlider(c, "Hue", 360, func() float64 { return hsv.Get().h }, func(h float64) {
+		channelSlider(c, func() string { return f.texts().Hue() }, 360, func() float64 { return hsv.Get().h }, func(h float64) {
 			x := hsv.Peek()
 			x.h = h
 			choose(x)
@@ -237,7 +245,7 @@ func ColorPicker(color *Signal[style.Color]) Element {
 				p.FillGradient(Rect{r.X + w*float32(i), r.Y, w + 0.5, r.H}, LinearGradient{From: hues[i], To: hues[i+1], Angle: 90}, 0)
 			}
 		})
-		channelSlider(c, "Opacity", 1, func() float64 { return hsv.Get().a }, func(a float64) {
+		channelSlider(c, func() string { return f.texts().Opacity() }, 1, func() float64 { return hsv.Get().a }, func(a float64) {
 			x := hsv.Peek()
 			x.a = a
 			choose(x)
@@ -303,10 +311,12 @@ func ColorPicker(color *Signal[style.Color]) Element {
 // channelSlider makes a slider of a color picker's channel from 0 to top,
 // named name, reading its value with get and setting it with set, whose
 // track draws.
-func channelSlider(c *Context, name string, top float64, get func() float64, set func(float64), track func(p *Painter, r Rect)) Element {
+func channelSlider(c *Context, name func() string, top float64, get func() float64, set func(float64), track func(p *Painter, r Rect)) Element {
 	e := c.e
 	el := c.add(kindBox).baseStyle(colorLooks().colorSliderStyle).Focusable().Role(RoleSlider).control().Label(name).Step(top / 100)
 	id := el.id
+	e.x(id).accOf().setRange = set
+	e.touchOf(id).drags = panX
 	const knob = 12
 	el.OnPointer(func(ev PointerEvent) {
 		if ev.Kind == PointerCancel || ev.Button != 0 {
@@ -346,7 +356,7 @@ func channelSlider(c *Context, name string, top float64, get func() float64, set
 			return
 		}
 		x := e.x(id)
-		x.min, x.max, x.now = 0, top, v
+		x.accOf().min, x.accOf().max, x.accOf().now = 0, top, v
 		el.Repaint()
 		e.mark(id, dirtyAccess)
 	})
@@ -385,7 +395,7 @@ func ColorWell(color *Signal[style.Color]) Element {
 		x := e.x(id)
 		// Read as its value, and as its description where buttons have no
 		// value, as on Linux.
-		x.value, x.desc = hex, hex
+		x.accOf().value, x.accOf().desc = hex, hex
 		e.mark(id, dirtyAccess)
 	})
 	b.OnClick(func() { open.Set(!open.Peek()) })

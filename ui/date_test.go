@@ -90,7 +90,7 @@ func TestCalendarBrowse(t *testing.T) {
 		t.Errorf("the focus on %d, the day %+v", tree.Focus, n)
 	}
 	tt.Key(0, KeyPageUp)
-	if n := accessNode(t, tt.Access(), RoleButton, "November 12, 2026"); n.States&platform.AccessChecked == 0 {
+	if n := accessNode(t, tt.accessTree(), RoleButton, "November 12, 2026"); n.States&platform.AccessChecked == 0 {
 		t.Errorf("the day chosen %+v", n)
 	}
 	tt.Key(0, KeyEnter)
@@ -234,6 +234,10 @@ func TestTimeInput(t *testing.T) {
 	if alarm.Peek().Hour() != 10 {
 		t.Errorf("incremented the hours to %v", alarm.Peek())
 	}
+	tt.send(platform.SurfaceEvent{Kind: platform.AccessAction, ID: hours.ID, Action: platform.AccessSetValue, Text: "18"})
+	if alarm.Peek().Hour() != 18 || alarm.Peek().Minute() != 2 {
+		t.Errorf("setting the hours: %v", alarm.Peek())
+	}
 }
 
 // Up and Down step over the hour the clocks skip the day they go
@@ -329,11 +333,11 @@ func TestCalendarRegion(t *testing.T) {
 		t.Errorf("in Persian, the days are not in its digits: %q", shownTexts(tt))
 	}
 	tt.SetLocale("de")
-	accessNode(t, tt.Access(), RoleButton, "15. Oktober 2026")
+	accessNode(t, tt.accessTree(), RoleButton, "15. Oktober 2026")
 	// MyGo's own strings have no German: the source language's.
-	accessNode(t, tt.Access(), RoleButton, "Next month")
+	accessNode(t, tt.accessTree(), RoleButton, "Next month")
 	tt.SetLocale("zh-Hant")
-	accessNode(t, tt.Access(), RoleButton, l10n.In("zh-Hant").NextMonth())
+	accessNode(t, tt.accessTree(), RoleButton, l10n.In("zh-Hant").NextMonth())
 }
 
 func TestTimeLayout(t *testing.T) {

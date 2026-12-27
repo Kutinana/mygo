@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"fmt"
+	"image"
 	"strconv"
 	"strings"
 	"testing"
@@ -226,6 +228,60 @@ func TestCodeEditorDefinitionLink(t *testing.T) {
 	tt.Frame()
 	if st.ed.link != ([2]int{}) || tt.Cursor() != style.CursorText {
 		t.Fatalf("link %v, cursor %v after Cmd was let go", st.ed.link, tt.Cursor())
+	}
+}
+
+// The find bar over the text shows the arrow, its buttons too, not the
+// text's I-beam, while its query input keeps the I-beam.
+func TestCodeEditorFindBarCursor(t *testing.T) {
+	st := &State{Buffer: NewBuffer("first line\nsecond line\n")}
+	tt := newTester(func() { View(st).Style(fillStyle) }, 600, 300)
+	tt.Frame()
+	st.Find("line")
+	tt.Frame()
+	for _, label := range []string{st.ed.texts.NextMatch(), st.ed.texts.Close()} {
+		if err := tt.Hover(label); err != nil {
+			t.Fatal(err)
+		}
+		if tt.Cursor() != style.CursorDefault {
+			t.Errorf("cursor %v over %q, want the arrow", tt.Cursor(), label)
+		}
+	}
+	qr := st.ed.parts.queryIn.Element.Bounds()
+	if tt.Move(qr.X+qr.W/2, qr.Y+qr.H/2); tt.Cursor() != style.CursorText {
+		t.Errorf("cursor %v over the find input, want the I-beam", tt.Cursor())
+	}
+}
+
+// A fold's placeholder, which unfolds when clicked, shows the pointing
+// hand, and only on its own row.
+func TestCodeEditorFoldPlaceholderCursor(t *testing.T) {
+	ct := newEditorTest(t, "", "func a() {\n\tone()\n}\ntail")
+	ct.st.Fold(0)
+	ct.tt.Frame()
+	r, _ := ct.st.Rect(len("func a() {"))
+	x, y := r.X+12, r.Y+r.H/2
+	if ct.tt.Move(x, y); ct.tt.Cursor() != style.CursorPointer {
+		t.Errorf("cursor %v over the placeholder, want the pointing hand", ct.tt.Cursor())
+	}
+	if ct.tt.Move(r.X-12, y); ct.tt.Cursor() != style.CursorText {
+		t.Errorf("cursor %v over the folded line's text, want the I-beam", ct.tt.Cursor())
+	}
+	if ct.tt.ClickAt(x, y); len(ct.st.Folded()) != 0 {
+		t.Fatalf("clicking where the hand showed left folds %v", ct.st.Folded())
+	}
+
+	// Below an end-of-file fold, empty space is not the placeholder.
+	eof := newEditorTest(t, "", "a:\n\tb\n\tc")
+	eof.st.Fold(0)
+	eof.tt.Frame()
+	er, _ := eof.st.Rect(len("a:"))
+	ex, belowY := er.X+12, er.Y+er.H*3
+	if eof.tt.Move(ex, belowY); eof.tt.Cursor() != style.CursorText {
+		t.Errorf("cursor %v below an end-of-file fold placeholder, want the I-beam", eof.tt.Cursor())
+	}
+	if eof.tt.ClickAt(ex, belowY); len(eof.st.Folded()) != 1 {
+		t.Fatalf("clicking below an end-of-file fold placeholder left folds %v, want [0]", eof.st.Folded())
 	}
 }
 
@@ -790,6 +846,63 @@ func TestDiffFitContentBuildsSeparatorsScrolledTo(t *testing.T) {
 		}
 		if shown == 0 {
 			t.Errorf("layout %v: no separator shown in view after scrolling 3000", layout)
+		}
+	}
+}
+
+// The completions and the hover open as the theme changes show in the new
+// one's colors, as if they had opened in it: the window's theme, or a
+// Themed's around the editor.
+func TestCodeEditorPopoversFollowTheTheme(t *testing.T) {
+	open := map[string]func(st *State){
+		"completions": func(st *State) {
+			st.ShowCompletions(0, []Completion{{Label: "alpha", Kind: CompletionFunction, Detail: "func()"}, {Label: "alpine"}})
+		},
+		"hover": func(st *State) { st.ShowHover(0, 2, "al is an int", nil) },
+	}
+	for name, show := range open {
+		for _, themed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s themed=%v", name, themed), func(t *testing.T) {
+				shot := func(switched bool) *image.RGBA {
+					st := &State{Buffer: NewBuffer("al")}
+					theme := ui.NewSignal(ui.LightTheme())
+					view := func() { focus(View(st).Style(fillStyle)) }
+					tt := newTester(func() {
+						if themed {
+							ui.Themed(theme.Get).Style(fillStyle).Children(view)
+							return
+						}
+						view()
+					}, 600, 400)
+					dark := func() {
+						if themed {
+							theme.Set(ui.DarkTheme())
+						} else {
+							tt.SetDark(true)
+						}
+						tt.Tester.Frame()
+						tt.Tester.Frame()
+					}
+					tt.Frame()
+					st.SetSelections(Selection{Anchor: 2, Head: 2})
+					if !switched {
+						dark()
+					}
+					show(st)
+					tt.Frame()
+					if switched {
+						dark()
+					}
+					tt.Advance(2 * time.Second)
+					if !tt.HasText("al") || len(tt.Texts()) < 2 {
+						t.Fatalf("nothing is open: %q", tt.Texts())
+					}
+					return tt.Image()
+				}
+				if !imagesEqual(shot(true), shot(false)) {
+					t.Fatal("what was open kept the colors of the theme before")
+				}
+			})
 		}
 	}
 }

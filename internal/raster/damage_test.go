@@ -82,7 +82,7 @@ func (m *sceneMaker) op(s *scene.Scene) scene.Op {
 		}
 		return scene.Op{Kind: scene.OpGlyphs, Start: start, End: int32(len(s.Glyphs))}
 	default:
-		return scene.Op{Kind: scene.OpImage, Rect: m.rect(), Image: m.img, Src: scene.Rect{W: 8, H: 8}}
+		return scene.Op{Kind: scene.OpImage, Rect: m.rect(), ImageIdx: s.AddImage(m.img), Src: scene.Rect{W: 8, H: 8}}
 	}
 }
 
@@ -204,7 +204,11 @@ func TestRendererSkipsUnchangedScenes(t *testing.T) {
 	if damage := r.Render(s); len(damage) != 0 {
 		t.Errorf("an unchanged scene redrew %v", damage)
 	}
-	s.Ops[3].Color = scene.Color{R: 1, A: 255}
+	if op := &s.Ops[3]; op.Kind == scene.OpGlyphs {
+		s.Glyphs[op.Start].Color = scene.Color{R: 1, A: 255}
+	} else {
+		op.Color = scene.Color{R: 1, A: 255}
+	}
 	damage := r.Render(s)
 	if len(damage) != 1 || damage[0].Dx()*damage[0].Dy() >= s.Width*s.Height/2 {
 		t.Errorf("one changed operation redrew %v", damage)

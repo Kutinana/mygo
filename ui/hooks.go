@@ -38,12 +38,14 @@ func (el Element) Measure(fn func(maxW, maxH float32) (w, h float32)) Element {
 // its Measure function measures again. In a List, the list places its
 // rows again, and the rows below move if its height changed. An element
 // with a Placer places its children again, without laying out what is
-// around it: as it scrolls, or what it shows changes.
+// around it: as it scrolls, or what it shows changes. Sized by its
+// content, it is measured again when its ContentSize changed, and what
+// is around it lays out, in the same frame.
 func (el Element) Relayout() {
 	if id := el.node(); id != 0 {
 		e := el.c.e
 		if x := e.ext[id]; x != nil {
-			if p, ok := x.virt.(placesAlone); ok && p.placesAlone() {
+			if p, ok := x.scroll.virt.(placesAlone); ok && p.placesAlone() {
 				e.mark(id, dirtyWindow|dirtyPaint|dirtyAccess)
 				return
 			}
@@ -124,7 +126,8 @@ func (c textClient) inputState() platform.TextInputState {
 // it has it (OnKey hears the keys). A tc with a method PointerCursor(x, y
 // float32) Cursor tells the cursor where the pointer is over the element
 // or what is in it, at (x, y) in the element's box, 0 for the element's
-// own: a hand over a link. One with a method Command(name string, run
+// own: a hand over a link. Over an element inside it that sets a cursor,
+// that one shows. One with a method Command(name string, run
 // bool) bool takes the commands of the Edit and Format menus while it has
 // the focus ("copy", "paste", "bold", "alignCenter"…, as
 // platform.SurfaceCommand names them), which on macOS take their keys
@@ -136,6 +139,8 @@ func (c textClient) inputState() platform.TextInputState {
 // composes in it, and when it refuses, as a terminal the dead key of a
 // key it sent as Alt, Compose is not called and the input method gives
 // the composition up (macOS) rather than compose the next key with it.
+// A method PrimarySelectionText() string supplies the selected text for the
+// system PRIMARY selection, where available.
 func (el Element) TextClient(tc TextClient) Element {
 	if id := el.node(); id != 0 {
 		e := el.c.e
@@ -169,11 +174,11 @@ func (e *engine) readFocus(id nodeID) {
 		return
 	}
 	x := e.x(id)
-	if x.focus == nil {
-		x.focus = reactive.NewSignal(0).OwnedWrite()
+	if x.more.focus == nil {
+		x.moreOf().focus = reactive.NewSignal(0).OwnedWrite()
 		e.wakeFocus = e.wakeFocusReaders
 	}
-	x.focus.Get()
+	x.more.focus.Get()
 }
 
 // wakeFocusReaders wakes what read the focus of old and id, between
@@ -182,8 +187,8 @@ func (e *engine) readFocus(id nodeID) {
 // the engine's wakeFocus once something read the focus.
 func (e *engine) wakeFocusReaders(old, id nodeID) {
 	wake := func(f nodeID) {
-		if x := e.ext[f]; x != nil && x.focus != nil {
-			x.focus.Notify()
+		if x := e.ext[f]; x != nil && x.more.focus != nil {
+			x.more.focus.Notify()
 		}
 	}
 	if old == id {
@@ -220,6 +225,9 @@ func (e *engine) commanderOf(id nodeID) commander {
 	}
 	if sc := e.scopeOfText(id); sc != nil {
 		return sc // a text of a Selectable container, which copies
+	}
+	if sc := x.selecting(); sc != nil {
+		return sc // a Selectable container with a widget of its own
 	}
 	var cm commander
 	switch ed := x.widget.(type) {
@@ -402,13 +410,13 @@ func (c *Context) OpenURL(url string) { c.e.openURL(url) }
 // TextColored paints a text laid out with ShapeText at (x, y), each glyph
 // in the color colorAt gives the rune it shows (its first, in a cluster),
 // or in c where it gives none.
-func (p *Painter) TextColored(l *text.Layout, x, y float32, c style.Color, colorAt func(rune int) (style.Color, bool)) {
+func (p *Painter) TextColored(l *TextLayout, x, y float32, c style.Color, colorAt func(rune int) (style.Color, bool)) {
 	p.glyphs(l, x, y, c, colorAt)
 }
 
 // Decorate paints the underline (under) and the strikethrough (strike) of
 // the runes from from to to of l, laid out at (x, y), in c.
-func (p *Painter) Decorate(l *text.Layout, x, y float32, from, to int, c style.Color, under, strike bool) {
+func (p *Painter) Decorate(l *TextLayout, x, y float32, from, to int, c style.Color, under, strike bool) {
 	p.decorate(l, x, y, from, to, c, under, strike)
 }
 
@@ -417,13 +425,14 @@ func (p *Painter) Decorate(l *text.Layout, x, y float32, from, to int, c style.C
 // for what an app sizes before it shows, as a chip drawn in a rich text.
 // The style's MaxLines or SingleLine cut it with "…", as a text's.
 // Paint it with Painter.Text.
-func ShapeText(s string, attrs style.Attr, width float32) *text.Layout {
+func ShapeText(s string, attrs style.Attr, width float32) *TextLayout {
 	st := resolved(attrs)
 	size := st.FontSize
 	if size == 0 {
 		size = defaultFontSize()
 	}
-	return text.Shared().Layout(shapeParams(s, st, st.Font, size, width))
+	sys := text.Shared()
+	return sys.Layout(shapeParams(sys, s, st, st.Font, size, width))
 }
 
 // ScrollEvent is the wheel or a touchpad scrolling over an element.
@@ -436,23 +445,55 @@ type ScrollEvent struct {
 	// scrolling a touchpad keeps on with after the fingers left it.
 	DX, DY            float32
 	Precise, Momentum bool
-	Mods              Modifiers
+	// Phase is where the scroll is in the gesture of the fingers on a
+	// touchpad, from ScrollBegan to ScrollEnded or ScrollCanceled, for a
+	// view that follows the fingers and settles as they lift, as a
+	// reader turning its pages. The momentum after the lift has none.
+	Phase ScrollPhase
+	Mods  Modifiers
 }
+
+// ScrollPhase is where a scroll is in the gesture of the fingers on a
+// touchpad (ScrollEvent.Phase). macOS tells it, Windows of a precision
+// touchpad, and Linux on Wayland; a wheel's scrolls have none, nor the
+// momentum after the fingers left, nor what other platforms send, where
+// a view tells the lift by the scrolls stopping.
+type ScrollPhase uint8
+
+const (
+	// ScrollNoPhase is a scroll outside a touchpad's gesture: a wheel's,
+	// the momentum after it, or one of a platform that does not tell.
+	ScrollNoPhase = ScrollPhase(platform.ScrollNoPhase)
+	// ScrollBegan is a gesture's first scroll, which may move nothing:
+	// the fingers touched the touchpad (macOS), or began to scroll.
+	ScrollBegan = ScrollPhase(platform.ScrollBegan)
+	// ScrollMoved is the fingers moving.
+	ScrollMoved = ScrollPhase(platform.ScrollMoved)
+	// ScrollEnded is the fingers lifting, which moves nothing; Momentum
+	// scrolls may follow.
+	ScrollEnded = ScrollPhase(platform.ScrollEnded)
+	// ScrollCanceled ends a gesture that did not complete, which moves
+	// nothing: the fingers rested and lifted without scrolling (macOS),
+	// or the system took them.
+	ScrollCanceled = ScrollPhase(platform.ScrollCanceled)
+)
 
 // Distance returns how far the scroll goes in DIPs, as scroll containers
 // move: DX and DY.
 func (ev ScrollEvent) Distance() (dx, dy float32) { return ev.DX, ev.DY }
 
-// OnScroll runs fn as the wheel or a touchpad scrolls over the element or
-// what is inside it, before the scroll containers around it: fn reports
-// whether it took the scroll, which otherwise goes on to them. For a
-// widget that scrolls what it draws itself, as a terminal its scrollback.
+// OnScroll runs fn as the wheel, a touchpad or a finger scrolls over the
+// element or what is inside it, before the scroll containers around it:
+// fn reports whether it took the scroll, which otherwise goes on to them.
+// For a widget that scrolls what it draws itself, as a terminal its
+// scrollback.
 func (el Element) OnScroll(fn func(ScrollEvent) bool) Element {
 	if id := el.node(); id != 0 {
 		e := el.c.e
 		x := e.x(id)
-		x.appScroll = true
-		x.onScroll = func(dx, dy float32) bool {
+		x.scrollOf().appScroll = true
+		e.hitDirty = true
+		x.scrollOf().onScroll = func(dx, dy float32) bool {
 			ev := e.wheel
 			r := e.absRect(id)
 			ev.X -= r.X
@@ -567,8 +608,8 @@ func (el Element) OnMenuPress(fn func(at Point)) Element {
 	if id := el.node(); id != 0 {
 		e := el.c.e
 		x := e.x(id)
-		prev := x.menuPress
-		x.menuPress = func(target nodeID) {
+		prev := x.more.menuPress
+		x.moreOf().menuPress = func(target nodeID) {
 			if prev != nil {
 				prev(target)
 			}

@@ -3,8 +3,10 @@ package ui
 import (
 	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/reactive"
 	"github.com/egoist/mygo/style"
 )
 
@@ -24,9 +26,12 @@ type accessRel struct {
 	// as the row around a NumberInput's input does.
 	label    Element
 	labelOwn bool
-	// desc describes it (Description); describedBy and errorMessage are
-	// the elements whose texts describe it and hold its error.
-	desc                      string
+	// descs describe it, a line each call of Description gives, in the
+	// order of the calls, loose the one line of the calls made outside
+	// any component; describedBy and errorMessage are the elements whose
+	// texts describe it and hold its error.
+	descs                     []*string
+	loose                     *string
 	describedBy, errorMessage []Element
 	// err is the message of its Error, read first while it is invalid.
 	err string
@@ -63,10 +68,10 @@ const (
 // relOf returns the accessRel of id, made on first use.
 func (e *engine) relOf(id nodeID) *accessRel {
 	x := e.x(id)
-	r, _ := x.rel.(*accessRel)
+	r, _ := x.acc.rel.(*accessRel)
 	if r == nil {
 		r = &accessRel{e: e, id: id}
-		x.rel = r
+		x.accOf().rel = r
 	}
 	return r
 }
@@ -120,8 +125,10 @@ func (r *accessRel) describe(an *platform.AccessNode) {
 	if an.Description != "" {
 		parts = append(parts, an.Description)
 	}
-	if r.desc != "" {
-		parts = append(parts, r.desc)
+	for _, d := range r.descs {
+		if *d != "" {
+			parts = append(parts, *d)
+		}
 	}
 	for _, d := range r.describedBy {
 		if id := d.node(); id != 0 && e.shown(id) {
@@ -132,6 +139,22 @@ func (r *accessRel) describe(an *platform.AccessNode) {
 		}
 	}
 	an.Description = strings.Join(parts, "\n")
+}
+
+// accessName returns the name assistive technology reads for id: what
+// labels it (LabelledBy, a Field's label), its Label, or the texts inside
+// it.
+func (e *engine) accessName(id nodeID) string {
+	if x := e.ext[id]; x != nil {
+		if r, _ := x.acc.rel.(*accessRel); r != nil {
+			if l := r.label.node(); l != 0 {
+				if s := e.accessText(l); s != "" && (!r.labelOwn || e.ext[l].label != "") {
+					return s
+				}
+			}
+		}
+	}
+	return e.accessText(id)
 }
 
 // accessText returns what an element says when it names or describes
@@ -301,7 +324,10 @@ func (el Element) LabelledBy(label Element) Element {
 
 // Description tells assistive technology more about the element than its
 // name, as help text it reads after it. It takes a string, or a function,
-// signal or memo giving one, which it follows. On an element holding a
+// signal or memo giving one, which it follows. Each call a component
+// makes adds a line, read in the order of the calls, until that
+// component goes; a call made outside any, as in an event handler,
+// replaces what the last such call gave. On an element holding a
 // control, as a NumberInput's row, it describes the control.
 func (el Element) Description[V StringValue](v V) Element {
 	id := el.node()
@@ -310,9 +336,33 @@ func (el Element) Description[V StringValue](v V) Element {
 	}
 	e := el.c.e
 	r := e.relOf(e.controlOf(id))
+	// A component's call has a line of its own, which only its binding
+	// writes and which goes with the component; with no component to
+	// take it away, the calls made outside any share one.
+	var line *string
+	if reactive.CurrentOwner() == nil {
+		if r.loose == nil {
+			r.loose = new(string)
+			r.descs = append(r.descs, r.loose)
+		}
+		line = r.loose
+	} else {
+		line = new(string)
+		r.descs = append(r.descs, line)
+		OnCleanup(func() {
+			if i := slices.Index(r.descs, line); i >= 0 {
+				r.descs = slices.Delete(r.descs, i, i+1)
+				if el.node() != 0 {
+					e.mark(r.id, dirtyAccess)
+				}
+			}
+		})
+	}
 	bindString(v, func(s string) {
-		r.desc = s
-		e.mark(r.id, dirtyAccess)
+		*line = s
+		if el.node() != 0 {
+			e.mark(r.id, dirtyAccess)
+		}
 	})
 	return el
 }
@@ -327,6 +377,31 @@ func (el Element) Description[V StringValue](v V) Element {
 //
 //	ui.TextInput(card).Label("Card number").
 //		Invalid(func() bool { return touched.Get() && card.Get() == "" })
+type invalidBinding struct {
+	eff   reactive.RunnerEffect
+	r     *accessRel
+	src   unsafe.Pointer
+	srcK  uint8
+	last  bool
+	wrote bool
+}
+
+func bindInvalid(r *accessRel, srcK uint8, src unsafe.Pointer) {
+	b := &invalidBinding{r: r, srcK: srcK, src: src}
+	reactive.InitRunnerEffect(&b.eff, b)
+}
+
+func (b *invalidBinding) RunEffect() {
+	on := readBoolSrc(b.srcK, b.src)
+	if b.wrote && on == b.last {
+		return
+	}
+	u := reactive.EnterUntrack()
+	defer reactive.ExitUntrack(u)
+	b.r.setInvalid(invalidSet, on)
+	b.last, b.wrote = on, true
+}
+
 func (el Element) Invalid[V BoolValue](v V) Element {
 	id := el.node()
 	if id == 0 {
@@ -334,8 +409,22 @@ func (el Element) Invalid[V BoolValue](v V) Element {
 	}
 	e := el.c.e
 	r := e.relOf(e.controlOf(id))
-	bindBool(v, func(on bool) { r.setInvalid(invalidSet, on) })
+	if _, ok := any((*V)(nil)).(*bool); ok {
+		r.setInvalid(invalidSet, *(*bool)(unsafe.Pointer(&v)))
+		return el
+	}
+	bindInvalidAny(r, v)
 	return el
+}
+
+func bindInvalidAny(r *accessRel, v any) {
+	if k, p, ok := boolSrc(v); ok {
+		bindInvalid(r, k, p)
+		return
+	}
+	if !bindAsync(v, func(on bool) { r.setInvalid(invalidSet, on) }) {
+		r.setInvalid(invalidSet, anyBool(v))
+	}
 }
 
 // DescribedBy has desc, an element the view draws, as a hint below a
@@ -584,6 +673,7 @@ func Form(fn func()) Element {
 	c := here()
 	el := c.add(kindBox).baseStyle(formLooks().formStyle)
 	c.e.x(el.id).widget = &formState{e: c.e}
+	c.e.n(el.id).grp |= groupManaged
 	return el.Children(fn)
 }
 
@@ -670,7 +760,7 @@ func Field(label string, fn func()) *FieldElement {
 		e.mark(ctrl, dirtyAccess)
 	}
 	e.labelClicks(text, f.control)
-	if r, _ := e.x(ctrl).rel.(*accessRel); r != nil && r.check != nil {
+	if r, _ := e.x(ctrl).acc.rel.(*accessRel); r != nil && r.check != nil {
 		// What the control's own check says.
 		r.checkShown = true
 		f.Error(r.check)

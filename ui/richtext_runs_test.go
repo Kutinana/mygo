@@ -133,14 +133,16 @@ func TestLinkHoverSolidUnderline(t *testing.T) {
 
 // A run's Opacity, a transparent TextColor and Invisible fade or hide its
 // words in the paragraph, as CSS's opacity, color: transparent and
-// visibility: hidden do, and leave the line's layout as it is.
+// visibility: hidden do, and leave the line's layout as it is. The faded
+// word is one glyph: the edges of glyphs that meet between pixels are
+// blended twice, as GSK blends glyphs.
 func TestInlineFade(t *testing.T) {
 	black := style.RGB(0, 0, 0)
 	look := NewSignal(style.Attr{})
 	tt := NewTester(func() {
 		Column().Style(style.Background(style.RGB(255, 255, 255)), style.Padding(10), style.Align(style.Start)).Children(func() {
 			RichText(func() {
-				Text("█████").Style(style.Dynamic(look))
+				Text("█").Style(style.Dynamic(look))
 				Text(" █")
 			}).Label("para").Style(style.FontSize(40), style.TextColor(black))
 		})
@@ -241,6 +243,53 @@ func TestInlineRadiusPadding(t *testing.T) {
 	}
 	if isYellow(x0, top) {
 		t.Errorf("the background's top-left corner at %d,%d is filled: not rounded", x0, top)
+	}
+}
+
+// A run's Margin keeps room between it and the runs beside it, outside
+// its background, which stays where it was on its glyphs, and none at
+// the start of a line (#3429).
+func TestInlineMargin(t *testing.T) {
+	yellow := style.RGB(250, 220, 40)
+	build := func(first bool, look style.Attr) *Tester {
+		return NewTester(func() {
+			Column().Style(style.Padding(10), style.Align(style.Start)).Children(func() {
+				RichText(func() {
+					if !first {
+						Text("Result:")
+					}
+					Text("match").Style(style.Dynamic(style.Of(style.Background(yellow), style.Radius(6), look)))
+					Text("after")
+				}).Label("para").Style(style.FontSize(20))
+			})
+		}, 400, 100)
+	}
+	run := 1
+	for _, first := range []bool{false, true} {
+		if first {
+			run = 0
+		}
+		plain, tt := build(first, style.Of()), build(first, style.Margin(0, 7, 0, 5))
+		at, plainAt := runBoxes(t, tt, "para", run)[0].X, runBoxes(t, plain, "para", run)[0].X
+		want := float32(5)
+		if first {
+			want = 0 // the start of its line
+		}
+		if d := at - plainAt; d < want-0.5 || d > want+0.5 {
+			t.Errorf("first %v: the run moves %v, want %v", first, d, want)
+		}
+		after := runBoxes(t, tt, "para", run+1)[0].X - runBoxes(t, plain, "para", run+1)[0].X
+		if d := after - (at - plainAt); d < 6.5 || d > 7.5 {
+			t.Errorf("first %v: the run after moves %v past it, want 7", first, d)
+		}
+		// The background hugs the glyphs as without a margin: a column
+		// between its edge and the next run is clear.
+		img := tt.Image()
+		f := runBoxes(t, tt, "para", run)[0]
+		next := runBoxes(t, tt, "para", run+1)[0]
+		if c := img.RGBAAt(int(next.X)-2, int(f.Y+f.H/2)); c.R == 250 && c.G == 220 && c.B == 40 {
+			t.Errorf("first %v: the background reaches %v, beside the next run at %v", first, int(next.X)-2, next.X)
+		}
 	}
 }
 

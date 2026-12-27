@@ -19,7 +19,11 @@ type diffSide struct {
 	blks    []block
 	// hideV counts how often the side's hidden lines changed (setSide):
 	// what the diff's find keys its matches on, for the shown lines only.
-	hideV int
+	hideV        int
+	palette      diffColors
+	background   style.Color
+	transparent  bool
+	paletteReady bool
 }
 
 func (s *diffSide) hidden() []lineSpan { return s.hide }
@@ -53,7 +57,16 @@ func (s *diffSide) empty() bool {
 	return s.d.noLines(s.d.eds[1].view.text, false)
 }
 
-func (s *diffSide) colors(ed *editor) diffColors { return ed.theme.diff(isDark(ed.theme.Background)) }
+func (s *diffSide) colors(ed *editor) diffColors {
+	t := ed.theme
+	p := &s.palette
+	if !s.paletteReady || s.background != t.Background || s.transparent != t.Transparent || p.added != t.Added || p.deleted != t.Deleted || p.modified != t.Modified {
+		s.background, s.transparent = t.Background, t.Transparent
+		*p = t.diff(isDark(t.Background))
+		s.paletteReady = true
+	}
+	return *p
+}
 
 func (s *diffSide) lineStyle(line int) lineLook {
 	d := s.d
@@ -71,18 +84,83 @@ func (s *diffSide) lineStyle(line int) lineLook {
 			st.bg, st.gutter, st.number = dc.addedLine, dc.addedGutter, dc.added
 			st.bar, st.sign = dc.added, "+"
 		}
+		// With connectors, a change of lines on both sides is blue on both,
+		// as the band between them.
+		if d.unaligned() {
+			if hk := d.model.hunks[s.hunkOf(line)]; hk.A1 > hk.A0 && hk.B1 > hk.B0 {
+				st.bg, st.gutter = bridgeTints(ed.theme, dc.modified)
+				st.number = dc.modified
+			}
+		}
 		if d.NoBackground {
 			st.bg, st.gutter = style.Color{}, style.Color{}
 		}
-		if d.Indicators != DiffBars {
+		// The band between the sides marks a change; the bar would double it.
+		if d.Indicators != DiffBars || d.unaligned() {
 			st.bar = style.Color{}
 		}
+	}
+	if d.unaligned() {
+		s.edges(&st, line, ed)
 	}
 	side := DiffNew
 	if s.old {
 		side = DiffOld
 	}
+	flagged := d.flagged(side, line)
+	if s.unified && !flagged && len(d.Flagged) > 0 {
+		// An unchanged line is the old side's too.
+		if old, ok := d.model.oldLineOf(line); ok {
+			flagged = d.flagged(DiffOld, old)
+		}
+	}
+	if flagged {
+		st = s.flaggedLook(ed, st)
+	}
 	return s.selectedLook(ed, side, line, st)
+}
+
+// flaggedLook returns st as a line of Flagged has it.
+func (s *diffSide) flaggedLook(ed *editor, st lineLook) lineLook {
+	w := ed.theme.Warning
+	st.bg, st.gutter, st.number, st.sign = w.Alpha(0.16), w.Alpha(0.3), w, "!"
+	if s.d.Indicators == DiffBars && !s.d.unaligned() {
+		st.bar, st.stripes = w, false
+	}
+	return st
+}
+
+// hashDeleted hashes the texts and tokens the deleted lines of b show, and
+// which of them are flagged or selected by their numbers: the row they are
+// painted with paints again as that changes.
+func (s *diffSide) hashDeleted(h *hasher, b *block) {
+	d := s.d
+	h.int(int(d.model.version))
+	h.int(d.oldView.hlGen)
+	add := func(kind int, side DiffSide, first, last int) {
+		if first, last = max(first, b.from), min(last, b.to-1); side == DiffOld && first <= last {
+			h.int(kind)
+			h.int(first - b.from)
+			h.int(last - b.from)
+		}
+	}
+	if d.hasSel {
+		add(1, d.selected.Side, d.selected.Start, d.selected.End)
+	}
+	for _, r := range d.extraSel {
+		add(1, r.Side, r.Start, r.End)
+	}
+	for _, f := range d.Flagged {
+		add(2, f.Side, f.First, f.Last)
+	}
+	for _, m := range d.GutterMarks {
+		if m.Side == DiffOld && m.Line >= b.from && m.Line < b.to {
+			h.int(3)
+			h.int(m.Line - b.from)
+			h.color(m.Color)
+			h.int(int(m.Icon))
+		}
+	}
 }
 
 // selectedLook returns st tinted as a line selected by its number
@@ -90,20 +168,25 @@ func (s *diffSide) lineStyle(line int) lineLook {
 // side's text, or a deleted line of a unified view.
 func (s *diffSide) selectedLook(ed *editor, side DiffSide, line int, st lineLook) lineLook {
 	d := s.d
-	if !d.hasSel || d.selected.Side != side || line < d.selected.Start || line > d.selected.End {
+	if !d.lineSelected(side, line) {
 		return st
 	}
 	m := ed.theme.Modified
+	base := ed.theme.baseBackground()
 	bg := st.bg
 	if bg.A == 0 {
-		bg = ed.theme.Background
+		bg = base
+	} else if bg.A < 255 {
+		bg = bg.Over(base)
 	}
-	st.bg = mixLab(bg, m, 0.18)
+	st.bg = ed.theme.tint(mixLab(bg, m, 0.18))
 	g := st.gutter
 	if g.A == 0 {
-		g = ed.theme.Background
+		g = base
+	} else if g.A < 255 {
+		g = g.Over(base)
 	}
-	st.gutter = mixLab(g, m, 0.3)
+	st.gutter = ed.theme.tint(mixLab(g, m, 0.3))
 	st.number = m
 	return st
 }
@@ -157,6 +240,17 @@ func (s *diffSide) paintBlock(p *ui.Painter, ed *editor, b *block, r ui.Rect, to
 				p.StrokePolyline([][2]float32{from, to}, 1, c)
 			})
 		})
+	case blockAnnotation:
+		// With connectors, what is under a changed line takes its tint, so
+		// that the change reads as one block with the band beside it.
+		if s.d.unaligned() && s.hunkOf(b.line) >= 0 {
+			if st := s.lineStyle(b.line); st.bg.A != 0 {
+				p.Fill(ui.Rect{X: r.X + ed.gutterW, Y: r.Y, W: r.W - ed.gutterW, H: r.H}, st.bg, 0)
+				if st.gutter.A != 0 {
+					ed.fillGutter(p, ui.Rect{X: r.X, Y: r.Y, W: ed.gutterW, H: r.H}, st.gutter)
+				}
+			}
+		}
 	case blockDeleted:
 		s.paintDeleted(p, ed, b, r, top)
 	}
@@ -188,11 +282,12 @@ func fillerStripes(v ui.Rect, corner [2]float64, fn func(a, b [2]float32)) {
 }
 
 // paintDeleted paints the lines a unified view shows deleted: the old
-// text's, tinted, with their numbers in the gutter.
+// text's, tinted, with their numbers and marks in the gutter.
 func (s *diffSide) paintDeleted(p *ui.Painter, ed *editor, b *block, r ui.Rect, top float64) {
 	d := s.d
 	ov := &d.oldView
 	ov.setTheme(ed.theme)
+	ov.bracketColors = d.BracketColors
 	dc := s.colors(ed)
 	lh := ed.view.lineHeight
 	ox := r.X + ed.textX - ed.scrollX
@@ -228,16 +323,19 @@ func (s *diffSide) paintDeleted(p *ui.Painter, ed *editor, b *block, r ui.Rect, 
 		}
 	}
 	for _, pl := range lines {
-		look := lineLook{number: dc.deleted}
+		look := lineLook{number: dc.deleted, bar: dc.deleted, stripes: true}
 		if !d.NoBackground {
 			look.bg, look.gutter = dc.deletedLine, dc.deletedGutter
+		}
+		if d.flagged(DiffOld, pl.line) {
+			look = s.flaggedLook(ed, look)
 		}
 		look = s.selectedLook(ed, DiffOld, pl.line, look)
 		if look.bg.A != 0 {
 			p.Fill(ui.Rect{X: text.X, Y: pl.y, W: text.W, H: pl.h}, look.bg, 0)
 		}
 		if look.gutter.A != 0 {
-			p.Fill(ui.Rect{X: r.X, Y: pl.y, W: ed.gutterW, H: pl.h}, look.gutter, 0)
+			ed.fillGutter(p, ui.Rect{X: r.X, Y: pl.y, W: ed.gutterW, H: pl.h}, look.gutter)
 		}
 		if !d.NoLineNumbers {
 			n := pl.line + 1
@@ -251,8 +349,10 @@ func (s *diffSide) paintDeleted(p *ui.Painter, ed *editor, b *block, r ui.Rect, 
 			col := look.number
 			ed.view.paintRow(p, &lineLayout{disp: num}, &nr, r.X+ed.gutterW-4-ed.view.charWidth*0.5-lay.Width, pl.y, -1e9, 2e9, &nc, func(int, style.Color) style.Color { return col })
 		}
+		// The old side's marks are the rest of the new side's (sideMarks).
+		ed.paintLineMarks(p, ed.o.outerMarks, pl.line, r.X+ed.markLeft(), pl.y)
 		if d.Indicators == DiffBars {
-			ed.paintBar(p, ui.Rect{X: r.X, Y: pl.y, W: 4, H: pl.h}, float64(pl.y-r.Y)+top, lineLook{bar: dc.deleted, stripes: true})
+			ed.paintBar(p, ui.Rect{X: r.X, Y: pl.y, W: 4, H: pl.h}, float64(pl.y-r.Y)+top, look)
 		}
 	}
 	p.Clip(text, 0, func() {
@@ -260,7 +360,11 @@ func (s *diffSide) paintDeleted(p *ui.Painter, ed *editor, b *block, r ui.Rect, 
 			l := pl.l
 			ov.colorsOf(l, &cc)
 			if d.Indicators == DiffClassic {
-				s.paintSign(p, ed, "-", r.X+ed.textX-ed.view.charWidth*1.5, pl.y, dc.deleted)
+				sign, col := "-", dc.deleted
+				if d.flagged(DiffOld, pl.line) {
+					sign, col = "!", ed.theme.Warning
+				}
+				s.paintSign(p, ed, sign, r.X+ed.textX-ed.view.charWidth*1.5, pl.y, col)
 			}
 			for ri := range l.rows {
 				row := &l.rows[ri]
@@ -272,13 +376,15 @@ func (s *diffSide) paintDeleted(p *ui.Painter, ed *editor, b *block, r ui.Rect, 
 				}
 				if d.Inline != DiffInlineNone {
 					for _, w := range words.oldWords[pl.line] {
-						rects = mergeRects(ov.rangeRects(l, row, l.toDisp(w.start, false), l.toDisp(w.end, false), rects[:0]))
+						da, db := l.dispSpan(w.start, w.end)
+						rects = mergeRects(ov.rangeRects(l, row, da, db, rects[:0]))
 						for _, rc := range rects {
 							p.Fill(ui.Rect{X: ox + rc.X, Y: ry, W: rc.W, H: lh}, dc.deletedWord, 3)
 						}
 					}
 				}
 				ov.paintRow(p, l, row, ox, ry, -1e9, 2e9, &cc, nil)
+				ov.paintInvisibles(p, l, row, ox, ry, -1e9, 2e9, ed.theme.Warning)
 			}
 		}
 	})
@@ -335,6 +441,22 @@ func (s *diffSide) blockInput(ed *editor, b *block, ev InputEvent, r ui.Rect) bo
 	return false
 }
 
+// selectsLineAt reports whether a press on the gutter of ed at height y
+// selects a line (pressLine): on the rows of a line of the side, or of the
+// deleted lines of a unified view, rather than on what lies between them.
+func (s *diffSide) selectsLineAt(ed *editor, y float32) bool {
+	if !s.d.LineSelection {
+		return false
+	}
+	_, cy := ed.toContent(0, y)
+	h := &ed.view.heights
+	if g := h.geometry(h.lineAt(cy)); cy >= g.rows && cy < g.below {
+		return !s.empty()
+	}
+	b, _, ok := ed.blockAt(cy)
+	return ok && b.kind == blockDeleted
+}
+
 // pressLine selects the line whose number is pressed, or extends the
 // selection to it with Shift, and has the drag that follows select the
 // lines it goes over (dragLine).
@@ -365,4 +487,22 @@ func (s *diffSide) dragLine(ed *editor, y float64) {
 		side = DiffOld
 	}
 	d.dragLine(side, ed.view.heights.lineAt(y))
+}
+
+// deletedLineAt returns the deleted line of a unified view at height cy
+// of the content, and where its top shows in the editor, when cy is on
+// that line's rows rather than an annotation under it.
+func (s *diffSide) deletedLineAt(ed *editor, cy float64) (int, float32, bool) {
+	b, r, ok := ed.blockAt(cy)
+	if !ok || b.kind != blockDeleted {
+		return 0, 0, false
+	}
+	d := s.d
+	y := cy - (float64(r.Y) + ed.scrollY)
+	line := d.deletedLineAt(b, y)
+	top := d.deletedTops[b.hunk][line-b.from]
+	if y < top || y >= top+float64(len(d.oldView.line(line).rows))*float64(ed.view.lineHeight) {
+		return 0, 0, false
+	}
+	return line, r.Y + float32(top), true
 }

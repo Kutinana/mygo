@@ -15,12 +15,15 @@ type Set[K comparable] struct {
 // NewSet returns a set holding keys.
 func NewSet[K comparable](keys ...K) *Set[K] {
 	s := &Set[K]{keys: make(map[K]struct{}, len(keys)), entries: map[K]*Signal[bool]{}}
-	s.all.n = node{kind: kindSignal}
+	s.all.n = sourceNode{kind: kindSignal}
 	for _, k := range keys {
 		s.keys[k] = struct{}{}
 	}
 	return s
 }
+
+// SetRevision returns the revision of s without subscribing to changes.
+func SetRevision[K comparable](s *Set[K]) uint64 { return s.all.n.version }
 
 // Has reports whether k is in the set, and subscribes the running memo or
 // effect to that answer alone.
@@ -78,12 +81,12 @@ func (s *Set[K]) Set(k K, in bool) bool {
 	} else {
 		delete(s.keys, k)
 	}
-	Batch(func() {
-		if e := s.entries[k]; e != nil {
-			e.Set(in)
-		}
-		changed(&s.all.n) // reported above
-	})
+	enterBatch()
+	defer exitBatch()
+	if e := s.entries[k]; e != nil {
+		e.Set(in)
+	}
+	changed(&s.all.n) // reported above
 	return true
 }
 
@@ -108,15 +111,15 @@ func (s *Set[K]) Clear() bool {
 	if len(s.keys) == 0 {
 		return false
 	}
-	Batch(func() {
-		for k := range s.keys {
-			if e := s.entries[k]; e != nil {
-				e.Set(false)
-			}
+	enterBatch()
+	defer exitBatch()
+	for k := range s.keys {
+		if e := s.entries[k]; e != nil {
+			e.Set(false)
 		}
-		clear(s.keys)
-		changed(&s.all.n) // reported above
-	})
+	}
+	clear(s.keys)
+	changed(&s.all.n) // reported above
 	return true
 }
 
@@ -126,31 +129,31 @@ func (s *Set[K]) Replace(keys ...K) {
 	if inOwned() {
 		checkWrite(&s.all.n)
 	}
-	Batch(func() {
-		next := make(map[K]struct{}, len(keys))
-		for _, k := range keys {
-			next[k] = struct{}{}
-		}
-		diff := false
-		for k := range s.keys {
-			if _, in := next[k]; !in {
-				diff = true
-				if e := s.entries[k]; e != nil {
-					e.Set(false)
-				}
+	enterBatch()
+	defer exitBatch()
+	next := make(map[K]struct{}, len(keys))
+	for _, k := range keys {
+		next[k] = struct{}{}
+	}
+	diff := false
+	for k := range s.keys {
+		if _, in := next[k]; !in {
+			diff = true
+			if e := s.entries[k]; e != nil {
+				e.Set(false)
 			}
 		}
-		for k := range next {
-			if _, was := s.keys[k]; !was {
-				diff = true
-				if e := s.entries[k]; e != nil {
-					e.Set(true)
-				}
+	}
+	for k := range next {
+		if _, was := s.keys[k]; !was {
+			diff = true
+			if e := s.entries[k]; e != nil {
+				e.Set(true)
 			}
 		}
-		s.keys = next
-		if diff {
-			changed(&s.all.n) // reported above
-		}
-	})
+	}
+	s.keys = next
+	if diff {
+		changed(&s.all.n) // reported above
+	}
 }

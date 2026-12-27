@@ -253,7 +253,7 @@ pulse := ui.Keyframes([]ui.Keyframe{
 })
 ```
 
-`ui.Loop(period, ease)` 在其组件存续期间反复从 0 走到 1。旋转指示器用 `spin := ui.Loop(time.Second, ui.Linear)`，转动 `360 * spin.Get()` 度。
+`ui.Loop(period, ease)` 在其组件存续期间反复从 0 走到 1。旋转指示器用 `spin := ui.Loop(time.Second, ui.Linear)`，转动 `360 * spin.Get()` 度。`c.DisableAnimations()` 不会让循环或任何永远重复的序列停下：它们没有可以立即到达的目标。永远重复的动画（循环、关键帧或时间线）在创建它的元素隐藏时会停住，例如在路由器保留的页面里，窗口也不会为它请求新的帧；元素再次显示时，它从时间推算出的位置继续。
 
 ### 时间线
 
@@ -288,7 +288,7 @@ ui.Button("Alert").OnClick(func() { ink.Set(s.Palette.Danger) })
 
 `Get`、`Peek`、`Target`、`Settled`、`Animate`、`Jump` 和 `Stop` 与动画数值的相同。改变颜色不会移动任何东西，因此在“减少动效”下它仍平滑地变化。静止时它就是给定的颜色，因此主题的颜色会跟随主题。
 
-在“减少动效”下，动画值立即到达目标，关键帧和时间线结束在最后的值，循环停在 1。对于不会在屏幕上移动任何东西的值，例如不透明度，设置 `Animation.NonMotion`、`KeyframeOptions.NonMotion` 或 `TimelineOptions.NonMotion` 让它们继续动画。
+在“减少动效”下，动画值立即到达目标，关键帧和时间线结束在最后的值，循环停在 1。永远重复的那些（包括循环）会在“减少动效”结束后再次播放。对于不会在屏幕上移动任何东西的值，例如不透明度，设置 `Animation.NonMotion`、`KeyframeOptions.NonMotion` 或 `TimelineOptions.NonMotion` 让它们继续动画。
 
 ## 帧循环
 
@@ -312,9 +312,34 @@ ui.Button("Stop").OnClick(spin.Stop)
 
 对于随时间运动的单个绘制，`Element.Draw` 也可以用 `p.Now()`、`p.AnimationFrame()` 和 `p.ReduceMotion()` 自己控制节奏（见[绘制](drawing.md#可见区域状态和逐帧动画)）。对于节奏较慢的工作，窗口的定时器（`c.After`，见[视图](views.md#窗口的服务)）只在到期时重绘。`examples/blackhole` 和 `examples/confetti` 靠帧循环运动；`examples/wind` 用定时器控制节奏。
 
+## 在一帧之后
+
+`ui.AfterFrame(fn)` 在窗口每次布局并呈现一帧之后运行 `fn`，只要调用它的组件还在。它用于那些位置取决于这一帧把其他东西放在哪里、又没有元素可以附着（`ui.AttachTo`，见[浮层](overlays.md)）的内容，例如 `Draw` 绘制的光标旁边的菜单：
+
+```go
+at := ui.NewSignal(ui.Point{})
+ui.AfterFrame(func() {
+	r := canvas.Bounds()
+	at.Set(ui.Point{X: r.X + caretX, Y: r.Y + caretY})
+})
+ui.Overlay(func() {
+	ui.Text("Suggestions").Style(s.Position(s.Absolute), s.Dynamic(func() s.Attr {
+		return s.Of(s.Left(at.Get().X), s.Top(at.Get().Y))
+	}))
+})
+```
+
+`fn` 设置的内容在下一帧中显示，把信号设为它已有的值则不请求帧。`AfterFrame` 自己不请求帧：静止的窗口什么也不运行。只需跟随元素的大小时，读取 `el.Size()`。
+
 ## 减少动效、不可见的窗口和测试
 
 桌面要求减少动效时（`c.Preferences().ReduceMotion`），移动东西的属性（`Pose`、`Position`、`Size`）立即跳到目标，而 `Colors`、`Opacity`、`Radius`、`Shadow` 和文本交叉淡化仍会平滑过渡。
+
+应用有自己的动效设置时（例如“减少动效：跟随系统、开、关”），把它传给 `c.SetMotion`：`ui.MotionReduced` 在桌面要求完整动效时也减少动效，`ui.MotionFull` 在桌面要求减少动效时也完整运动（Windows 的“调整为最佳性能”会为所有应用关闭动画），默认的 `ui.MotionSystem` 重新跟随桌面。此后 `c.Preferences().ReduceMotion` 表示窗口实际的做法，跟随它的所有动画都照此执行，包括滚轮滚动和 Markdown 的逐步显示：
+
+```go
+ui.Current().SetMotion(app.motion.Get()) // ui.MotionSystem、MotionReduced 或 MotionFull
+```
 
 窗口只在轨道移动时绘制动画帧，窗口不可见时不绘制任何帧（隐藏、最小化、位于另一个空间，或在 macOS 上被完全遮挡；浏览器的后台标签页；Windows 和 X11 上的最小化）。过渡按挂钟时间求解，因此窗口隐藏时正在运行的动画，在窗口回来时从时间所对应的位置继续。根据时间戳而不是帧数计算自定义动效，并把轮询或后台工作放在 goroutine 中，而不是 `Draw` 中。
 

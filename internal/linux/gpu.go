@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -11,11 +11,17 @@ import (
 // GTK 4 draws windows with its GSK renderer: with Vulkan or OpenGL, which
 // load the GPU's driver, where there is one. With a GPU, rendererEnv picks
 // GSK's Vulkan renderer, which composites native UI's frames, DMA-BUFs the
-// Vulkan renderer of package vulkan draws, without a copy, and turns GDK's
-// OpenGL off: GDK would otherwise make an EGL display to list the
-// DMA-BUFs it can show, loading Mesa's OpenGL driver (libgallium) beside
-// Vulkan's. GTK falls back to Cairo where Vulkan cannot draw. It keeps the
-// Vulkan loader from loading lavapipe, Mesa's Vulkan on the CPU, which
+// Vulkan renderer of package vulkan draws, without a copy. When WebKitGTK's
+// DMA-BUF renderer is off (WEBKIT_DISABLE_DMABUF_RENDERER set and not "0",
+// as Init sets by default), it also turns GDK's OpenGL off: GDK would
+// otherwise make an EGL display to list the DMA-BUFs it can show, loading
+// Mesa's OpenGL driver (libgallium) beside Vulkan's. When WebKitGTK's
+// DMA-BUF renderer is on (App.SetDMABUFRenderer or the user's
+// WEBKIT_DISABLE_DMABUF_RENDERER=0), GDK's OpenGL stays enabled: WebKitGTK's
+// AcceleratedBackingStore calls gdk_display_prepare_gl and silently falls
+// back to CPU rendering if GDK's GL is disabled, while GSK still renders
+// with Vulkan. GTK falls back to Cairo where Vulkan cannot draw. It keeps
+// the Vulkan loader from loading lavapipe, Mesa's Vulkan on the CPU, which
 // loads LLVM, unless MYGO_GPU=1 asks for the CPU's device: a window would
 // never draw with it beside the GPU's. Without a GPU, Mesa draws Vulkan
 // and OpenGL on the CPU (lavapipe and llvmpipe), loading LLVM and
@@ -39,12 +45,18 @@ func rendererEnv(getenv func(string) string, gpu bool, minor uint32) map[string]
 		env["GSK_RENDERER"] = "cairo"
 		if onGPU {
 			env["GSK_RENDERER"] = "vulkan"
-			disable, debug = "gl", "gl-disable"
+			if v := getenv("WEBKIT_DISABLE_DMABUF_RENDERER"); v != "" && v != "0" {
+				disable, debug = "gl", "gl-disable"
+			} else {
+				disable, debug = "", ""
+			}
 		}
-		if minor >= 16 {
-			env["GDK_DISABLE"] = disable
-		} else {
-			env["GDK_DEBUG"] = debug
+		if disable != "" {
+			if minor >= 16 {
+				env["GDK_DISABLE"] = disable
+			} else {
+				env["GDK_DEBUG"] = debug
+			}
 		}
 	}
 	if onGPU && getenv("MYGO_GPU") != "1" && getenv("VK_ICD_FILENAMES") == "" && getenv("VK_DRIVER_FILES") == "" &&

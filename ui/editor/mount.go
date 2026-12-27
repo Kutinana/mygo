@@ -66,6 +66,7 @@ func (ed *editor) mount(c *ui.Context, st *State, buf *Buffer, opts func() optio
 	ed.texts = l10n.In(c.Locale())
 	// The theme as the editor is made, which followOptions follows.
 	ed.uiTheme = ui.Untrack(c.Theme)
+	ed.windowTheme = ed.uiTheme
 	ed.init(buf, opts(), ed.uiTheme)
 	ed.sync()
 	ed.rows = map[int]*rowNode{}
@@ -85,7 +86,7 @@ func (ed *editor) mount(c *ui.Context, st *State, buf *Buffer, opts func() optio
 	// A read-only editor is a client too, which input methods leave
 	// (ReadOnly), for the pointer's cursor (PointerCursor).
 	root.TextInputClient(ed)
-	root.Access(ed.accessibility)
+	root.Multiline(true).AccessText(ed.accessText)
 	if _, diff := opts().decor.(*diffSide); diff {
 		// Its lines in view, each read as what it is.
 		if ed.accessLinesFn == nil {
@@ -93,13 +94,14 @@ func (ed *editor) mount(c *ui.Context, st *State, buf *Buffer, opts func() optio
 		}
 		root.AccessChildren(ed.accessLinesFn)
 	}
-	root.OnKey(ed.onKey).OnPointer(ed.onPointer).OnScroll(func(ev ui.ScrollEvent) bool { return ed.onScroll(ev.Distance()) }).
+	root.OnKey(ed.onKey).OnPointer(ed.onPointer).DragWhere(ed.fingerDrags).
+		OnScroll(func(ev ui.ScrollEvent) bool { return ed.onScroll(ev.Distance()) }).
 		OnHover(ed.onHover).OnFocus(ed.onFocus).ContextMenu(ed.menu).Draw(ed.paintBackground)
 	ed.root = root
 	root.Children(func() {
 		// The lines and the app's elements, under the carets and the
 		// scroll bars, under the parts.
-		ed.content = ui.Box().Placer(placedByEditor{})
+		ed.content = ui.Box().Placer(placedByEditor{}).Draw(ed.paintGutterBorder)
 		ed.content.Children(func() {
 			ed.lines = ui.Box().Placer(placedByEditor{})
 			ed.elemBox = ui.Box().Placer(placedByEditor{})
@@ -108,13 +110,36 @@ func (ed *editor) mount(c *ui.Context, st *State, buf *Buffer, opts func() optio
 		ed.mountParts(c)
 	})
 	root.Placer(ed)
-	ed.unwatch = buf.watch(ed.watchBuffer)
+	ed.unwatch = buf.watch(ed.watchBuffer(c))
 	ui.OnCleanup(func() {
 		if ed.mounts == mount {
 			ed.detach()
 		}
 	})
 	return root
+}
+
+// setBuffer switches a mounted editor to buf in place, keeping its
+// elements and moving its watcher to the new buffer.
+func (ed *editor) setBuffer(buf *Buffer) {
+	if ed.view.buf == buf {
+		return
+	}
+	if ed.unwatch != nil {
+		ed.unwatch()
+		ed.unwatch = nil
+	}
+	if ed.view.buf != nil {
+		if ed.markedActive {
+			ed.UnmarkText()
+		}
+		ed.resetForBuffer()
+	}
+	ed.view.setBuffer(buf)
+	ed.sync()
+	if ed.c != nil && buf != nil {
+		ed.unwatch = buf.watch(ed.watchBuffer(ed.c))
+	}
 }
 
 // detach lets go of the elements the editor was last made of, as they
@@ -125,24 +150,43 @@ func (ed *editor) detach() {
 		ed.unwatch = nil
 	}
 	ed.stopBlink()
+	ed.caretGlide = nil
+	ed.gesture = gesture{}
+	ed.scrollbar = scrollbarDrag{}
 	ed.root, ed.content, ed.overlay, ed.c = ui.Element{}, ui.Element{}, ui.Element{}, nil
 	ed.rows = nil
 }
 
-// watchBuffer hears of the buffer's edits, from any goroutine, and of
-// what its highlighter found: the editor follows them in the next frame.
-func (ed *editor) watchBuffer(edit bool) {
-	c := ed.c
+// watchBuffer returns what hears of the buffer's edits, from any
+// goroutine, and of what its highlighter found: the editor follows them
+// in the next frame. It posts to c, the editor's as it starts watching,
+// as ed.c changes on the main thread only.
+func (ed *editor) watchBuffer(c *ui.Context) func(edit bool) {
+	return func(edit bool) {
+		ed.followBuffer(c, edit)
+	}
+}
+
+// followBuffer has the editor follow an edit of its buffer, or what its
+// highlighter found, in the next frame of c. A post that comes as the
+// editor detaches, or once it is mounted elsewhere, finds ed.c no longer
+// c and leaves it.
+func (ed *editor) followBuffer(c *ui.Context, edit bool) {
 	if c == nil {
 		return
 	}
 	c.Post(func() {
-		if ed.c == nil {
+		if ed.c != c {
 			return
 		}
 		if edit && ed.view.buf != nil && ed.view.version == ed.view.buf.Version() {
 			// The editor's own edit, which it follows already.
 			return
+		}
+		if !edit {
+			// The highlighter found tokens anew: cached lines may have
+			// new tokens and brackets may be in strings now, or out.
+			ed.view.syncHLRev()
 		}
 		ed.update()
 	})
@@ -151,6 +195,9 @@ func (ed *editor) watchBuffer(edit bool) {
 // update has the editor show its state in the next frame: it places its
 // lines again, which paint again only where what they show changed.
 func (ed *editor) update() {
+	for _, m := range ed.minimaps {
+		m.el.Relayout()
+	}
 	if ed.c == nil || !ed.root.Valid() {
 		return
 	}
@@ -165,17 +212,19 @@ func (ed *editor) update() {
 	ed.notifyChanges()
 }
 
-// track has a binding reading the editor's text or selections follow
-// them (State.Version, CursorPos, Selections).
+// track has a binding reading the editor's text, selections or
+// composition follow them (State.Version, CursorPos, Selections,
+// Composing). Reading them may notify
+// of the app's edit while the binding runs, a write the graph expects.
 func (ed *editor) track() {
 	if ed.changes == nil {
-		ed.changes = reactive.NewSignal(uint64(0))
+		ed.changes = reactive.NewSignal(uint64(0)).OwnedWrite()
 	}
 	ed.changes.Get()
 }
 
-// notifyChanges runs the bindings following the editor when its text or
-// selections changed: none until one reads them.
+// notifyChanges runs the bindings following the editor when its text,
+// selections or composition changed: none until one reads them.
 func (ed *editor) notifyChanges() {
 	if ds, ok := ed.o.decor.(*diffSide); ok {
 		// A diff's side: the changes follow its edits.
@@ -192,9 +241,57 @@ func (ed *editor) notifyChanges() {
 		h = h*31 + uint64(s.anchor)
 		h = h*31 + uint64(s.head)
 	}
+	if ed.markedActive {
+		// The composition, as State.Composing and MarkedRange read it:
+		// committing the text composed leaves the text as it was.
+		h = h*31 + 1
+		for _, m := range ed.marked {
+			h = h*31 + uint64(m.Start)
+			h = h*31 + uint64(m.End)
+		}
+	}
 	if h != ed.changedKey {
 		ed.changedKey = h
 		ed.changes.Set(ed.changes.Peek() + 1)
+	}
+}
+
+type scrollSnapshot struct {
+	scrollY float64
+	scrollX float32
+	maxX    float32
+	shown   [2]int
+}
+
+func (ed *editor) scrollState() scrollSnapshot {
+	return scrollSnapshot{
+		scrollY: ed.scrollY,
+		scrollX: ed.scrollX,
+		maxX:    ed.laidScrollX(),
+		shown:   ed.shown,
+	}
+}
+
+// trackScroll has a binding reading the editor's scroll offsets or visible
+// lines follow them (State.ScrollY, ScrollX, MaxScrollX, VisibleLines).
+func (ed *editor) trackScroll() {
+	if ed.scrollChanges == nil {
+		ed.scrollChanges = reactive.NewSignal(uint64(0)).OwnedWrite()
+		ed.scrollKey = ed.scrollState()
+	}
+	ed.scrollChanges.Get()
+}
+
+// notifyScroll runs the bindings following the editor's scroll or viewport
+// when ScrollY, ScrollX, MaxScrollX or VisibleLines changed: none until one
+// reads them.
+func (ed *editor) notifyScroll() {
+	if ed.scrollChanges == nil {
+		return
+	}
+	if cur := ed.scrollState(); cur != ed.scrollKey {
+		ed.scrollKey = cur
+		ed.scrollChanges.Set(ed.scrollChanges.Peek() + 1)
 	}
 }
 
@@ -237,7 +334,7 @@ func (ed *editor) Place(w, h float32) {
 		ed.find.update(ed)
 	}
 	if ed.blinkAgain {
-		ed.blinkStart, ed.blinkAgain = ed.frameNow, false
+		ed.blinkAgain = false
 		ed.caretsOn = true
 		ed.startBlink()
 	}
@@ -296,6 +393,7 @@ func (ed *editor) Place(w, h float32) {
 		ed.scrollX, ed.unclampedX = ed.unclampedX, 0
 	}
 	ed.scrollX = max(0, min(ed.scrollX, ed.maxScrollX()))
+	ed.followSticky()
 	ed.frame = frame{}
 	ed.frame.first, ed.frame.last = first, last
 	ed.prepare(&ed.frame)
@@ -358,12 +456,15 @@ func (ed *editor) Place(w, h float32) {
 	if k := ed.backgroundKey(w, h); k != ed.bgPainted {
 		ed.bgPainted = k
 		ed.root.Repaint()
+		ed.content.Repaint()
 	}
 	ed.placeParts(w, h)
 	ed.syncParts()
+	ed.followMinimaps()
 	if ed.afterPlace != nil {
 		ed.afterPlace()
 	}
+	ed.notifyScroll()
 	if v.approx || more {
 		// The highlighter or the wraps have more to do: another frame
 		// shows what they find.
@@ -507,12 +608,24 @@ func (ed *editor) followOptions() {
 	if ed.opts != nil {
 		ed.o = ed.opts()
 	}
+	ed.view.semantic.set(ed.o.semantic)
+	ed.view.bracketColors = ed.o.bracketColors
+	if ed.view.invisibles == ed.o.noInvisibles {
+		// The boxes take room: the lines are laid out anew, and paint again.
+		ed.view.setInvisibles(!ed.o.noInvisibles)
+		ed.lookGen++
+	}
 	if ed.c == nil {
 		return
 	}
+	// uiTheme is not the window's while it is drawn inactive, but the copy
+	// of it with its accent faded (followTheme).
 	t := ed.c.Theme()
-	if t != ed.uiTheme || ed.o.theme != ed.themeOpt || ed.theme == nil {
-		ed.uiTheme, ed.themeOpt = t, ed.o.theme
+	if t != ed.windowTheme || ed.o.theme != ed.themeOpt || ed.theme == nil {
+		if t != ed.windowTheme {
+			ed.windowTheme, ed.uiTheme = t, t
+		}
+		ed.themeOpt = ed.o.theme
 		ed.theme = ed.o.theme.resolve(ed.uiTheme)
 		ed.view.setTheme(ed.theme)
 		ed.lookGen++
@@ -558,6 +671,7 @@ func (ed *editor) optionsKey() uint64 {
 	h.int(int(o.indent))
 	h.bool(o.wrap)
 	h.int(o.wrapColumn)
+	h.int(int(o.textAlign))
 	h.int(int(o.lineNumbers))
 	h.int(int(o.whitespace))
 	h.int(len(o.wrapGuides))
@@ -565,14 +679,21 @@ func (ed *editor) optionsKey() uint64 {
 		h.int(g)
 	}
 	h.bool(o.indentGuides)
+	h.bool(o.bracketColors)
 	h.bool(o.folding)
 	h.bool(o.activeLine)
 	h.int(int(o.cursorShape))
 	h.str(o.placeholder)
-	h.int(len(o.gutterMarks))
-	for _, m := range o.gutterMarks {
-		h.int(m.Line)
-		h.color(m.Color)
+	h.bool(o.markColumn)
+	h.color(o.markHint.Color)
+	h.int(int(o.markHint.Icon))
+	for _, ms := range [2][]GutterMark{o.gutterMarks, o.outerMarks} {
+		h.int(len(ms))
+		for _, m := range ms {
+			h.int(m.Line)
+			h.color(m.Color)
+			h.int(int(m.Icon))
+		}
 	}
 	h.int(len(o.backgrounds))
 	for _, b := range o.backgrounds {
@@ -589,6 +710,7 @@ func (ed *editor) optionsKey() uint64 {
 	h.bool(o.keepScrollbars)
 	h.bool(o.hideScrollbars)
 	h.bool(o.noScrollbar)
+	h.bool(o.noScrollbarCarets)
 	bs := ed.barStyle
 	h.f32(bs.TrackWidth)
 	h.f32(bs.ThumbWidth)
@@ -596,13 +718,16 @@ func (ed *editor) optionsKey() uint64 {
 	h.bool(bs.Square)
 	h.bool(bs.Flush)
 	h.f32(bs.MinLength)
+	h.f32(bs.MaxLengthRatio)
 	h.color(bs.Track)
 	h.color(bs.Thumb)
 	h.color(bs.Hover)
 	h.color(bs.Active)
 	h.int(o.minDigits)
+	h.f32(o.gutterPad)
+	h.int(int(o.wrapIndent))
 	h.bool(o.signs)
-	h.bool(o.diffBase != nil)
+	h.bool(o.diffBase != nil || o.changeColumn)
 	h.bool(ed.toggledWrap)
 	h.bool(ed.toggledNumbers)
 	return h.sum()
@@ -638,6 +763,14 @@ func (h *hasher) bool(b bool) {
 func (h *hasher) color(c style.Color) { h.int(int(c.R) | int(c.G)<<8 | int(c.B)<<16 | int(c.A)<<24) }
 func (h *hasher) sum() uint64         { return h.h.Sum64() }
 
+// hashInlayColors adds the colors of l's inlays to h: a color set
+// alone repaints the same displayed text.
+func (v *view) hashInlayColors(h *hasher, l *lineLayout) {
+	for _, in := range v.inlaysIn(l.start, l.start+len(l.text)) {
+		h.color(in.color)
+	}
+}
+
 // rowKey hashes what the row of line paints: its text and tokens, the
 // look of the editor, and what of the selections, matches, brackets,
 // diagnostics and gutter falls on it. A row whose key is unchanged keeps
@@ -668,6 +801,12 @@ func (ed *editor) rowKey(line int, g lineGeometry) uint64 {
 	h.int(int(ed.o.whitespace))
 	l := v.line(line)
 	h.str(l.disp)
+	// What its spaces show: a tab, an invisible character in its box or
+	// plain ones can show the same text.
+	for _, s := range l.segs {
+		h.int(s.disp)
+		h.int(int(s.kind))
+	}
 	h.int(len(l.rows))
 	for _, r := range l.rows {
 		h.int(r.from)
@@ -678,11 +817,24 @@ func (ed *editor) rowKey(line int, g lineGeometry) uint64 {
 		h.int(t.End)
 		h.int(int(t.Kind))
 	}
+	v.hashInlayColors(h, l)
 	h.f32(l.rowHeight)
+	if v.bracketColors {
+		depth, known := ed.bracketDepth(line)
+		h.int(depth)
+		h.bool(known)
+	}
 	// Offsets relative to the line's start, which an edit above moves.
 	a, z := l.start, l.start+len(l.text)
+	for _, t := range v.semantic.between(a, z) {
+		if t.Start < z && t.End > a {
+			h.int(max(t.Start, a) - a)
+			h.int(min(t.End, z) - a)
+			h.int(int(t.Kind))
+		}
+	}
 	// The gutter: the number, the caret's line, marks, folds, changes.
-	cur := v.text.LineOf(ed.primary().head)
+	cur := f.primaryLine
 	n := line + 1
 	if ed.o.decor != nil {
 		n = ed.o.decor.number(line)
@@ -695,12 +847,14 @@ func (ed *editor) rowKey(line int, g lineGeometry) uint64 {
 	for _, m := range ed.o.gutterMarks {
 		if m.Line == line {
 			h.color(m.Color)
+			h.int(int(m.Icon))
 		}
 	}
-	if ed.o.folding && ed.o.decor == nil {
-		h.bool(ed.isFolded(line))
-		hovered := ed.pointerIn && ed.pointer.X < ed.gutterW
-		h.bool(hovered && ed.foldable(line))
+	h.bool(ed.markHintLine(line))
+	folded, visible := ed.foldMarker(line)
+	h.bool(visible)
+	if visible {
+		h.bool(folded)
 		h.bool(line == ed.hoverLine)
 	}
 	if ed.gitDiff != nil {
@@ -714,14 +868,33 @@ func (ed *editor) rowKey(line int, g lineGeometry) uint64 {
 		h.color(s.bar)
 		h.bool(s.stripes)
 		h.str(s.sign)
+		h.color(s.edgeTop)
+		h.color(s.edgeBottom)
 		for _, w := range ed.o.decor.words(line) {
 			h.int(w.start)
 			h.int(w.end)
 		}
+		if ds, ok := ed.o.decor.(*diffSide); ok {
+			above, below := v.heights.blocksOf(line)
+			for _, blks := range [][]block{above, below} {
+				for i := range blks {
+					b := &blks[i]
+					h.int(int(b.kind))
+					h.f32(b.height)
+					switch b.kind {
+					case blockSpacer:
+						// Blank or hatched.
+						h.int(b.from)
+					case blockDeleted:
+						ds.hashDeleted(h, b)
+					}
+				}
+			}
+		}
 	}
 	// The selections, compositions, matches, brackets, diagnostics and the
 	// link on the line.
-	for _, s := range ed.sels {
+	for _, s := range selectionsIn(ed.sels, a, z) {
 		if !s.empty() && s.end() >= a && s.start() <= z {
 			h.int(max(s.start(), a-1) - a)
 			h.int(min(s.end(), z+1) - a)
@@ -793,27 +966,58 @@ func (ed *editor) rowKey(line int, g lineGeometry) uint64 {
 	return h.sum()
 }
 
-// overlayKey hashes what the overlay paints: the carets and the scroll
-// bars.
+// resolveColor resolves a theme or adaptive color for hashing so changes
+// between Palette tokens or LightDark colors produce distinct overlay keys.
+func (ed *editor) resolveColor(c style.Color) style.Color {
+	if ed.uiTheme != nil {
+		return ed.uiTheme.Resolve(c)
+	}
+	return c
+}
+
+// overlayKey hashes what the overlay paints: the carets and the scroll bars.
 func (ed *editor) overlayKey() uint64 {
 	h := ed.hash
 	if h == nil {
 		h = newHasher()
 		ed.hash = h
 	}
+	sticky := ed.stickyKeys()
 	h.h.Reset()
 	h.int(ed.lookGen)
 	h.bool(ed.caretsOn)
 	h.bool(ed.focused)
 	h.int(int(ed.o.cursorShape))
+	if ed.o.smoothCaret {
+		h.bool(true)
+		h.bool(ed.gesture.active)
+		h.bool(ed.markedActive)
+	}
 	h.f32(ed.r.W)
 	h.f32(ed.r.H)
 	h.f64(ed.scrollY)
 	h.f32(ed.scrollX)
 	h.f32(ed.textX)
 	if ed.caretsOn || ed.o.cursorShape == CursorBlock {
+		var a, z int
+		visibleOnly := len(ed.sels) > maxScrollbarCarets
+		if visibleOnly {
+			a, z = ed.view.text.LineStart(ed.shown[0]), ed.view.text.LineEnd(ed.shown[1])
+		}
 		for _, s := range ed.sels {
+			if visibleOnly && (s.head < a || s.head > z) {
+				// These carets neither paint nor mark the scrollbar.
+				// Keep their line and shape measurements, but do not
+				// calculate geometry just to hash an invisible caret.
+				ed.keepOffscreenCaret(s.head)
+				continue
+			}
 			cr, ok := ed.caretRect(s.head)
+			if ed.o.smoothCaret {
+				h.int(s.id)
+				h.int(s.head)
+				h.bool(s.empty())
+			}
 			h.bool(ok)
 			h.f32(cr.X)
 			h.f32(cr.Y)
@@ -823,22 +1027,70 @@ func (ed *editor) overlayKey() uint64 {
 	}
 	h.f64(ed.scrollMax())
 	h.f32(ed.contentWidth())
+	for i := range ed.sticky {
+		h.int(int(sticky[i]))
+	}
 	h.bool(ed.pointerIn)
+	h.bool(ed.barsHovered())
 	h.int(int(ed.region))
 	h.bool(ed.scrollbar.active)
 	h.bool(ed.scrollbar.horizontal)
 	h.bool(ed.find.open)
 	h.int(len(ed.find.matches))
-	h.int(len(ed.diags))
 	h.int(len(ed.sels))
 	if ed.view.buf != nil {
 		h.int(int(ed.view.version))
 	}
+	vBar, hBar := ed.scrollbars()
+	h.bool(vBar)
+	h.bool(hBar)
+	if vBar {
+		h.int(int(ed.view.heights.version))
+		h.int(int(ed.view.heights.wraps.version))
+		if ds, isDiff := ed.o.decor.(*diffSide); isDiff {
+			h.int(int(ds.d.model.version))
+			h.int(ds.d.blocksV)
+			h.int(int(ds.d.Layout))
+			h.bool(ds.d.Connectors)
+			h.bool(ds.d.Editable)
+			oldH := &ds.d.eds[0].view.heights
+			if ds.d.Layout == DiffUnified {
+				oldH = &ds.d.oldView.heights
+			}
+			h.int(int(oldH.version))
+			h.int(int(oldH.wraps.version))
+			marks := ds.d.ScrollMarks[:min(len(ds.d.ScrollMarks), maxScrollMarks)]
+			h.int(len(marks))
+			for _, m := range marks {
+				h.int(int(m.Side))
+				h.int(m.Start)
+				h.int(m.End)
+				h.color(ed.resolveColor(m.Color))
+			}
+		} else if gd := ed.gitDiff; gd != nil {
+			h.bool(true)
+			h.int(int(gd.d.version))
+		} else {
+			h.bool(false)
+		}
+		marks := ed.o.scrollMarks[:min(len(ed.o.scrollMarks), maxScrollMarks)]
+		h.int(len(marks))
+		for _, m := range marks {
+			h.int(m.Start)
+			h.int(m.End)
+			h.color(ed.resolveColor(m.Color))
+		}
+		diags := ed.diags[:min(len(ed.diags), 2001)]
+		h.int(len(diags))
+		for _, d := range diags {
+			h.int(d.Start)
+			h.int(int(d.Severity))
+		}
+	}
 	return h.sum()
 }
 
-// backgroundKey hashes what the editor's own element paints under its
-// lines.
+// backgroundKey hashes the background and gutter border under the lines.
 func (ed *editor) backgroundKey(w, h float32) uint64 {
 	hs := ed.hash
 	hs.h.Reset()
@@ -847,6 +1099,7 @@ func (ed *editor) backgroundKey(w, h float32) uint64 {
 	hs.f32(h)
 	hs.f32(ed.gutterW)
 	hs.color(ed.theme.Background)
+	hs.bool(ed.theme.Transparent)
 	return hs.sum()
 }
 
@@ -854,6 +1107,9 @@ func (ed *editor) backgroundKey(w, h float32) uint64 {
 
 func (ed *editor) onKey(k ui.KeyEvent) bool {
 	ed.followOptions()
+	if !ed.root.Focused() && !ed.takesInnerKey(k) {
+		return false
+	}
 	if ed.markedActive && k.Mods&^ui.Shift == 0 && k.Key != ui.KeyUnknown {
 		// What an input method composes takes its keys, as Enter
 		// choosing a candidate.
@@ -889,14 +1145,18 @@ func (ed *editor) PointerCursor(x, y float32) style.CursorShape {
 		return 0
 	}
 	ed.followOptions()
-	if ed.input(InputEvent{Kind: InputPointerMove, X: x, Y: y, Mods: ed.c.Modifiers(), Time: ed.now()}) {
+	if ed.input(InputEvent{Kind: InputPointerMove, X: x, Y: y, Button: -1, Mods: ed.c.Modifiers(), Time: ed.now()}) {
 		ed.afterInput()
 	}
 	ed.armHover()
 	switch {
-	case ed.link[1] > ed.link[0]:
+	case ed.link[1] > ed.link[0], y < ed.stickyHeight():
 		return style.CursorPointer
 	case ed.region == regionText:
+		// A fold's placeholder unfolds when clicked (pointerDown).
+		if _, ok := ed.foldPlaceholderAt(ed.toContent(x, y)); ok {
+			return style.CursorPointer
+		}
 		return style.CursorText
 	}
 	return style.CursorDefault
@@ -915,6 +1175,7 @@ func (ed *editor) onHover(in bool) {
 	}
 	// The pointer left: the scroll bars' thumbs go, and what rested.
 	ed.pointerIn = false
+	ed.markTip = ""
 	ed.hoverLine = -1
 	ed.link = [2]int{}
 	h := &ed.hover
@@ -933,21 +1194,25 @@ func (ed *editor) onFocus(on bool) {
 	if ed.focusHook != nil {
 		ed.focusHook(on)
 	}
-	ed.blinkStart = ed.now()
 	if on {
 		ed.caretsOn = true
 		ed.startBlink()
 	} else {
 		ed.stopBlink()
 		ed.caretsOn = false
+		ed.caretGlide = nil
 		// A press on a completion takes the focus as it chooses it: the
 		// list closes after, if the editor has not the keyboard again.
-		ed.c.Post(func() {
-			if !ed.focused && ed.complete.open() {
-				ed.complete.close()
-				ed.update()
-			}
-		})
+		if ed.c != nil {
+			ed.c.Post(func() {
+				if !ed.focused && ed.complete.open() {
+					ed.complete.close()
+					ed.update()
+				}
+			})
+		} else if ed.complete.open() {
+			ed.complete.close()
+		}
 		ed.gesture.active = false
 		if ed.markedActive {
 			ed.UnmarkText()
@@ -976,13 +1241,19 @@ func (ed *editor) now() time.Time {
 // blinkInterval is how long the caret shows and hides, as Zed's.
 const blinkInterval = 500 * time.Millisecond
 
-// startBlink shows the carets, and blinks them from now on while the
-// editor has the keyboard.
+// blinkFor is how long the carets blink after a key typed, a move of the
+// caret or the focus coming: then they stay shown, and the window sleeps.
+const blinkFor = 30 * time.Second
+
+// startBlink shows the carets, and blinks them from now on for blinkFor
+// while the editor has the keyboard, then leaves them shown so the window
+// sleeps.
 func (ed *editor) startBlink() {
 	ed.stopBlink()
 	if ed.c == nil || !ed.focused || ed.o.cursorShape == CursorNone {
 		return
 	}
+	ed.blinkStart = ed.now()
 	ed.blinkGen++
 	gen := ed.blinkGen
 	var tick func()
@@ -990,14 +1261,29 @@ func (ed *editor) startBlink() {
 		if gen != ed.blinkGen || ed.c == nil {
 			return
 		}
-		if ed.gesture.active {
-			ed.caretsOn = true
-		} else {
-			ed.caretsOn = !ed.caretsOn
+		ed.blinkCancel = nil
+		if !ed.focused || ed.o.cursorShape == CursorNone {
+			return
 		}
-		ed.overlayPainted = 0
-		if ed.overlay.Valid() {
-			ed.overlay.Repaint()
+		if ed.now().Sub(ed.blinkStart) >= blinkFor {
+			// It has blinked long enough: the carets stay shown, asking
+			// for no frames until a key or a move starts them again.
+			if !ed.caretsOn {
+				ed.caretsOn = true
+				ed.overlayPainted = 0
+				if ed.overlay.Valid() {
+					ed.overlay.Repaint()
+				}
+			}
+			return
+		}
+		on := ed.gesture.active || !ed.caretsOn
+		if on != ed.caretsOn {
+			ed.caretsOn = on
+			ed.overlayPainted = 0
+			if ed.overlay.Valid() {
+				ed.overlay.Repaint()
+			}
 		}
 		ed.blinkCancel = ed.c.After(blinkInterval, tick)
 	}
@@ -1020,7 +1306,7 @@ func (ed *editor) menu(m *ui.Menu) {
 	ro := ed.o.readOnly
 	run := func(cmd Command) func() {
 		return func() {
-			ed.retry(func() bool { return ed.run(cmd) })
+			ed.runRetried(cmd)
 			ed.afterInput()
 		}
 	}

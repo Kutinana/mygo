@@ -57,8 +57,8 @@ type app struct {
 	videoNow *ui.Signal[videoplayer.State]
 
 	// Keyboards.
-	email, password, code, phone, url, amount, search, notes *ui.Signal[string]
-	searched                                                 *ui.Signal[string]
+	username, email, password, code, phone, url, amount, search, notes *ui.Signal[string]
+	searched                                                           *ui.Signal[string]
 
 	// System.
 	link    *ui.Signal[string]
@@ -79,7 +79,7 @@ func newApp() *app {
 		refreshing: ui.NewSignal(false), rows: ui.NewSignalFunc[[]string](nil, slices.Equal),
 		page: ui.NewSignal(0), zoom: ui.NewSignal(mobile.Zoom{}), overPage: ui.NewSignal(0),
 		videoNow: ui.NewSignal(videoplayer.State{}),
-		email:    ui.NewSignal(""), password: ui.NewSignal(""), code: ui.NewSignal(""), phone: ui.NewSignal(""),
+		username: ui.NewSignal(""), email: ui.NewSignal(""), password: ui.NewSignal(""), code: ui.NewSignal(""), phone: ui.NewSignal(""),
 		url: ui.NewSignal(""), amount: ui.NewSignal(""), search: ui.NewSignal(""), notes: ui.NewSignal(""),
 		searched: ui.NewSignal(""),
 		link:     ui.NewSignal(""), bars: ui.NewSignal(false), status: ui.NewSignal(""),
@@ -112,7 +112,7 @@ var (
 func row(o mobile.RowOptions, fn func()) ui.Element {
 	r := mobile.ListRow(o)
 	if fn != nil {
-		r.OnClick(fn)
+		r.OnClick(fn).Focusable()
 	}
 	return r
 }
@@ -307,6 +307,7 @@ func field(label string, value *ui.Signal[string]) *ui.TextInputElement {
 func (a *app) keyboards() {
 	ui.ScrollView().Style(fill).Children(func() {
 		ui.Column().Style(s.Padding(16), s.Gap(12)).Children(func() {
+			field("Username", a.username).Keyboard(ui.KeyboardASCII).ReturnKey(ui.ReturnNext)
 			field("Email", a.email).Keyboard(ui.KeyboardEmail).Autofill(ui.AutofillEmail).ReturnKey(ui.ReturnNext).
 				Capitalize(ui.CapitalizeNone).Autocorrect(false)
 			field("Password", a.password).Autofill(ui.AutofillPassword).ReturnKey(ui.ReturnNext)
@@ -382,7 +383,7 @@ func (a *app) system() {
 							s := fn(context.Background())
 							c.Post(func() { a.result(title, s) })
 						}()
-					})
+					}).Focusable()
 				}
 				run("Where am I", func(ctx context.Context) string {
 					f, err := location.Current(ctx)

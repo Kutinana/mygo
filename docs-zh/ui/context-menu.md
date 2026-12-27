@@ -2,7 +2,7 @@
 
 <!-- preview context-menu 180 -->
 
-`Element.ContextMenu` 为元素提供一个菜单：右键单击元素（macOS 上按住 Control 单击）时在单击处打开，在触摸屏上长按时也会打开；元素或其后代具有焦点时，按菜单键或 Shift+F10 则在元素下方打开。构建函数在每次菜单打开时运行，读取应用的当前状态但不跟随它（信号用 `Peek`）；每个菜单项的 `OnClick` 在菜单关闭后运行：
+`Element.ContextMenu` 为元素提供一个菜单：右键单击元素（macOS 上按住 Control 单击）时在单击处打开，在触摸屏上长按时也会打开；元素或其后代具有焦点时，按菜单键或 Shift+F10 则在元素下方打开。构建函数在每次菜单打开时运行，读取应用的当前状态（信号用 `Peek`：系统菜单在显示期间不会变化，而绘制的菜单会[跟随](#跟随应用的状态)它用 `Get` 读取的内容）；每个菜单项的 `OnClick` 在菜单关闭后运行：
 
 ```go
 row.ContextMenu(func(m *ui.Menu) {
@@ -94,6 +94,28 @@ card.PopoverMenu(func(m *ui.Menu) {
 - Right 打开子菜单，Left 关闭它；指针悬停在菜单项上会高亮它并打开其子菜单。
 - Enter 和 Space 选择高亮的项；Escape 先关闭最上层的子菜单，再关闭菜单；Tab 和在外部按下会关闭菜单，外部的按下事件被吞掉。
 
+### 跟随应用的状态
+
+绘制的菜单显示期间，会跟随其构建函数用 `Get` 读取的信号：信号变化时函数再次运行，菜单显示它这时添加的菜单项。顶部那些没有变化的菜单项的行会保留，连同其 `Content` 中的内容，因此第一个菜单项 `Content` 中的输入框能在用户键入时筛选其后的菜单项，并保留自己的文本和焦点：
+
+```go
+query := ui.NewSignal("")
+branch.PopoverMenuButton(func(m *ui.Menu) {
+	m.Item("Filter").Content(func(ui.MenuItemContent) {
+		ui.TextInput(query).Label("Filter branches")
+	})
+	for _, b := range branches {
+		if strings.Contains(b, query.Get()) {
+			m.Item(b).OnClick(func() { checkout(b) })
+		}
+	}
+})
+```
+
+高亮留在原来的菜单项上、留在同一 `ID` 的菜单项上，或移到现在处于其位置的菜单项上；没有菜单项的菜单会关闭。菜单保持打开时的外观（`m.Style`、`m.ItemStyle`、`m.SeparatorStyle`、`m.MaxWidth`）。
+
+### 样式
+
 绘制的菜单立即出现和消失。`m.Style` 在主题外观之上设置菜单面板及其子菜单面板的样式：圆角、颜色或自己的动效：
 
 ```go
@@ -106,6 +128,14 @@ m.Style(s.Radius(12), ui.Animate(&ui.Transition{Animation: ui.Snappy}),
 ```go
 m.ItemStyle(s.Padding(2, 8), s.Radius(6))
 m.SeparatorStyle(s.Margin(4, 8))
+```
+
+高亮颜色来自主题的 `MenuHighlight` 和其上的文字颜色 `MenuHighlightText`；留空（零值）时分别是主题的 `Accent` 和 `AccentText`，如同系统菜单使用强调色高亮。如果希望菜单高亮像行悬停那样显示，只需设置这两个字段，窗口中绘制的每个菜单（包括文本框菜单，以及选择器和组合框的选项）都会使用它们，而按钮和勾选控件仍保留强调色：
+
+```go
+theme := ui.LightTheme()
+theme.MenuHighlight, theme.MenuHighlightText = s.Palette.SurfaceHover, s.Palette.Text
+c.SetTheme(theme)
 ```
 
 ### 窗口的每个菜单

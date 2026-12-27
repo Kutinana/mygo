@@ -22,7 +22,7 @@ func dragCard(t *testing.T, tt *Tester) Rect {
 
 // dragTrack returns the spring of id's offset going to rest, if any.
 func dragTrack(tt *Tester, id nodeID) *track {
-	m := tt.e.ext[id].motion
+	m := tt.e.ext[id].more.motion
 	if m == nil {
 		return nil
 	}
@@ -179,7 +179,7 @@ func TestDraggableCatchesItMoving(t *testing.T) {
 	tt := dragTester(offset, DraggableOptions{Animation: Animation{Duration: 160 * time.Millisecond, Ease: Linear}}, &clicks)
 	offset.Set(Point{X: 200})
 	tt.Frame()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		tt.Frame()
 	}
 	at := dragCard(t, tt).X

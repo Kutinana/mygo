@@ -335,7 +335,7 @@ func TestFocusRevealsClientCaret(t *testing.T) {
 			Box().Style(style.Height(500), style.NoShrink(true))
 		})
 	}, 300, 200)
-	y := func() float32 { return tt.e.x(view.node()).scrollY }
+	y := func() float32 { return tt.e.x(view.node()).scroll.scrollY }
 	scroll := func(to float32) {
 		tt.e.handle(func() { view.ScrollTo(0, to) })
 		tt.Frame()
@@ -378,7 +378,7 @@ func TestSpaceInTextClientDoesNotScroll(t *testing.T) {
 			Box().Style(style.Height(2000), style.NoShrink(true))
 		})
 	}, 300, 200)
-	y := func() float32 { return tt.e.x(view.node()).scrollY }
+	y := func() float32 { return tt.e.x(view.node()).scroll.scrollY }
 	tt.Key(0, KeySpace)
 	tt.Type(" ")
 	if c.text != " " || y() != 0 {
@@ -417,7 +417,7 @@ func TestSpaceScrollsOnlyWithoutTextFocus(t *testing.T) {
 			Box().Style(style.Height(2000), style.NoShrink(true))
 		})
 	}, 300, 200)
-	y := func() float32 { return tt.e.x(view.node()).scrollY }
+	y := func() float32 { return tt.e.x(view.node()).scroll.scrollY }
 	tt.Key(0, KeySpace)
 	tt.Type(" ")
 	tt.Advance(time.Second)
@@ -462,7 +462,7 @@ func (c *commandClient) Command(name string, run bool) bool {
 // menu's commands, as a text input has, with items of its own; choosing
 // one comes to the client as the Edit menu's command does.
 func TestTextInputClientEditMenu(t *testing.T) {
-	c := &commandClient{primitiveClient: primitiveClient{text: "some text", selection: TextInputSelection{Range: TextInputRange{Start: 0, End: 4}}}}
+	c := &commandClient{text: "some text", selection: TextInputSelection{Range: TextInputRange{Start: 0, End: 4}}}
 	view := func(menu func(m *Menu)) func() {
 		return func() {
 			Box().Style(style.Width(250), style.Height(80)).TextInputClient(c).ContextMenu(menu)

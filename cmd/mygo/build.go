@@ -32,13 +32,15 @@ mygo.json, then compiles the app with the frontendDist files embedded, served
 at mygo://localhost/. macOS gets a signed .app bundle and a
 "<slug>-<version>-<arch>.dmg" disk image (slug in mygo.json, by default
 the name in lower case), without the arch for darwin/universal, whose
-window invites dragging the app to Applications; other platforms get an
+window invites dragging the app to Applications, and with "pkg" in
+macos.formats an installer package of it; other platforms get an
 executable. Linux also gets the app as
 <slug>-<version>-linux-<arch>.tar.gz with install.sh, which installs it
 for the user in ~/.local, where it can update itself, and the packages of
-linux.formats in mygo.json, by default all of them: a Debian package, an
-RPM package and a PKGBUILD, from which makepkg -si packages the archive
-for Arch Linux and installs it. The contents of the
+linux.formats in mygo.json, by default all but the AppImage: a Debian
+package, an RPM package and a PKGBUILD, from which makepkg -si packages
+the archive for Arch Linux and installs it; "appimage" adds an AppImage
+of amd64 and arm64 builds, which updates itself. The contents of the
 resources directory and the resources listed in mygo.json are copied into
 the bundle's Contents/Resources, or next to the executable, and the programs
 among them are signed with the app. Directories of resources named after a
@@ -58,7 +60,8 @@ Off a Mac, macos.signCommand signs the app instead, e.g. with rcodesign,
 before the update files take it.
 
 With updates in mygo.json and the key of mygo keygen in
-MYGO_UPDATER_PRIVATE_KEY, each platform also gets a signed update archive,
+MYGO_UPDATER_PRIVATE_KEY (and those of updates.publicKeys in
+MYGO_UPDATER_PRIVATE_KEY_<ALGORITHM>), each platform also gets a signed update archive,
 delta updates from the last versions published (updates.deltas), and
 update-<platform>.json: publish them where updates point to.
 
@@ -111,10 +114,11 @@ WebAssembly, named by its content: a static site, to serve from anywhere.`)
 	if *sign != "" {
 		opts.sign = *sign
 	}
-	if c.MacOS.Notarize != nil && !opts.skipNotarize && opts.sign == "-" {
+	hasDarwin := slices.ContainsFunc(targets, func(p string) bool { return strings.HasPrefix(p, "darwin/") })
+	if hasDarwin && c.MacOS.Notarize != nil && !opts.skipNotarize && opts.sign == "-" {
 		return fmt.Errorf("notarization needs a Developer ID signing identity: set macos.signingIdentity or pass -sign")
 	}
-	if c.MacOS.ProvisioningProfile != "" && c.MacOS.SignCommand == "" && opts.sign == "-" && slices.ContainsFunc(targets, func(p string) bool { return strings.HasPrefix(p, "darwin/") }) {
+	if hasDarwin && c.MacOS.ProvisioningProfile != "" && c.MacOS.SignCommand == "" && opts.sign == "-" {
 		// Before building anything, as codesign would.
 		return errProfileAdHoc
 	}
@@ -158,6 +162,11 @@ WebAssembly, named by its content: a static site, to serve from anywhere.`)
 	}
 	if opts.overlay, err = frontendFiles(c, opts.pkg, work); err != nil {
 		return err
+	}
+	if !opts.debug {
+		if err := catalogOverlay(c, work, opts.overlay); err != nil {
+			return err
+		}
 	}
 
 	var built []string
@@ -277,7 +286,7 @@ func buildPlatform(c *Config, goos, goarch string, opts buildOptions) ([]string,
 	if !opts.debug && keepInspector() {
 		logf("Keeping the inspector of native UI (MYGO_INSPECTOR=1)")
 	}
-	ldflags := "-s -w" + packageFlags(c) + updateFlags(c, target)
+	ldflags := "-s -w" + packageFlags(c, goos) + updateFlags(c, target)
 	if !opts.debug {
 		ldflags += " -X github.com/egoist/mygo.production=1"
 	}
@@ -301,7 +310,7 @@ func buildPlatform(c *Config, goos, goarch string, opts buildOptions) ([]string,
 				return err
 			}
 			flags := []string{"-trimpath", "-ldflags", ldflags}
-			flags = append(flags, productionTags(opts.debug)...)
+			flags = append(flags, productionTags(opts.debug, updateTags(c)...)...)
 			if overlay != "" {
 				flags = append(flags, "-overlay", overlay)
 			}
@@ -356,23 +365,17 @@ func buildPlatform(c *Config, goos, goarch string, opts buildOptions) ([]string,
 		if slices.ContainsFunc(res, inProject) {
 			logf("Made universal binaries of the code in %s and %s", filepath.Join(resourcesDir, "darwin-arm64"), filepath.Join(resourcesDir, "darwin-amd64"))
 		}
-		// Before the disk image and the update files, which take the
-		// bundle as signed.
+		// Before the disk image, installer package and update files, which
+		// take the bundle as signed and notarized.
 		if err := signApp(c, app, opts.sign); err != nil {
 			return nil, err
 		}
 		artifacts = append(artifacts, app)
-		switch {
-		case opts.skipDMG:
-		case runtime.GOOS != "darwin":
-			warnf("Skipping the disk image: it needs macOS")
-		default:
-			dmg, err := buildDMG(c, app, stage, goarch, opts)
-			if err != nil {
-				return nil, err
-			}
-			artifacts = append(artifacts, dmg)
+		packaged, err := packageMacOS(c, app, stage, goarch, opts)
+		if err != nil {
+			return nil, err
 		}
+		artifacts = append(artifacts, packaged...)
 	case "windows":
 		exe := filepath.Join(stage, name+".exe")
 		if err := compile(goarch, exe); err != nil {
@@ -443,7 +446,7 @@ func buildPlatform(c *Config, goos, goarch string, opts buildOptions) ([]string,
 	if goos == "linux" {
 		files, err = writeLinuxPackages(c, stage, target, goarch, installed)
 	} else {
-		files, err = writeArchive(c, stage, target, installed)
+		files, err = writeArchive(c, stage, target, installed, "")
 	}
 	if err != nil {
 		return nil, err
@@ -491,27 +494,96 @@ func buildPlatform(c *Config, goos, goarch string, opts buildOptions) ([]string,
 	return artifacts, nil
 }
 
+// packageMacOS notarizes and staples the signed app bundle when macos.notarize
+// is set, then builds the configured macOS installer artifacts (disk image
+// and/or installer package). Doing app notarization here rather than inside
+// buildDMG ensures the stapled app ships in .pkg installers and update
+// archives even when -skip-dmg or macos.formats leaves out "dmg".
+func packageMacOS(c *Config, app, stage, goarch string, opts buildOptions) ([]string, error) {
+	return packageMacOSWith(c, app, stage, goarch, opts, notarizeApp, buildDMG, buildPkg)
+}
+
+func packageMacOSWith(
+	c *Config, app, stage, goarch string, opts buildOptions,
+	notarizeBundle func(*Notarize, string) error,
+	makeDMG func(*Config, string, string, string, buildOptions) (string, error),
+	makePkg func(*Config, string, string, string, buildOptions) (string, error),
+) ([]string, error) {
+	switch {
+	case c.MacOS.Notarize == nil || opts.skipNotarize:
+	case buildHost != "darwin":
+		warnf("Skipping notarization: it needs macOS")
+	default:
+		if err := notarizeBundle(c.MacOS.Notarize, app); err != nil {
+			return nil, err
+		}
+	}
+	var artifacts []string
+	switch {
+	case opts.skipDMG || !c.MacOS.builds("dmg"):
+	case buildHost != "darwin":
+		warnf("Skipping the disk image: it needs macOS")
+	default:
+		dmg, err := makeDMG(c, app, stage, goarch, opts)
+		if err != nil {
+			return nil, err
+		}
+		artifacts = append(artifacts, dmg)
+	}
+	switch {
+	case !c.MacOS.builds("pkg"):
+	case buildHost != "darwin":
+		warnf("Skipping the installer package: it needs macOS")
+	default:
+		pkg, err := makePkg(c, app, stage, goarch, opts)
+		if err != nil {
+			return nil, err
+		}
+		artifacts = append(artifacts, pkg)
+	}
+	return artifacts, nil
+}
+
 // writeLinuxPackages writes the Linux app in stage, the files of installed,
 // as the packages of linux.formats for goarch and their archive with its
 // update files, which install.sh installs and updates from, and returns
 // their paths.
 func writeLinuxPackages(c *Config, stage, target, goarch string, installed []string) ([]string, error) {
+	// The Linux packages the app's own packages name in their manifests.
+	var manifests []linuxManifest
+	if _, ok := debArch[goarch]; ok && c.Linux.builds("deb") ||
+		rpmArch[goarch] != "" && c.Linux.builds("rpm") ||
+		archArch[goarch] != "" && c.Linux.builds("pkgbuild") {
+		var err error
+		if manifests, err = c.linuxManifests(goarch); err != nil {
+			return nil, err
+		}
+	}
 	var written []string
 	if _, ok := debArch[goarch]; ok && c.Linux.builds("deb") {
-		deb, err := writeDeb(c, stage, c.slug(), goarch, installed)
+		deb, err := writeDeb(c, stage, c.slug(), goarch, installed, manifests)
 		if err != nil {
 			return nil, err
 		}
 		written = append(written, deb)
 	}
 	if _, ok := rpmArch[goarch]; ok && c.Linux.builds("rpm") {
-		rpm, err := writeRpm(c, stage, c.slug(), goarch, installed)
+		rpm, err := writeRpm(c, stage, c.slug(), goarch, installed, manifests)
 		if err != nil {
 			return nil, err
 		}
 		written = append(written, rpm)
 	}
-	files, err := writeArchive(c, stage, target, installed)
+	// Before the archive, whose manifest names it.
+	var appImage string
+	if _, ok := appImageArch[goarch]; ok && c.Linux.builds("appimage") {
+		var err error
+		if appImage, err = writeAppImage(c, stage, c.slug(), goarch, installed); err != nil {
+			return nil, err
+		}
+		written = append(written, appImage)
+	}
+	files, err := writeArchive(c, stage, target, installed, appImage)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +592,7 @@ func writeLinuxPackages(c *Config, stage, target, goarch string, installed []str
 	// has it.
 	if _, ok := archArch[goarch]; ok && c.Linux.builds("pkgbuild") {
 		archive := files[slices.IndexFunc(files, func(f string) bool { return strings.HasSuffix(f, ".tar.gz") })]
-		pkg, err := writePKGBUILD(c, stage, c.slug(), goarch, installed, archive)
+		pkg, err := writePKGBUILD(c, stage, c.slug(), goarch, installed, archive, manifests)
 		if err != nil {
 			return nil, err
 		}
@@ -544,21 +616,24 @@ func keepInspector() bool { return os.Getenv("MYGO_INSPECTOR") == "1" }
 const noDownloadTag = "mygo_nodownload"
 
 // productionTags returns the -tags of a build: those GOFLAGS sets, which a
-// -tags flag would override, the downloader's, and the inspector's in a
-// production build unless it keeps it.
-func productionTags(debug bool) []string {
-	if debug {
+// -tags flag would override, extra, and in a production build the
+// downloader's and the inspector's unless it keeps it.
+func productionTags(debug bool, extra ...string) []string {
+	if debug && len(extra) == 0 {
 		return nil
 	}
 	var tags []string
-	for _, f := range strings.Fields(os.Getenv("GOFLAGS")) {
+	for f := range strings.FieldsSeq(os.Getenv("GOFLAGS")) {
 		if v, ok := strings.CutPrefix(strings.TrimLeft(f, "-"), "tags="); ok && v != "" {
 			tags = append(tags, v)
 		}
 	}
-	tags = append(tags, noDownloadTag)
-	if !keepInspector() {
-		tags = append(tags, inspectorTag)
+	tags = append(tags, extra...)
+	if !debug {
+		tags = append(tags, noDownloadTag)
+		if !keepInspector() {
+			tags = append(tags, inspectorTag)
+		}
 	}
 	return []string{"-tags", strings.Join(tags, ",")}
 }
@@ -576,14 +651,14 @@ func extraLDFlags() string {
 // packageFlags are the -ldflags that link what mygo.json says about the app
 // into it: Linux executables carry no metadata of their own, and the URL
 // schemes tell every platform which launch arguments are deep links.
-func packageFlags(c *Config) string {
+func packageFlags(c *Config, platform string) string {
 	var b strings.Builder
 	for _, v := range [][2]string{
 		{"packageName", c.Name},
 		{"packageVersion", c.Version},
 		{"packageIdentifier", c.Identifier},
 		{"packageURLSchemes", strings.Join(c.URLSchemes, ",")},
-		{"packageFileExtensions", strings.Join(c.fileExtensions(), ",")},
+		{"packageFileExtensions", strings.Join(c.fileExtensions(platform), ",")},
 	} {
 		if v[1] != "" {
 			b.WriteString(" -X " + ldflagsQuote("github.com/egoist/mygo."+v[0]+"="+v[1]))
@@ -592,10 +667,14 @@ func packageFlags(c *Config) string {
 	return b.String()
 }
 
-// fileExtensions lists the extensions of all file associations.
-func (c *Config) fileExtensions() []string {
+// fileExtensions lists the extensions of the file associations for platform
+// (a GOOS), or of all of them when platform is "".
+func (c *Config) fileExtensions(platform string) []string {
 	var exts []string
 	for _, fa := range c.FileAssociations {
+		if !fa.appliesTo(platform) {
+			continue
+		}
 		for _, ext := range fa.Ext {
 			exts = append(exts, strings.ToLower(ext))
 		}
@@ -757,6 +836,9 @@ func linuxDesktopEntry(c *Config, exec, icon string) string {
 	localized(&b, "Comment", c.Linux.Comment, func(l appLanguage) string { return l.Description })
 	var mime []string
 	for _, fa := range c.FileAssociations {
+		if !fa.appliesTo("linux") {
+			continue
+		}
 		t, _ := c.mimeType(fa)
 		mime = append(mime, t)
 	}

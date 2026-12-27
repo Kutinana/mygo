@@ -134,7 +134,7 @@ func (w *walk) followed(t reflect.Type) bool {
 }
 
 func isFramework(path string) bool {
-	if !strings.HasPrefix(path, ownModule) {
+	if path != ownModule && !strings.HasPrefix(path, ownModule+"/") {
 		return false
 	}
 	return !strings.HasPrefix(path, ownModule+"/examples/")
@@ -146,27 +146,48 @@ func (w *walk) keepable(t reflect.Type) bool {
 	if ok, seen := w.fits[t]; seen {
 		return ok
 	}
-	w.fits[t] = true // a type that holds itself rests on the rest of it
+	seen := make(map[reflect.Type]bool)
+	ok := w.keepableOf(t, seen)
+	if ok {
+		for u := range seen {
+			w.fits[u] = true
+		}
+	} else {
+		w.fits[t] = false
+	}
+	return ok
+}
+
+func (w *walk) keepableOf(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if ok, cached := w.fits[t]; cached {
+		return ok
+	}
+	if seen[t] {
+		return true // a type that holds itself rests on the rest of it
+	}
+	seen[t] = true
 	ok := true
 	switch t.Kind() {
 	case reflect.Func, reflect.Chan, reflect.UnsafePointer, reflect.Interface:
 		ok = false
 	case reflect.Pointer:
-		ok = w.followed(t.Elem()) && w.keepable(t.Elem())
+		ok = w.followed(t.Elem()) && w.keepableOf(t.Elem(), seen)
 	case reflect.Slice, reflect.Array:
-		ok = w.keepable(t.Elem())
+		ok = w.keepableOf(t.Elem(), seen)
 	case reflect.Map:
-		ok = validKey(t.Key()) && w.keepable(t.Elem())
+		ok = validKey(t.Key()) && w.keepableOf(t.Elem(), seen)
 	case reflect.Struct:
 		if t == timeType {
 			break
 		}
 		ok = w.walkable(t)
 		for i := 0; ok && i < t.NumField(); i++ {
-			ok = w.keepable(t.Field(i).Type)
+			ok = w.keepableOf(t.Field(i).Type, seen)
 		}
 	}
-	w.fits[t] = ok
+	if !ok {
+		w.fits[t] = false
+	}
 	return ok
 }
 
@@ -247,6 +268,9 @@ func (w *walk) encode(v reflect.Value, depth int) (any, bool) {
 			w.seen[v.UnsafePointer()] = true
 			return w.encode(sv, depth+1)
 		}
+		if m, _, ok := frameworkJSON(v); ok {
+			return w.encodeFrameworkJSON(v, m)
+		}
 		if !w.followed(v.Type().Elem()) {
 			return nil, false
 		}
@@ -264,6 +288,12 @@ func (w *walk) encode(v reflect.Value, depth int) (any, bool) {
 				return string(b), true
 			}
 			return nil, false
+		}
+		if v.CanAddr() {
+			ptr := v.Addr()
+			if m, _, ok := frameworkJSON(ptr); ok {
+				return w.encodeFrameworkJSON(ptr, m)
+			}
 		}
 		if !w.walkable(v.Type()) {
 			return nil, false
@@ -289,6 +319,51 @@ func signalValue(v reflect.Value) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	return reachable(v.Elem().FieldByName("value")), true
+}
+
+// frameworkJSON returns v as a JSON marshaler and unmarshaler when v is a
+// non-nil pointer to one of MyGo's own struct types that implements both
+// (such as *ui.Router or *richtext.Text). Other packages' types stay as the
+// program made them, and an app's own types are still walked field by field
+// so unexported state is kept.
+func frameworkJSON(v reflect.Value) (json.Marshaler, json.Unmarshaler, bool) {
+	if v.Kind() != reflect.Pointer || v.IsNil() || !v.CanInterface() {
+		return nil, nil, false
+	}
+	elem := v.Type().Elem()
+	if elem.Kind() != reflect.Struct || !isFramework(elem.PkgPath()) {
+		return nil, nil, false
+	}
+	x := v.Interface()
+	m, okM := x.(json.Marshaler)
+	u, okU := x.(json.Unmarshaler)
+	if !okM || !okU {
+		return nil, nil, false
+	}
+	return m, u, true
+}
+
+func (w *walk) encodeFrameworkJSON(v reflect.Value, m json.Marshaler) (any, bool) {
+	if w.seen[v.UnsafePointer()] {
+		return nil, false
+	}
+	w.seen[v.UnsafePointer()] = true
+	b, err := m.MarshalJSON()
+	if err != nil || !json.Valid(b) {
+		return nil, false
+	}
+	return json.RawMessage(b), true
+}
+
+func decodeFrameworkJSON(u json.Unmarshaler, tree any) {
+	if tree == nil {
+		return
+	}
+	b, err := json.Marshal(tree)
+	if err != nil {
+		return
+	}
+	_ = u.UnmarshalJSON(b)
 }
 
 func keyString(k reflect.Value) (string, bool) {
@@ -423,6 +498,10 @@ func (w *walk) decode(v reflect.Value, tree any, depth int) {
 			}
 			return
 		}
+		if _, u, ok := frameworkJSON(v); ok {
+			decodeFrameworkJSON(u, tree)
+			return
+		}
 		if !w.followed(v.Type().Elem()) {
 			return
 		}
@@ -448,6 +527,12 @@ func (w *walk) decode(v reflect.Value, tree any, depth int) {
 				}
 			}
 			return
+		}
+		if v.CanAddr() {
+			if _, u, ok := frameworkJSON(v.Addr()); ok {
+				decodeFrameworkJSON(u, tree)
+				return
+			}
 		}
 		m, ok := tree.(map[string]any)
 		if !ok || !w.walkable(v.Type()) {

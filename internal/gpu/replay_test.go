@@ -2,6 +2,7 @@ package gpu
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
@@ -212,5 +213,228 @@ func TestReplayNeedsTheDiffersScene(t *testing.T) {
 	b.NoReplay = true
 	if n := frame(true); n != 0 {
 		t.Errorf("NoReplay replayed %d ops", n)
+	}
+}
+
+// TestReplayAfterLastInstances replays ops that make no instances, after
+// the last of the frame's, which a hole or an effect made: neither notes
+// what put it in its batch, as they do not replay.
+func TestReplayAfterLastInstances(t *testing.T) {
+	for _, last := range []scene.Op{
+		{Kind: scene.OpHole, Rect: scene.Rect{X: 50, Y: 50, W: 20, H: 20}},
+		{Kind: scene.OpEffect, Rect: scene.Rect{X: 50, Y: 50, W: 20, H: 20}},
+	} {
+		s := &scene.Scene{Width: 200, Height: 200, Effects: []scene.EffectOp{{Effect: gputest.TintEffect}}}
+		for i := range 4 {
+			s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: float32(i * 20), W: 10, H: 10}, Color: scene.Color{A: 100}})
+		}
+		empty := scene.Op{Kind: scene.OpFill, Color: scene.Color{A: 100}}
+		s.Ops = append(s.Ops, last, empty, empty)
+		for _, c := range replayConfigs {
+			replayFrames(t, s, c.set, 6, func(step int) string {
+				if s.Ops[0].Color.R++; step == 3 {
+					s.Ops = s.Ops[:6] // one alone, not a run
+				}
+				return "color"
+			})
+		}
+	}
+}
+
+// TestRound32AndStraightBitExact checks that round32 and straight match
+// math.Round and float32(v)/255 bit-for-bit across boundary values.
+func TestRound32AndStraightBitExact(t *testing.T) {
+	negZero := float32(0)
+	negZero = -negZero
+	vals := []float32{
+		0, negZero,
+		math.Nextafter32(0.5, 0), 0.5, math.Nextafter32(0.5, 1),
+		math.Nextafter32(1.5, 0), 1.5, math.Nextafter32(1.5, 2),
+		math.Nextafter32(2.5, 0), 2.5,
+		100.49999, 100.5, 100.50001,
+		math.Nextafter32(float32(1<<23), 0), float32(1 << 23), float32(1<<23) + 1,
+		-math.Nextafter32(0.5, 0), -0.5, -1.5, -100.5, -float32(1 << 23),
+		float32(math.Inf(1)), float32(math.Inf(-1)),
+	}
+	for _, x := range vals {
+		got := round32(x)
+		want := float32(math.Round(float64(x)))
+		if math.Float32bits(got) != math.Float32bits(want) {
+			t.Errorf("round32(%g) = %g (0x%x), want %g (0x%x)", x, got, math.Float32bits(got), want, math.Float32bits(want))
+		}
+	}
+	if !math.IsNaN(float64(round32(float32(math.NaN())))) {
+		t.Error("round32(NaN) is not NaN")
+	}
+	for v := range 256 {
+		b := byte(v)
+		got := straight(scene.Color{R: b, G: b, B: b, A: b})
+		want := float32(b) / 255
+		for i, g := range got {
+			if math.Float32bits(g) != math.Float32bits(want) {
+				t.Errorf("straight(%d)[%d] = 0x%x, want 0x%x", v, i, math.Float32bits(g), math.Float32bits(want))
+			}
+		}
+	}
+	// glyphsVisible fast path must match per-glyph round32(g.X)+g.UW even when
+	// float32(g.X)+float32(g.UW) would round up across a .5 boundary.
+	belowHalf := math.Nextafter32(0.5, 0)
+	gs := &scene.Scene{
+		Width:  64,
+		Height: 64,
+		Glyphs: []scene.Glyph{{X: belowHalf, Y: belowHalf, UW: 10, VH: 12}},
+		Ops:    []scene.Op{{Kind: scene.OpGlyphs, Start: 0, End: 1}},
+	}
+	gotVis := glyphsVisible(gs, &gs.Ops[0], Scissor{0, 0, 64, 64})
+	wantVis := Scissor{0, 0, 11, 13}
+	if gotVis != wantVis {
+		t.Errorf("glyphsVisible(belowHalf) = %v, want %v", gotVis, wantVis)
+	}
+}
+
+// TestReplaySteadySpanAndCullUpgrade exercises steady-span fast-forwarding
+// across multiple frames, joinArea/joinGlyphArea boundary sums, color-glyph
+// contrast preservation, and cached first-glyph occlusion subset upgrades.
+func TestReplaySteadySpanAndCullUpgrade(t *testing.T) {
+	// 1. Multi-frame steady-span replay with edits at start, middle, and end.
+	rows := gputest.RowsScene(1200, 800, 60)
+	for _, conf := range replayConfigs {
+		s := &scene.Scene{
+			Width: rows.Width, Height: rows.Height, Clear: rows.Clear,
+			MaskAtlas: rows.MaskAtlas, Text: rows.Text,
+			Ops: slices.Clone(rows.Ops), Glyphs: slices.Clone(rows.Glyphs),
+		}
+		replayFrames(t, s, conf.set, 8, func(step int) string {
+			switch step {
+			case 1:
+				s.Ops[0].Color.R ^= 0x11
+				return "first row"
+			case 2, 3, 4:
+				s.Ops[len(s.Ops)/2].Color.G ^= 0x22
+				return "middle row repeated"
+			case 5:
+				s.Ops[len(s.Ops)-2].Color.B ^= 0x33
+				return "last row"
+			case 6:
+				s.Ops = slices.Delete(s.Ops, 2, 3)
+				return "delete one op"
+			default:
+				s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 10, W: 126, H: 126}, Color: scene.Color{R: 1, A: 255}})
+				return "boundary joinArea fill"
+			}
+		})
+	}
+
+	// 2. Occluder moving from disjoint -> covering only glyph 0 -> covering all glyphs.
+	atlas := scene.NewAtlas(1, 64, 64)
+	colorAtlas := scene.NewAtlas(4, 64, 64)
+	glyphs := []scene.Glyph{
+		{X: 20, Y: 20, W: 10, H: 12, U: 0, V: 0, UW: 10, VH: 12, Color: scene.Color{A: 255}},
+		{X: 120, Y: 20, W: 10, H: 12, U: 10, V: 0, UW: 10, VH: 12, Color: scene.Color{A: 255}, Colored: true},
+	}
+	s := &scene.Scene{
+		Width: 300, Height: 200, MaskAtlas: atlas, ColorAtlas: colorAtlas,
+		Text:   scene.TextParams{Contrast: 0.5, SubpixelContrast: 1.0},
+		Glyphs: glyphs,
+		Ops: []scene.Op{
+			{Kind: scene.OpGlyphs, Start: 0, End: 2},
+			{Kind: scene.OpFill, Rect: scene.Rect{X: 220, Y: 140, W: 60, H: 40}, Color: scene.Color{R: 255, A: 255}},
+		},
+	}
+	for _, conf := range replayConfigs {
+		sc := &scene.Scene{
+			Width: s.Width, Height: s.Height, MaskAtlas: atlas, ColorAtlas: colorAtlas,
+			Text: s.Text, Glyphs: slices.Clone(glyphs), Ops: slices.Clone(s.Ops),
+		}
+		replayFrames(t, sc, conf.set, 5, func(step int) string {
+			switch step {
+			case 1:
+				sc.Ops[1].Rect = scene.Rect{X: 10, Y: 10, W: 40, H: 40} // covers glyph 0 only
+				return "cover glyph 0 only"
+			case 2:
+				sc.Ops[1].Rect = scene.Rect{X: 0, Y: 0, W: 200, H: 80} // covers both glyphs -> culled
+				return "cover whole glyph run"
+			case 3:
+				sc.Ops[1].Rect = scene.Rect{X: 220, Y: 140, W: 60, H: 40} // uncovered again
+				return "uncover glyph run"
+			default:
+				sc.Ops[1].Color.G = 200
+				return "keep cached subset"
+			}
+		})
+	}
+}
+
+// TestTryPatchPaths verifies Builder.tryPatch across 0-change frames, Path 2A
+// (exact in-place overwrite), Path 2B (instance/run count splice with steady
+// span rebuild), clip/occluder bail-outs, and fallback to full replay.
+func TestTryPatchPaths(t *testing.T) {
+	rows := gputest.RowsScene(1200, 800, 40)
+	for _, conf := range replayConfigs {
+		s := &scene.Scene{
+			Width: rows.Width, Height: rows.Height, Clear: rows.Clear,
+			MaskAtlas: rows.MaskAtlas, Text: rows.Text,
+			Ops: slices.Clone(rows.Ops), Glyphs: slices.Clone(rows.Glyphs),
+		}
+		// Find first glyph op for instance-count splice tests.
+		gOp := -1
+		for i := range s.Ops {
+			if s.Ops[i].Kind == scene.OpGlyphs && s.Ops[i].End-s.Ops[i].Start >= 3 {
+				gOp = i
+				break
+			}
+		}
+		if gOp < 0 {
+			t.Fatal("RowsScene has no glyph op with >= 3 glyphs")
+		}
+		origEnd := s.Ops[gOp].End
+		replayFrames(t, s, conf.set, 12, func(step int) string {
+			switch step {
+			case 1:
+				return "0-change"
+			case 2:
+				// Path 2A: single fill color edit in place.
+				s.Ops[len(s.Ops)/2].Color.R ^= 0x33
+				return "path2a single"
+			case 3:
+				// Path 2A: two ops edited in place.
+				s.Ops[len(s.Ops)/2].Color.G ^= 0x44
+				s.Ops[len(s.Ops)-2].Color.B ^= 0x55
+				return "path2a multi"
+			case 4:
+				// Path 2B: shrink glyph op instance count.
+				s.Ops[gOp].End = origEnd - 2
+				return "path2b shrink single"
+			case 5:
+				// Path 2B: grow glyph op + edit a second op simultaneously.
+				s.Ops[gOp].End = origEnd
+				s.Ops[gOp+1].Color.R ^= 0x77
+				return "path2b grow multi"
+			case 6:
+				// Path 2B: net-zero instance delta across two ops.
+				s.Ops[gOp].End = origEnd - 1
+				s.Ops[len(s.Ops)-2].Color.R ^= 0x11
+				return "path2b edit multi 2"
+			case 7:
+				// Restore glyph op.
+				s.Ops[gOp].End = origEnd
+				return "path2b restore"
+			case 8:
+				// Bail-out: op becomes a giant occluder covering earlier ops.
+				s.Ops[len(s.Ops)-2] = scene.Op{Kind: scene.OpFill, Rect: scene.Rect{W: 1200, H: 800}, Color: scene.Color{R: 10, G: 20, B: 30, A: 255}}
+				return "bailout occluder"
+			case 9:
+				// Path 2A after occluder bailout: edit an op after occluder.
+				s.Ops[len(s.Ops)-1].Color.G ^= 0x22
+				return "after occluder"
+			case 10:
+				// Structural op delete forces full replay after tryPatch frames.
+				s.Ops = slices.Delete(s.Ops, 1, 2)
+				return "structural delete"
+			default:
+				s.Ops[0].Color.B ^= 0x66
+				return "post-delete patch"
+			}
+		})
 	}
 }

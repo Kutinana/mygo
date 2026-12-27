@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"runtime"
 	"testing"
 	"time"
 
@@ -187,9 +186,10 @@ func TestScaledTextResidual(t *testing.T) {
 	if r := transformScale(m, 0, 0); r < 0.999 || r > 1.001 {
 		t.Errorf("the glyphs' transform %+v scales them by %v, want only a turn", m, r)
 	}
-	for _, g := range tt.scene().Glyphs {
-		if g.Transform.Set {
-			t.Errorf("a glyph has a transform of its own: %+v", g.Transform)
+	sc := tt.scene()
+	for _, g := range sc.Glyphs {
+		if m := sc.GlyphTransform(&g); m.Set {
+			t.Errorf("a glyph has a transform of its own: %+v", m)
 		}
 	}
 	for _, still := range []struct {
@@ -201,7 +201,7 @@ func TestScaledTextResidual(t *testing.T) {
 	} {
 		turn.Set(still.turn)
 		grow.Set(still.grow)
-		tt.e.x(txt.node()).scales = nil // as a text that was never scaled
+		tt.e.x(txt.node()).moreOf().scales = nil // as a text that was never scaled
 		was := glyphOps(tt.scene())[0].Transform
 		tt.Frame()
 		id := box.node()
@@ -214,7 +214,7 @@ func TestScaledTextResidual(t *testing.T) {
 		if ops[0].Transform == was {
 			t.Fatalf("%s: the transform did not change", still.what)
 		}
-		if tt.e.x(txt.node()).scales != nil {
+		if tt.e.x(txt.node()).more.scales != nil {
 			t.Errorf("%s: text not scaled keeps scales to watch", still.what)
 		}
 		if h := tallest(tt.scene()); h != h1 {
@@ -342,8 +342,10 @@ func TestCacheScaledLayer(t *testing.T) {
 			if got < ref*0.9 || got > ref*1.1 {
 				t.Errorf("%s: sharpness %.0f, the card laid out at 1.6 %.0f: want them within 10%%", name, got, ref)
 			}
-			for _, op := range cached.scene().Ops {
-				if op.Kind == scene.OpImage && op.Image == cv.img && (op.Transform.Set || op.Rect.X != round(op.Rect.X)) {
+			cs := cached.scene()
+			for i := range cs.Ops {
+				op := &cs.Ops[i]
+				if op.Kind == scene.OpImage && cs.ImageOf(op) == cv.img && (op.Transform.Set || op.Rect.X != round(op.Rect.X)) {
 					t.Errorf("%s: layer drawn at %+v under %+v, want it on whole pixels", name, op.Rect, op.Transform)
 				}
 			}
@@ -399,7 +401,7 @@ func TestScaledGroupLayer(t *testing.T) {
 			return style.Of(style.Position(style.Absolute), style.Left(20), style.Top(20), style.Pose(fromCorner(2)), style.Opacity(0.8))
 		})
 	}, 700, 300, 1.25)
-	g := tt.e.x(card.node()).fading
+	g := tt.e.x(card.node()).more.fading
 	if g == nil || g.img == nil {
 		t.Fatal("no group layer")
 	}
@@ -474,12 +476,11 @@ func TestScaledInlineTransform(t *testing.T) {
 // it rests at each, by a fraction of a pixel a step: not by whole pixels
 // at a few of them, as glyphs fitted to the pixel grid at each size grow
 // where the system's text stack hints them, as on Linux (#2708).
-// DirectWrite draws glyphs at whole pixels per em, even unhinted and
-// under a transform, for fonts that ask for it (Segoe UI's head table):
-// there the stem grows by about 0.75 px each time the size reaches the
-// next whole pixel, so only its final height is checked.
 func TestScaledTextGrowsWithScale(t *testing.T) {
-	steps := runtime.GOOS != "windows"
+	testScaledTextGrowsWithScale(t, func(tt *Tester) *image.RGBA { return tt.Image() })
+}
+
+func testScaledTextGrowsWithScale(t *testing.T, frame func(*Tester) *image.RGBA) {
 	scale := float32(1.02)
 	var canvas Element
 	tt := newScaleTester(func() {
@@ -493,7 +494,7 @@ func TestScaledTextGrowsWithScale(t *testing.T) {
 	}, 200, 200, 1)
 	// The most ink in a column: the stem's height, in pixels.
 	stem := func() float64 {
-		img := tt.Image()
+		img := frame(tt)
 		best := 0.0
 		for x := range img.Bounds().Dx() {
 			sum := 0.0
@@ -521,19 +522,22 @@ func TestScaledTextGrowsWithScale(t *testing.T) {
 		canvas.Repaint()
 		tt.Frame() // changed: at its bucket
 		h := stem()
-		if d := math.Abs(h - moving); steps && d > 0.4 {
+		if d := math.Abs(h - moving); d > 0.4 {
 			t.Errorf("at %.3f, while scaling, the stem grew %.2f px in a step, from %.2f to %.2f", scale, d, moving, h)
 		}
 		if r := left(); r > float32(math.Exp2(scaleSlack/scaleSteps))*1.0001 || r < float32(math.Exp2(-1.0/scaleSteps))*0.999 {
 			t.Errorf("at %.3f, while scaling, the glyphs are drawn %v times their size, want their bucket's rest", scale, r)
 		}
 		moving = h
-		tt.Frame() // at rest: at the scale itself
+		tt.Frame() // at rest: at the scale itself, its baselines settling
+		for tt.FrameRequested() {
+			tt.Frame()
+		}
 		if ops := glyphOps(tt.scene()); len(ops) != 1 || ops[0].Transform.Set {
 			t.Errorf("at %.3f, at rest, glyphs drawn as %+v, want them on the frame's pixels", scale, ops)
 		}
 		h = stem()
-		if d := math.Abs(h - resting); steps && d > 0.4 {
+		if d := math.Abs(h - resting); d > 0.4 {
 			t.Errorf("at %.3f, at rest, the stem grew %.2f px in a step, from %.2f to %.2f", scale, d, resting, h)
 		}
 		resting = h
@@ -541,5 +545,162 @@ func TestScaledTextGrowsWithScale(t *testing.T) {
 	want := first * float64(scale) / 1.02
 	if math.Abs(resting-want) > 0.4 || math.Abs(moving-want) > 0.4 {
 		t.Errorf("at %.3f, the stem is %.2f px while scaling and %.2f at rest: want %.2f, as %.2f at 1.02", scale, moving, resting, want, first)
+	}
+}
+
+// Android's elastic overscroll stretch is transient: stretching the glyphs
+// already in the atlas on the GPU avoids re-rasterizing every visible glyph
+// at a scaled bucket when a fling hits the end of a scroll view.
+func TestOverscrollStretchKeepsGlyphScale(t *testing.T) {
+	withOverscroll(t, overscrollStretch)
+	var sv Element
+	tt := NewTester(func() {
+		// Transparent root avoids ClearType/LCD subpixel glyphs on Windows
+		// switching from ColorAtlas to MaskAtlas when the stretch transform
+		// starts (overscrollStretch only runs on Android, where text uses
+		// grayscale masks).
+		cur().Root().Style(style.Background(style.Transparent))
+		sv = ScrollView().Style(style.Width(240), style.Height(300)).Children(func() {
+			Column().Children(func() {
+				for i := range 20 {
+					Textf("Row item %d with sample text", i).Style(style.Height(32), style.FontSize(16))
+				}
+			})
+		})
+	}, 240, 300)
+	defer tt.Close()
+	tt.Frame()
+	maskBefore := tt.e.text.MaskAtlas.Version()
+	colorBefore := tt.e.text.ColorAtlas.Version()
+
+	// Pull past the top edge to trigger overscrollStretch.
+	tt.FingerDown(Point{120, 50})
+	tt.Advance(time.Millisecond)
+	tt.FingerMove(Point{120, 60})
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(Point{120, 180})
+	tt.Frame()
+
+	o := tt.e.touch.(*fingers).overOf(sv.id)
+	if o == nil || o.over[1] >= 0 {
+		t.Fatalf("expected overscroll stretch, got %+v", o)
+	}
+	var layerOp *scene.Op
+	var layerImg *scene.Image
+	sc := tt.scene()
+	for i := range sc.Ops {
+		if op := &sc.Ops[i]; op.Kind == scene.OpImage {
+			if img := sc.ImageOf(op); img != nil && img.Scene != nil {
+				layerOp = op
+				layerImg = img
+				break
+			}
+		}
+	}
+	if layerOp == nil || !layerOp.Transform.Set || layerOp.Transform.D <= 1 {
+		t.Fatalf("expected stretched layer op, got %+v", layerOp)
+	}
+	if ops := glyphOps(layerImg.Scene); len(ops) == 0 {
+		t.Fatalf("expected glyphs inside stretch layer")
+	}
+	if got := tt.e.text.MaskAtlas.Version(); got != maskBefore {
+		t.Errorf("MaskAtlas version advanced from %d to %d during overscroll stretch (glyphs re-rasterized)", maskBefore, got)
+	}
+	if got := tt.e.text.ColorAtlas.Version(); got != colorBefore {
+		t.Errorf("ColorAtlas version advanced from %d to %d during overscroll stretch", colorBefore, got)
+	}
+}
+
+// A zoom inside content stretched past its end keeps its own raster
+// scale: only the stretch is left to the GPU.
+func TestOverscrollStretchKeepsZoomScale(t *testing.T) {
+	withOverscroll(t, overscrollStretch)
+	var sv Element
+	tt := NewTester(func() {
+		// Transparent root avoids ClearType/LCD subpixel glyphs on Windows
+		// switching from ColorAtlas to MaskAtlas when the stretch transform
+		// starts.
+		cur().Root().Style(style.Background(style.Transparent))
+		sv = ScrollView().Style(style.Width(240), style.Height(300)).Children(func() {
+			Column().Children(func() {
+				Box().Style(style.Width(100), style.Height(40), style.Scale(2), style.Origin(0, 0)).Children(func() {
+					Text("Zoomed").Style(style.FontSize(16))
+				})
+				for i := range 20 {
+					Textf("Row item %d", i).Style(style.Height(32), style.FontSize(16))
+				}
+			})
+		})
+	}, 240, 300)
+	defer tt.Close()
+	tt.Frame()
+	mask := tt.e.text.MaskAtlas.Version()
+
+	tt.FingerDown(Point{120, 150})
+	tt.Advance(time.Millisecond)
+	tt.FingerMove(Point{120, 160})
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(Point{120, 280})
+	tt.Frame()
+	if o := tt.e.touch.(*fingers).overOf(sv.id); o == nil || o.over[1] >= 0 {
+		t.Fatalf("expected overscroll stretch, got %+v", o)
+	}
+	if got := tt.e.text.MaskAtlas.Version(); got != mask {
+		t.Errorf("MaskAtlas version advanced from %d to %d: the zoomed text rasterized again under the stretch", mask, got)
+	}
+	sc := tt.scene()
+	ops := glyphOps(sc)
+	if len(ops) == 0 {
+		for i := range sc.Ops {
+			if op := &sc.Ops[i]; op.Kind == scene.OpImage {
+				if img := sc.ImageOf(op); img != nil && img.Scene != nil {
+					ops = glyphOps(img.Scene)
+					break
+				}
+			}
+		}
+	}
+	if len(ops) == 0 {
+		t.Fatal("no glyphs")
+	}
+	// The zoomed text's glyphs, rasterized at twice the scale, are drawn
+	// at 1:1 across (identity inside the unstretched layer, or A ≈ 1 under
+	// a direct stretch transform).
+	a := float32(1)
+	if ops[0].Transform.Set {
+		a = ops[0].Transform.A
+	}
+	if abs32(a-1) > 0.05 {
+		t.Errorf("the zoomed text's glyphs are scaled by %.3f across under the stretch, want about 1 (rasterized at 2x)", a)
+	}
+}
+
+func BenchmarkOverscrollStretchText(b *testing.B) {
+	prev := overscrollKind
+	overscrollKind = overscrollStretch
+	b.Cleanup(func() { overscrollKind = prev })
+	tt := NewTester(func() {
+		ScrollView().Style(style.Width(360), style.Height(640)).Children(func() {
+			Column().Children(func() {
+				for i := range 30 {
+					Textf("Row item #%02d — sample list entry text", i).Style(style.Height(28), style.FontSize(15))
+				}
+			})
+		})
+	}, 360, 640)
+	defer tt.Close()
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		tt.FingerDown(Point{180, 100})
+		tt.Advance(time.Millisecond)
+		tt.FingerMove(Point{180, 110})
+		tt.Advance(16 * time.Millisecond)
+		tt.FingerMove(Point{180, 160 + float32(i%40)})
+		tt.Frame()
+		tt.FingerUp(Point{180, 160 + float32(i%40)})
+		tt.Advance(500 * time.Millisecond)
+		tt.Frame()
 	}
 }

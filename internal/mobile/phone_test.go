@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"bytes"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -53,9 +54,14 @@ type surfaceEvents struct {
 	platform.WindowHandler
 	mu     sync.Mutex
 	events []platform.SurfaceEvent
+	// hears, when set, runs as each event comes.
+	hears func(platform.SurfaceEvent)
 }
 
 func (w *surfaceEvents) SurfaceEvent(ev platform.SurfaceEvent) bool {
+	if w.hears != nil {
+		w.hears(ev)
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.events = append(w.events, ev)
@@ -101,6 +107,26 @@ func settle(h *fakeHost) {
 			wr.Int(0)
 		}), true)
 	})
+}
+
+func TestKeyboardNames(t *testing.T) {
+	for _, tc := range []struct {
+		kind platform.KeyboardKind
+		want string
+	}{
+		{platform.KeyboardDefault, ""},
+		{platform.KeyboardEmail, "email"},
+		{platform.KeyboardNumber, "number"},
+		{platform.KeyboardDecimal, "decimal"},
+		{platform.KeyboardPhone, "phone"},
+		{platform.KeyboardURL, "url"},
+		{platform.KeyboardSearch, "search"},
+		{platform.KeyboardASCII, "ascii"},
+	} {
+		if got := keyboardNames[tc.kind]; got != tc.want {
+			t.Errorf("keyboardNames[%d] = %q, want %q", tc.kind, got, tc.want)
+		}
+	}
 }
 
 // The keyboard edits the document through its client, by UTF-16 offsets, and
@@ -172,6 +198,95 @@ func TestKeyboardEdits(t *testing.T) {
 	}
 }
 
+// The return key's action, which Android's keyboards ask for with a word
+// still marked, keeps the word as text before the key submits it, in a
+// document and in content without one.
+func TestReturnKeepsMarkedText(t *testing.T) {
+	for _, document := range []bool{true, false} {
+		b, h := startBackend(t)
+		w, wh := surfaceWindow(t, b, h)
+		c := &textClient{text: "hello ", sel: platform.TextRange{Start: 6, End: 6}}
+		var typed, submitted string
+		onMain(b, func() {
+			st := platform.TextInputState{Active: true}
+			if document {
+				st.Client = c
+			}
+			w.s.SetTextInput(st)
+			wh.hears = func(ev platform.SurfaceEvent) {
+				switch {
+				case ev.Kind == platform.TextInput:
+					typed += ev.Text
+				case ev.Kind == platform.KeyPressed && ev.Key == platform.KeyEnter:
+					submitted = "hello " + typed
+					if document {
+						submitted = c.text
+					}
+					if c.isMarked || w.s.marked != "" {
+						t.Errorf("document %v: the key came with the word still marked", document)
+					}
+				}
+			}
+		})
+		h.onUI(func() {
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventTextMark)
+				wr.Int(w.id)
+				wr.Bool(false)
+				wr.Int(0)
+				wr.Int(0)
+				wr.String("world")
+				wr.Int(5)
+				wr.Int(5)
+			}), true)
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventTextCommand)
+				wr.Int(w.id)
+				wr.String("newline")
+			}), true)
+		})
+		if submitted != "hello world" {
+			t.Errorf("document %v: the return key submitted %q", document, submitted)
+		}
+	}
+}
+
+// A hardware keyboard's keys are the ones the desktop tells: letters, digits
+// and punctuation by what they type, the others by their names.
+func TestHardwareKeys(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	for _, tc := range []struct {
+		name string
+		want platform.Key
+	}{
+		{"a", platform.KeyA}, {"Z", platform.KeyZ}, {"0", platform.Key0}, {"9", platform.Key9},
+		{"-", platform.KeyMinus}, {"=", platform.KeyEqual}, {",", platform.KeyComma}, {".", platform.KeyPeriod},
+		{"/", platform.KeySlash}, {";", platform.KeySemicolon}, {"'", platform.KeyQuote},
+		{"[", platform.KeyBracketLeft}, {"]", platform.KeyBracketRight}, {"\\", platform.KeyBackslash},
+		{"`", platform.KeyBackquote}, {"Enter", platform.KeyEnter}, {"Space", platform.KeySpace},
+		{"", platform.KeyUnknown}, {"é", platform.KeyUnknown}, {"UIKeyInputF1", platform.KeyUnknown},
+	} {
+		h.onUI(func() {
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventKey)
+				wr.Int(w.id)
+				wr.Bool(true)
+				wr.String(tc.name)
+				wr.String("")
+				wr.Int(0)
+				wr.Bool(false)
+			}), true)
+		})
+		wh.mu.Lock()
+		got := wh.events[len(wh.events)-1]
+		wh.mu.Unlock()
+		if got.Kind != platform.KeyPressed || got.Key != tc.want {
+			t.Errorf("%q pressed is key %v, want %v", tc.name, got.Key, tc.want)
+		}
+	}
+}
+
 // A password's document does not show: what the keyboard deletes goes as keys.
 func TestSecureDeletesByKeys(t *testing.T) {
 	b, h := startBackend(t)
@@ -189,6 +304,41 @@ func TestSecureDeletesByKeys(t *testing.T) {
 	})
 	if n := wh.kinds(platform.KeyPressed); n != 2 {
 		t.Errorf("%d keys", n)
+	}
+}
+
+// An input method deletes all the text around the selection with counts of
+// Int.MAX_VALUE, as WeType's swipe up from backspace clears the field: the
+// document takes ranges within it, and a password as many keys as it can
+// hold, not two billion.
+func TestKeyboardDeletesAll(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	c := &textClient{text: "hello world", sel: platform.TextRange{Start: 5, End: 5}}
+	set := func(secure bool) {
+		onMain(b, func() {
+			w.s.SetTextInput(platform.TextInputState{Active: true, Client: c, Traits: platform.TextTraits{Secure: secure}})
+		})
+	}
+	del := func() {
+		h.onUI(func() {
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventTextDelete)
+				wr.Int(w.id)
+				wr.Int(math.MaxInt32)
+				wr.Int(math.MaxInt32)
+			}), true)
+		})
+	}
+	set(false)
+	del()
+	if c.text != "" || c.sel != (platform.TextRange{}) {
+		t.Errorf("deleted all: %q, selection %v", c.text, c.sel)
+	}
+	set(true)
+	del()
+	if n := wh.kinds(platform.KeyPressed); n != 2*textWindow {
+		t.Errorf("password: %d keys", n)
 	}
 }
 
@@ -275,6 +425,69 @@ func TestEarlyEvents(t *testing.T) {
 	early.events = nil
 }
 
+// File URLs from the mobile host reach the app as decoded local paths, while
+// other URLs remain URL events.
+func TestOpenURLs(t *testing.T) {
+	_, h, a := startBackendApp(t)
+	h.onUI(func() {
+		deliver(encodeEvent(func(w *wire.Writer) {
+			w.Uvarint(wire.EventOpenURLs)
+			w.Strings([]string{
+				"file:///var/mobile/My%20Song%20%E6%AD%8C.flac",
+				"file://localhost/var/mobile/a%20b.txt",
+				"myapp://open?x=1",
+			})
+		}), true)
+	})
+	wait.Until(t, "the open URL events", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.urls) == 1 && len(a.files) == 2
+	})
+	a.mu.Lock()
+	urls, files := slices.Clone(a.urls), slices.Clone(a.files)
+	a.mu.Unlock()
+	if !slices.Equal(urls, []string{"myapp://open?x=1"}) {
+		t.Errorf("URLs = %q, want [myapp://open?x=1]", urls)
+	}
+	if !slices.Equal(files, []string{"/var/mobile/My Song 歌.flac", "/var/mobile/a b.txt"}) {
+		t.Errorf("files = %q, want decoded local paths", files)
+	}
+}
+
+// Non-local and malformed file URLs stay URL events, and URL metadata is not
+// included in paths delivered to the file handler.
+func TestOpenURLsFileURLValidation(t *testing.T) {
+	_, h, a := startBackendApp(t)
+	h.onUI(func() {
+		deliver(encodeEvent(func(w *wire.Writer) {
+			w.Uvarint(wire.EventOpenURLs)
+			w.Strings([]string{
+				"file:///var/mobile/with%20metadata.flac?download=1#part",
+				"file://server/var/mobile/remote.txt",
+				"file://localhost/var/mobile/bad%zz.txt",
+			})
+		}), true)
+	})
+	wait.Until(t, "the validated file URL events", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.urls) == 2 && len(a.files) == 1
+	})
+	a.mu.Lock()
+	urls, files := slices.Clone(a.urls), slices.Clone(a.files)
+	a.mu.Unlock()
+	if !slices.Equal(urls, []string{
+		"file://server/var/mobile/remote.txt",
+		"file://localhost/var/mobile/bad%zz.txt",
+	}) {
+		t.Errorf("URLs = %q, want non-local or malformed file URLs", urls)
+	}
+	if !slices.Equal(files, []string{"/var/mobile/with metadata.flac"}) {
+		t.Errorf("files = %q, want query and fragment stripped", files)
+	}
+}
+
 // A plugin's method answers through its request, or with its error.
 func TestPluginCall(t *testing.T) {
 	b, h := startBackend(t)
@@ -337,6 +550,59 @@ func TestHeldViews(t *testing.T) {
 	onMain(b, func() { v.Close() })
 	if !child.closed || len(w.children) != 0 {
 		t.Errorf("closed %v, children %d", child.closed, len(w.children))
+	}
+}
+
+// ScrollToContainer reaches the host on CreateWindow for embedded web views.
+func TestHeldWebViewScrollToContainer(t *testing.T) {
+	b, h := startBackend(t)
+	w, _ := surfaceWindow(t, b, h)
+	var mu sync.Mutex
+	var got []bool
+	h.mu.Lock()
+	h.answer = func(op uint64, r *wire.Reader) []byte {
+		if op == wire.CallCreateWindow {
+			_ = r.Int()     // ID
+			_ = r.Bool()    // Surface
+			_ = r.Bool()    // OwnScene
+			_ = r.Int()     // Background
+			_ = r.Bool()    // HasBackground
+			_ = r.Strings() // Schemes
+			_ = r.Strings() // Scripts
+			_ = r.Strings() // ScriptFlags
+			_ = r.String()  // UserAgent
+			_ = r.String()  // UserAgentSuffix
+			_ = r.Bool()    // Inspectable
+			_ = r.Bool()    // Autoplay
+			_ = r.Bool()    // SwipeNavigation
+			_ = r.Bool()    // PinchZoom
+			_ = r.Bool()    // NoBackgroundThrottling
+			stc := r.Bool() // ScrollToContainer
+			parent := r.Int()
+			if parent == w.id {
+				mu.Lock()
+				got = append(got, stc)
+				mu.Unlock()
+			}
+		}
+		return nil
+	}
+	h.mu.Unlock()
+
+	for _, on := range []bool{true, false} {
+		onMain(b, func() {
+			v, err := w.s.NewWebView(&platform.WindowOptions{ScrollToContainer: on}, &winHandler{})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			v.Close()
+		})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("CreateWindow.ScrollToContainer = %v, want [true false]", got)
 	}
 }
 
@@ -487,5 +753,202 @@ func TestThemeChangedInBackground(t *testing.T) {
 	bg(false)
 	if n := a.themes.Load(); n != 1 {
 		t.Errorf("told %d times", n)
+	}
+}
+
+// Frame requests made in the background, such as after a memory warning, do
+// not wake the host's display loop until the app returns to the foreground.
+func TestRequestFrameDeferredInBackground(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	bg := func(on bool) {
+		h.onUI(func() {
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventBackground)
+				wr.Bool(on)
+			}), true)
+		})
+		settle(h)
+	}
+	bg(true)
+	h.mu.Lock()
+	h.calls = nil
+	h.mu.Unlock()
+	onMain(b, func() { w.s.RequestFrame() })
+	settle(h)
+	if h.called(wire.CallRequestFrame) {
+		t.Fatal("requested a frame from the host while in the background")
+	}
+	h.onUI(func() {
+		deliver(encodeEvent(func(wr *wire.Writer) {
+			wr.Uvarint(wire.EventMemoryWarning)
+		}), true)
+	})
+	settle(h)
+	if wh.kinds(platform.SurfaceLowMemory) != 1 {
+		t.Fatalf("low memory events = %d, want 1", wh.kinds(platform.SurfaceLowMemory))
+	}
+	if h.called(wire.CallRequestFrame) {
+		t.Fatal("memory warning requested a frame from the host while in the background")
+	}
+	bg(false)
+	wait.Until(t, "the deferred frame to be asked for", func() bool { return h.called(wire.CallRequestFrame) })
+}
+
+// A mouse's or a trackpad's quick presses count, as on the desktop: a
+// double click selects a word, a triple one a line. A pen's taps do too.
+func TestMouseDoubleClicks(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	for _, c := range []struct {
+		what    string
+		kind    string
+		x, time float64
+		buttons int
+		want    int
+	}{
+		{"a click", "mouse", 100, 10, 1, 1},
+		{"a second one soon after", "mouse", 102, 10.2, 1, 2},
+		{"a third", "mouse", 102, 10.4, 1, 3},
+		{"one of the other button", "mouse", 102, 10.5, 2, 1},
+		{"one elsewhere", "mouse", 140, 10.6, 2, 1},
+		{"one later", "mouse", 140, 12, 2, 1},
+		// Up for 60 days: past what 32 bits of milliseconds hold.
+		{"a click after months", "mouse", 100, 5184000, 1, 1},
+		{"a slow second one", "mouse", 100, 5184001, 1, 1},
+		{"a quick third", "mouse", 100, 5184001.2, 1, 2},
+		{"a pen's tap", "pen", 200, 5184010, 1, 1},
+		{"a pen's second, further off than a mouse's", "pen", 207, 5184010.2, 1, 2},
+	} {
+		wh.mu.Lock()
+		before := len(wh.events)
+		wh.mu.Unlock()
+		onMain(b, func() {
+			for _, phase := range []string{"down", "up"} {
+				w.s.touch(&wire.TouchEvent{ID: w.id, Pointer: 1, Phase: phase, Kind: c.kind, X: c.x, Y: 50, Buttons: c.buttons, Time: c.time})
+			}
+		})
+		wh.mu.Lock()
+		var got []int
+		for _, e := range wh.events[before:] {
+			if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
+				got = append(got, e.Clicks)
+			}
+		}
+		wh.mu.Unlock()
+		if len(got) != 2 || got[0] != c.want || got[1] != c.want {
+			t.Errorf("%s: pressed and released with clicks %v, want %d both", c.what, got, c.want)
+		}
+	}
+}
+
+// A mouse's buttons and the modifier keys held with it come as on the
+// desktop: the secondary button opens menus, Shift+click selects up to there.
+func TestMouseButtonsAndModifiers(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	onMain(b, func() {
+		for _, e := range []wire.TouchEvent{
+			{Phase: "down", Kind: "mouse", Buttons: 2, Time: 1},
+			{Phase: "up", Kind: "mouse", Buttons: 1, Time: 1.1},
+			{Phase: "down", Kind: "mouse", Buttons: 4, Time: 2, Mods: 2},
+			{Phase: "up", Kind: "mouse", Buttons: 1, Time: 2.1, Mods: 2},
+			{Phase: "down", Kind: "mouse", Buttons: 1, Time: 3, Mods: 1},
+			{Phase: "up", Kind: "mouse", Buttons: 1, Time: 3.1},
+			{Phase: "down", Kind: "touch", Buttons: 1, Time: 4, Mods: 8},
+			{Phase: "up", Kind: "touch", Buttons: 1, Time: 4.1, Mods: 8},
+		} {
+			e.ID, e.Pointer = w.id, 1
+			w.s.touch(&e)
+		}
+		r := wire.Reader{Buf: encodeEvent(func(ev *wire.Writer) {
+			ev.Int(w.id)
+			for range 4 {
+				ev.Float(1)
+			}
+			ev.Bool(true)
+			ev.String("")
+			ev.Int(3)
+		})}
+		b.handleSurface(wire.EventScroll, &r, &wire.Writer{})
+	})
+	wh.mu.Lock()
+	defer wh.mu.Unlock()
+	type press struct {
+		kind   platform.SurfaceEventKind
+		button int
+		mods   platform.Modifiers
+	}
+	var got []press
+	for _, e := range wh.events {
+		switch e.Kind {
+		case platform.PointerDown, platform.PointerUp, platform.PointerScroll:
+			got = append(got, press{e.Kind, e.Button, e.Mods})
+		}
+	}
+	want := []press{
+		{platform.PointerDown, 1, 0}, {platform.PointerUp, 1, 0},
+		{platform.PointerDown, 2, platform.ModCtrl}, {platform.PointerUp, 2, platform.ModCtrl},
+		{platform.PointerDown, 0, platform.ModShift}, {platform.PointerUp, 0, 0},
+		{platform.PointerDown, 0, platform.ModSuper}, {platform.PointerUp, 0, platform.ModSuper},
+		{platform.PointerScroll, 0, platform.ModShift | platform.ModCtrl},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A pen (an Apple Pencil, a stylus) presses, moves and lifts as a pointer
+// of its own, with its pressure, as on the desktop; a mouse stays a mouse.
+func TestPenIsAPen(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	onMain(b, func() {
+		for _, e := range []wire.TouchEvent{
+			{Phase: "down", Kind: "pen", X: 10, Y: 20, Pressure: 0.25, Buttons: 1, Time: 10.25, TiltX: -20, TiltY: 15, Twist: 90},
+			{Phase: "move", Kind: "pen", X: 12, Y: 22, Pressure: 0.75, Buttons: 1, Time: 10.5, TiltX: -30, TiltY: 20, Twist: 180},
+			{Phase: "move", Kind: "pen", X: 13, Y: 23, Pressure: 0, Buttons: 1, Time: 10.6, TiltX: -35, TiltY: 22, Twist: 225},
+			{Phase: "up", Kind: "pen", X: 12, Y: 22, Pressure: 0, Buttons: 1, Time: 10.75, TiltX: -40, TiltY: 25, Twist: 270},
+			{Phase: "move", Kind: "mouse", X: 30, Y: 40, Pressure: 0.5},
+		} {
+			e.ID, e.Pointer = w.id, 1
+			w.s.touch(&e)
+		}
+	})
+	wh.mu.Lock()
+	defer wh.mu.Unlock()
+	var got []platform.SurfaceEvent
+	for _, e := range wh.events {
+		switch e.Kind {
+		case platform.PointerDown, platform.PointerMove, platform.PointerUp:
+			got = append(got, e)
+		}
+	}
+	want := []struct {
+		kind          platform.SurfaceEventKind
+		pointer       platform.PointerKind
+		pressure      float64
+		pressureKnown bool
+		time          float64
+		tiltX         int
+		tiltY         int
+		twist         int
+	}{
+		{platform.PointerDown, platform.PointerPen, 0.25, true, 10250, -20, 15, 90},
+		{platform.PointerMove, platform.PointerPen, 0.75, true, 10500, -30, 20, 180},
+		{platform.PointerMove, platform.PointerPen, 0, true, 10600, -35, 22, 225},
+		{platform.PointerUp, platform.PointerPen, 0, false, 10750, -40, 25, 270},
+		{platform.PointerMove, platform.PointerMouse, 0, false, 0, 0, 0, 0},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d pointer events, want %d: %+v", len(got), len(want), got)
+	}
+	for i, e := range got {
+		if w := want[i]; e.Kind != w.kind || e.Pointer != w.pointer || e.Pressure != w.pressure ||
+			e.PressureKnown != w.pressureKnown || e.Time != w.time ||
+			e.TiltX != w.tiltX || e.TiltY != w.tiltY || e.Twist != w.twist {
+			t.Errorf("event %d: %+v, want kind %v pointer %v pressure %v known %v time %v tilt %v/%v twist %v", i, e,
+				w.kind, w.pointer, w.pressure, w.pressureKnown, w.time, w.tiltX, w.tiltY, w.twist)
+		}
 	}
 }

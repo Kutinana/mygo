@@ -1,9 +1,7 @@
 package editor
 
 import (
-	"slices"
 	"strings"
-	"unsafe"
 
 	"github.com/egoist/mygo/internal/rope"
 )
@@ -12,117 +10,34 @@ import (
 // lines, within a bounded scan as Zed bounds its queries.
 
 const (
-	bracketScanLines     = 1000
-	bracketScanBytes     = 64 << 10
-	maxBracketLineCache  = 2048
-	maxBracketCacheBytes = 256 << 10
-	maxBracketLineBytes  = maxTokenize
-	maxBracketsPerLine   = 256
-	bracketSummaryBase   = 64
-	lineBracketSize      = int(unsafe.Sizeof(lineBracket{}))
+	bracketScanLines = 1000
+	bracketScanBytes = 64 << 10
 )
 
-// lineBracket is a single-byte code-token bracket on a line.
-type lineBracket struct {
-	col int32
-	ch  byte
-}
-
-// lineBracketSummary caches the code-token brackets of a line along with
-// the highlighter start state they were computed from.
-type lineBracketSummary struct {
-	state    uint64
-	brackets []lineBracket
-	used     uint64
-}
-
-func summaryBytes(bs []lineBracket) int {
-	return bracketSummaryBase + cap(bs)*lineBracketSize
-}
-
-// bracketLineCache keeps compact per-line bracket summaries across edits,
-// bounded by both maxBracketLineCache entries and maxBracketCacheBytes bytes.
-type bracketLineCache struct {
-	m      map[int]lineBracketSummary
-	opens  string
-	closes string
-	stamp  uint64
-	bytes  int
-}
-
-func (c *bracketLineCache) reset() {
-	c.m = nil
-	c.opens = ""
-	c.closes = ""
-	c.stamp = 0
-	c.bytes = 0
-}
-
-func (c *bracketLineCache) delete(line int) {
-	if e, ok := c.m[line]; ok {
-		c.bytes -= summaryBytes(e.brackets)
-		delete(c.m, line)
-	}
-}
-
-func (c *bracketLineCache) put(line int, state uint64, bs []lineBracket) {
-	add := summaryBytes(bs)
-	if add > maxBracketCacheBytes {
-		return
-	}
-	if c.m == nil {
-		c.m = make(map[int]lineBracketSummary)
-	}
-	c.stamp++
-	if old, exists := c.m[line]; exists {
-		c.bytes -= summaryBytes(old.brackets)
-		delete(c.m, line)
-	}
-	c.evictFor(add)
-	c.m[line] = lineBracketSummary{state: state, brackets: bs, used: c.stamp}
-	c.bytes += add
-}
-
-func (c *bracketLineCache) evictFor(add int) {
-	if len(c.m) < maxBracketLineCache && c.bytes+add <= maxBracketCacheBytes {
-		return
-	}
-	const halfEntries = maxBracketLineCache / 2
-	const halfBytes = maxBracketCacheBytes / 2
-	if c.stamp > halfEntries {
-		cutoff := c.stamp - halfEntries
-		for k, e := range c.m {
-			if e.used <= cutoff {
-				c.bytes -= summaryBytes(e.brackets)
-				delete(c.m, k)
-			}
-		}
-	}
-	if len(c.m) >= maxBracketLineCache || c.bytes+add > maxBracketCacheBytes {
-		for k, e := range c.m {
-			c.bytes -= summaryBytes(e.brackets)
-			delete(c.m, k)
-			if len(c.m) <= halfEntries && c.bytes+add <= halfBytes {
-				break
-			}
-		}
-	}
-}
-
 // bracketCache keeps the brackets around the newest caret, found once
-// for a version and a caret.
+// for a version and a caret, and preserved across single-line edits and
+// same-line caret moves that do not cross or alter code brackets.
 type bracketCache struct {
 	version     uint64
 	hlGen       int
 	at          int
+	line        int
+	stopLine    int
+	touching    bool
+	noOpener    bool
 	open, close Range
 	ok          bool
 	valid       bool
+	tokScratch  []Token
 }
 
 // bracketPairs returns the language's brackets of one byte each.
 func (ed *editor) bracketPairs() (opens, closes string) {
-	l := ed.language()
+	return bracketPairsOf(ed.language())
+}
+
+// bracketPairsOf returns the brackets of l of one byte each.
+func bracketPairsOf(l *Language) (opens, closes string) {
 	if l == nil {
 		return "([{", ")]}"
 	}
@@ -139,6 +54,87 @@ func bracketToken(k TokenKind) bool {
 	return k != TokenString && k != TokenComment && k != TokenRegexp && k != TokenEscape && k != TokenCode
 }
 
+// walkBrackets follows the brackets of a line outside its strings and
+// comments from depth, and returns the depth it ends at and the lowest
+// it comes down to. fn, unless nil, is called with each bracket and the
+// depth of its pair: a closing bracket takes its opener's.
+func walkBrackets(text string, toks []Token, opens, closes string, depth int, fn func(at, depth int)) (end, low int) {
+	low = depth
+	at := 0
+	run := func(to int) {
+		for ; at < to; at++ {
+			c := text[at]
+			switch o, cl := indexByte(opens, c), indexByte(closes, c); {
+			case o >= 0 && cl < 0:
+				if fn != nil {
+					fn(at, depth)
+				}
+				depth++
+			case cl >= 0 && o < 0:
+				depth--
+				low = min(low, depth)
+				if fn != nil {
+					fn(at, depth)
+				}
+			}
+		}
+	}
+	for _, t := range toks {
+		if to := min(t.End, len(text)); bracketToken(t.Kind) {
+			run(to)
+		} else {
+			at = max(at, to)
+		}
+	}
+	run(len(text))
+	return depth, low
+}
+
+// bracketDepth is the depth at the start of line, as of knows it.
+func (ed *editor) bracketDepth(line int) (int, bool) {
+	opens, closes := ed.bracketPairs()
+	if opens == "" {
+		return 0, false
+	}
+	return ed.view.depths.of(&ed.view, line, opens, closes)
+}
+
+// rainbowSpans are the colors of a line's brackets, from the depth it
+// starts at, in a theme.
+type rainbowSpans struct {
+	spans []colorSpan
+	depth int
+	theme *Theme
+	ok    bool // spans are of the line's confirmed tokens
+}
+
+// rainbowBrackets colors the brackets of l by the depth their pair
+// nests at, as VS Code's bracket pair colorization.
+func (v *view) rainbowBrackets(l *lineLayout, out *runColors) {
+	if v.buf == nil {
+		return
+	}
+	opens, closes := bracketPairsOf(v.buf.Language())
+	if opens == "" || !hasAnyByte(l.text, opens, closes) {
+		return
+	}
+	depth, ok := v.depths.of(v, l.n, opens, closes)
+	if !ok {
+		return
+	}
+	c := &l.rainbow
+	if !c.ok || c.depth != depth || c.theme != v.theme {
+		*c = rainbowSpans{spans: c.spans[:0], depth: depth, theme: v.theme, ok: l.exact}
+		n := len(v.theme.Brackets)
+		walkBrackets(l.text, l.toks, opens, closes, depth, func(at, d int) {
+			if a, b := l.toDisp(at, false), l.toDisp(at+1, false); a < b {
+				c.spans = append(c.spans, colorSpan{a, b, v.theme.Brackets[(d%n+n)%n]})
+			}
+		})
+	}
+	out.overlayAll(c.spans)
+}
+
 // matchBracket finds the bracket matching the one at off.
 func (ed *editor) matchBracket(off int) (int, int, bool) {
 	r := &ed.view.text
@@ -146,13 +142,13 @@ func (ed *editor) matchBracket(off int) (int, int, bool) {
 	c := r.ByteAt(off)
 	for i := 0; i < len(opens); i++ {
 		if opens[i] == c {
-			if z, ok := ed.scanBracket(off+1, 1, opens[i], closes[i], opens, closes); ok {
+			if z, ok := ed.scanBracket(off+1, 1, opens[i], closes[i]); ok {
 				return off, z, true
 			}
 			return 0, 0, false
 		}
 		if closes[i] == c {
-			if a, ok := ed.scanBracket(off-1, -1, closes[i], opens[i], opens, closes); ok {
+			if a, ok := ed.scanBracket(off-1, -1, closes[i], opens[i]); ok {
 				return a, off, true
 			}
 			return 0, 0, false
@@ -163,143 +159,49 @@ func (ed *editor) matchBracket(off int) (int, int, bool) {
 
 // scanBracket looks from off in dir for the unmatched want, counting
 // nested pairs of same and want, skipping strings and comments.
-func (ed *editor) scanBracket(off, dir int, same, want byte, opens, closes string) (int, bool) {
+func (ed *editor) scanBracket(off, dir int, same, want byte) (int, bool) {
 	r := &ed.view.text
 	if off < 0 || off >= r.Len() {
 		return 0, false
 	}
 	line := r.LineOf(off)
-	startCol := off - r.LineStart(line)
 	depth := 0
+	found := -1
+	visit := func(i, a int, s string) bool {
+		toks := ed.view.lineTokens(i, s)
+		var at int
+		if dir > 0 {
+			at = 0
+			if off >= a && off <= a+len(s) {
+				at = off - a
+			}
+		} else {
+			at = len(s) - 1
+			if off >= a && off < a+len(s) {
+				at = off - a
+			}
+		}
+		for ; at >= 0 && at < len(s); at += dir {
+			c := s[at]
+			if (c == same || c == want) && bracketToken(kindAt(toks, at)) {
+				if c == same {
+					depth++
+				} else if depth == 0 {
+					found = a + at
+					return false
+				} else {
+					depth--
+				}
+			}
+		}
+		return true
+	}
 	if dir > 0 {
-		end := min(r.LineCount(), line+bracketScanLines, r.LineOf(off+bracketScanBytes)+1)
-		for i := line; i < end; i++ {
-			if bs, ok := ed.view.lineBrackets(i, opens, closes); ok {
-				for _, b := range bs {
-					if i == line && int(b.col) < startCol {
-						continue
-					}
-					if b.ch == same {
-						depth++
-					} else if b.ch == want {
-						if depth == 0 {
-							return r.LineStart(i) + int(b.col), true
-						}
-						depth--
-					}
-				}
-				continue
-			}
-			fromCol := 0
-			if i == line {
-				fromCol = startCol
-			}
-			if pos, found := ed.scanBracketLineForward(i, fromCol, same, want, &depth); found {
-				return pos, true
-			}
-		}
+		r.EachLine(line, min(line+bracketScanLines, r.LineOf(off+bracketScanBytes)+1), visit)
 	} else {
-		end := max(0, line-bracketScanLines, r.LineOf(off-bracketScanBytes))
-		for i := line; i >= end; i-- {
-			if bs, ok := ed.view.lineBrackets(i, opens, closes); ok {
-				for j := len(bs) - 1; j >= 0; j-- {
-					b := bs[j]
-					if i == line && int(b.col) > startCol {
-						continue
-					}
-					if b.ch == same {
-						depth++
-					} else if b.ch == want {
-						if depth == 0 {
-							return r.LineStart(i) + int(b.col), true
-						}
-						depth--
-					}
-				}
-				continue
-			}
-			maxCol := -1
-			if i == line {
-				maxCol = startCol
-			}
-			if pos, found := ed.scanBracketLineBackward(i, maxCol, same, want, &depth); found {
-				return pos, true
-			}
-		}
+		r.EachLineBack(line, max(line-bracketScanLines, r.LineOf(off-bracketScanBytes)), visit)
 	}
-	return 0, false
-}
-
-// lineBrackets returns the cached code-token brackets of line i, computing
-// and caching them on a miss or highlighter state change. Oversized lines
-// (> maxBracketLineBytes) and dense lines (> maxBracketsPerLine brackets)
-// return (nil, false) without allocating or caching a summary so callers
-// fall back to on-demand scanning.
-func (v *view) lineBrackets(i int, opens, closes string) ([]lineBracket, bool) {
-	c := &v.bracketLines
-	if c.opens != opens || c.closes != closes {
-		c.reset()
-		c.opens, c.closes = opens, closes
-	}
-	var state uint64
-	if th, ok := v.hl.(*tokenHighlighter); ok {
-		state, _ = th.stateOf(i)
-	}
-	if e, ok := c.m[i]; ok && e.state == state {
-		if c.stamp-e.used > maxBracketLineCache/4 {
-			e.used = c.stamp
-			c.m[i] = e
-		}
-		return e.brackets, true
-	}
-	var s string
-	if l, ok := v.lines.m[i]; ok {
-		if len(l.text) > maxBracketLineBytes {
-			c.delete(i)
-			return nil, false
-		}
-		s = l.text
-	} else {
-		start, end := v.text.LineRange(i)
-		if end-start > maxBracketLineBytes {
-			c.delete(i)
-			return nil, false
-		}
-		s = v.text.Slice(start, end)
-	}
-	var bs []lineBracket
-	cacheable := true
-	if hasAnyByte(s, opens, closes) {
-		var toks []Token
-		toks, cacheable = v.lineTokensCacheable(i, s)
-		var buf [maxBracketsPerLine]lineBracket
-		out := buf[:0]
-		ti := 0
-		for k := 0; k < len(s); k++ {
-			ch := s[k]
-			if indexByte(opens, ch) < 0 && indexByte(closes, ch) < 0 {
-				continue
-			}
-			for ti < len(toks) && toks[ti].End <= k {
-				ti++
-			}
-			if ti < len(toks) && !bracketToken(toks[ti].Kind) {
-				continue
-			}
-			if len(out) == len(buf) {
-				c.delete(i)
-				return nil, false
-			}
-			out = append(out, lineBracket{col: int32(k), ch: ch})
-		}
-		if len(out) > 0 {
-			bs = slices.Clone(out)
-		}
-	}
-	if cacheable {
-		c.put(i, state, bs)
-	}
-	return bs, true
+	return found, found >= 0
 }
 
 // lineTokens returns the tokens of line i, whose text is s, without
@@ -308,40 +210,69 @@ func (v *view) lineBrackets(i int, opens, closes string) ([]lineBracket, bool) {
 // line starting outside strings and comments without the characters
 // that start them is, without tokenizing it.
 func (v *view) lineTokens(i int, s string) []Token {
-	toks, _ := v.lineTokensCacheable(i, s)
-	return toks
-}
-
-func (v *view) lineTokensCacheable(i int, s string) ([]Token, bool) {
 	if l, ok := v.lines.m[i]; ok && l.exact {
-		return l.toks, true
+		return l.toks
 	}
 	if v.hl == nil || len(s) > maxTokenize {
-		return nil, true
+		return nil
 	}
 	// The default highlighter's lines starting in code without the
 	// characters starting strings and comments are all code.
 	if th, ok := v.hl.(*tokenHighlighter); ok {
 		if state, _ := th.stateOf(i); state == 0 && !strings.ContainsAny(s, "\"'`/#*-<%;") {
-			return nil, true
+			return nil
 		}
-		v.tokScratch, _ = v.hl.Tokens(i, s, v.tokScratch[:0])
-		return v.tokScratch, true
 	}
-	var final bool
-	v.tokScratch, final = v.hl.Tokens(i, s, v.tokScratch[:0])
-	return v.tokScratch, final
+	v.tokScratch, _ = v.hl.Tokens(i, s, v.tokScratch[:0])
+	return v.tokScratch
 }
 
 // enclosingBrackets returns the innermost pair of brackets around off,
 // the ranges of the opening and the closing one, as Zed highlights.
 func (ed *editor) enclosingBrackets(off int) (Range, Range, bool) {
 	c := &ed.brackets
-	if c.valid && c.version == ed.view.version && c.hlGen == ed.view.hlGen && c.at == off {
-		return c.open, c.close, c.ok
+	if c.valid && c.version == ed.view.version && c.hlGen == ed.view.hlGen {
+		if c.at == off {
+			return c.open, c.close, c.ok
+		}
+		if ed.reuseBracketsOnSameLine(off) {
+			return c.open, c.close, c.ok
+		}
 	}
-	open, close, ok := ed.bracketsAround(off, off)
-	*c = bracketCache{version: ed.view.version, hlGen: ed.view.hlGen, at: off, open: open, close: close, ok: ok, valid: true}
+	r := &ed.view.text
+	line := r.LineOf(min(max(off, 0), r.Len()))
+	stopLine := bracketStopLine(r, off)
+	var open, close Range
+	var ok, noOpener, touching bool
+	if bm, isBM := ed.highlighter().(BracketMatcher); isBM {
+		open, close, ok = bm.EnclosingBrackets(off, off)
+	} else {
+		var o, cl int
+		o, cl, ok, noOpener = ed.enclosingBracketsOf(off, off)
+		open, close = Range{o, o + 1}, Range{cl, cl + 1}
+		opens, closes := ed.bracketPairs()
+		s := r.Line(line)
+		var toks []Token
+		if hasAnyByte(s, opens, closes) {
+			toks = ed.view.lineTokens(line, s)
+		}
+		touching = touchesBracketOnLine(s, r.LineStart(line), off, toks, opens, closes)
+	}
+	scratch := c.tokScratch
+	*c = bracketCache{
+		version:    ed.view.version,
+		hlGen:      ed.view.hlGen,
+		at:         off,
+		line:       line,
+		stopLine:   stopLine,
+		touching:   touching,
+		noOpener:   noOpener,
+		open:       open,
+		close:      close,
+		ok:         ok,
+		valid:      true,
+		tokScratch: scratch,
+	}
 	return open, close, ok
 }
 
@@ -353,7 +284,7 @@ func (ed *editor) bracketsAround(a, z int) (Range, Range, bool) {
 	if bm, ok := ed.highlighter().(BracketMatcher); ok {
 		return bm.EnclosingBrackets(a, z)
 	}
-	o, c, ok := ed.enclosingBracketsOf(a, z)
+	o, c, ok, _ := ed.enclosingBracketsOf(a, z)
 	return Range{o, o + 1}, Range{c, c + 1}, ok
 }
 
@@ -368,8 +299,9 @@ func (ed *editor) highlighter() Highlighter {
 // enclosingBracketsOf returns the innermost pair of brackets around a to
 // z, by the tokens: the pair a bracket just before z closes, or one at a
 // opens, when it holds them, else the opening bracket before a and the
-// closing one at or after z.
-func (ed *editor) enclosingBracketsOf(a, z int) (int, int, bool) {
+// closing one at or after z. noOpener is true when !ok and no unmatched
+// opener existed within the backward scan window.
+func (ed *editor) enclosingBracketsOf(a, z int) (int, int, bool, bool) {
 	r := &ed.view.text
 	opens, closes := ed.bracketPairs()
 	o, c, ok := 0, 0, false
@@ -384,351 +316,278 @@ func (ed *editor) enclosingBracketsOf(a, z int) (int, int, bool) {
 		}
 	}
 	if ok {
-		return o, c, true
+		return o, c, true, false
 	}
 	from := a - 1
 	for tries := 0; tries < 64 && from >= 0; tries++ {
 		open, which, ok := ed.unmatchedOpener(from, opens, closes)
 		if !ok {
-			return 0, 0, false
+			return 0, 0, false, tries == 0
 		}
-		close, ok := ed.scanBracket(open+1, 1, opens[which], closes[which], opens, closes)
+		close, ok := ed.scanBracket(open+1, 1, opens[which], closes[which])
 		if ok && close >= z {
-			return open, close, true
+			return open, close, true, false
 		}
 		from = open - 1
 	}
-	return 0, 0, false
+	return 0, 0, false, false
+}
+
+// bracketStopLine returns the line where the byte bound stops the scan
+// for an opening bracket before the caret at off, which starts at the
+// byte before off. The scan's line bound is left out: an opening bracket
+// that bound reaches, bracketScanLines back, cannot reach a closing one
+// on the caret's line within scanBracket's own bound of lines.
+func bracketStopLine(r *rope.Text, off int) int {
+	return r.LineOf(off - 1 - bracketScanBytes)
+}
+
+// reuseBracketsOnSameLine updates ed.brackets when the caret moves on the
+// same line without crossing or touching any code bracket.
+func (ed *editor) reuseBracketsOnSameLine(off int) bool {
+	c := &ed.brackets
+	if c.touching || (!c.ok && !c.noOpener) {
+		return false
+	}
+	if _, isBM := ed.highlighter().(BracketMatcher); isBM {
+		return false
+	}
+	if th, ok := ed.view.hl.(*tokenHighlighter); ok {
+		if _, known := th.stateOf(c.line); !known {
+			return false
+		}
+	}
+	r := &ed.view.text
+	if off < 0 || off > r.Len() {
+		return false
+	}
+	line := r.LineOf(off)
+	if line != c.line {
+		return false
+	}
+	// A pair far apart may leave the scan's window as the caret moves.
+	if c.ok && (off <= c.open.Start || off > c.close.Start || c.close.Start-c.open.Start >= bracketScanBytes-64) {
+		return false
+	}
+	if !c.ok && bracketStopLine(r, off) != c.stopLine {
+		return false
+	}
+	opens, closes := ed.bracketPairs()
+	s := r.Line(line)
+	lineStart := r.LineStart(line)
+	if hasAnyByte(s, opens, closes) {
+		toks := ed.view.lineTokens(line, s)
+		if touchesBracketOnLine(s, lineStart, off, toks, opens, closes) {
+			return false
+		}
+		lo, hi := min(c.at, off)-lineStart, max(c.at, off)-lineStart
+		for col := max(lo, 0); col < min(hi, len(s)); col++ {
+			if (indexByte(opens, s[col]) >= 0 || indexByte(closes, s[col]) >= 0) && bracketToken(kindAt(toks, col)) {
+				return false
+			}
+		}
+	}
+	c.at = off
+	return true
+}
+
+// advanceBracketCache preserves ed.brackets across a single-line edit on the
+// cached line when the edit neither changes the line's exit lexer state nor
+// adds, removes, reclassifies, or touches any code bracket.
+func (ed *editor) advanceBracketCache(oldText rope.Text, oldVersion uint64, oldHLGen int, ch change) {
+	c := &ed.brackets
+	if !c.valid || c.version != oldVersion || c.hlGen != oldHLGen || ed.view.hlGen != oldHLGen {
+		return
+	}
+	if c.touching || (!c.ok && !c.noOpener) {
+		return
+	}
+	if ch.loaded || ch.endingsOnly || ch.oldLine != ch.oldEndLine || ch.newLine != ch.newEndLine {
+		return
+	}
+	line := ch.newLine
+	if line != c.line {
+		return
+	}
+	if _, isBM := ed.highlighter().(BracketMatcher); isBM {
+		return
+	}
+	var th *tokenHighlighter
+	if ed.view.hl != nil {
+		var ok bool
+		th, ok = ed.view.hl.(*tokenHighlighter)
+		if !ok {
+			return
+		}
+	}
+	newText := &ed.view.text
+	oldLine := oldText.Line(line)
+	newLine := newText.Line(line)
+	if len(oldLine) > maxTokenize || len(newLine) > maxTokenize {
+		return
+	}
+	opens, closes := ed.bracketPairs()
+	lineStart := oldText.LineStart(line)
+	editOldA := ch.oldStart - lineStart
+	editOldZ := ch.oldEnd - lineStart
+	editNewZ := ch.newEnd - lineStart
+	if editOldA < 0 || editOldZ > len(oldLine) || editNewZ > len(newLine) {
+		return
+	}
+	var oldToks, newToks []Token
+	if th != nil {
+		state, known := th.stateOf(line)
+		if !known {
+			return
+		}
+		var oldEnd, newEnd uint64
+		ed.view.tokScratch, oldEnd = th.t.Tokenize(oldLine, state, ed.view.tokScratch[:0])
+		c.tokScratch, newEnd = th.t.Tokenize(newLine, state, c.tokScratch[:0])
+		if oldEnd != newEnd {
+			return
+		}
+		oldToks, newToks = ed.view.tokScratch, c.tokScratch
+	}
+	if !sameLineCodeBrackets(oldLine, oldToks, newLine, newToks, editOldA, editOldZ, editNewZ, opens, closes) {
+		return
+	}
+	newAt := mapOffset(c.at, []change{ch}, biasRight)
+	if newAt < lineStart || newAt > lineStart+len(newLine) {
+		return
+	}
+	if touchesBracketOnLine(newLine, lineStart, newAt, newToks, opens, closes) {
+		return
+	}
+	delta := editNewZ - editOldZ
+	if c.ok {
+		if (c.open.Start >= ch.oldStart && c.open.Start < ch.oldEnd) ||
+			(c.close.Start >= ch.oldStart && c.close.Start < ch.oldEnd) {
+			return
+		}
+		newOpen, newClose := c.open, c.close
+		if newOpen.Start >= ch.oldEnd {
+			newOpen.Start += delta
+			newOpen.End += delta
+		}
+		if newClose.Start >= ch.oldEnd {
+			newClose.Start += delta
+			newClose.End += delta
+		}
+		if newOpen.Start >= newAt || newAt > newClose.Start || newClose.Start-newOpen.Start >= bracketScanBytes-64 {
+			return
+		}
+		c.open, c.close = newOpen, newClose
+	} else {
+		if bracketStopLine(newText, newAt) != c.stopLine {
+			return
+		}
+	}
+	c.version = ed.view.version
+	c.at = newAt
+}
+
+// touchesBracketOnLine reports whether off is immediately after a code close
+// bracket or immediately before a code open bracket on line.
+func touchesBracketOnLine(line string, lineStart, off int, toks []Token, opens, closes string) bool {
+	if col := off - lineStart - 1; col >= 0 && col < len(line) && indexByte(closes, line[col]) >= 0 && bracketToken(kindAt(toks, col)) {
+		return true
+	}
+	if col := off - lineStart; col >= 0 && col < len(line) && indexByte(opens, line[col]) >= 0 && bracketToken(kindAt(toks, col)) {
+		return true
+	}
+	return false
+}
+
+// sameLineCodeBrackets reports whether oldLine and newLine have the exact same
+// code-token brackets outside the single-line edit [editOldA, editOldZ) ->
+// [editOldA, editNewZ), with no code-token brackets inside the deleted or
+// inserted text.
+func sameLineCodeBrackets(oldLine string, oldToks []Token, newLine string, newToks []Token, editOldA, editOldZ, editNewZ int, opens, closes string) bool {
+	if !hasAnyByte(oldLine, opens, closes) && !hasAnyByte(newLine, opens, closes) {
+		return true
+	}
+	for col := range editOldA {
+		c := oldLine[col]
+		if indexByte(opens, c) >= 0 || indexByte(closes, c) >= 0 {
+			if bracketToken(kindAt(oldToks, col)) != bracketToken(kindAt(newToks, col)) {
+				return false
+			}
+		}
+	}
+	for col := editOldA; col < editOldZ; col++ {
+		c := oldLine[col]
+		if (indexByte(opens, c) >= 0 || indexByte(closes, c) >= 0) && bracketToken(kindAt(oldToks, col)) {
+			return false
+		}
+	}
+	for col := editOldA; col < editNewZ; col++ {
+		c := newLine[col]
+		if (indexByte(opens, c) >= 0 || indexByte(closes, c) >= 0) && bracketToken(kindAt(newToks, col)) {
+			return false
+		}
+	}
+	delta := editNewZ - editOldZ
+	for col := editOldZ; col < len(oldLine); col++ {
+		c := oldLine[col]
+		if indexByte(opens, c) >= 0 || indexByte(closes, c) >= 0 {
+			if bracketToken(kindAt(oldToks, col)) != bracketToken(kindAt(newToks, col+delta)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // unmatchedOpener scans back from off for an opening bracket the closing
 // ones after it do not close, in one pass for every kind of bracket.
 func (ed *editor) unmatchedOpener(off int, opens, closes string) (int, int, bool) {
 	r := &ed.view.text
-	if off < 0 || (len(opens) == 0 && len(closes) == 0) {
+	if off < 0 {
 		return 0, 0, false
 	}
-	var stackBuf [32]byte
-	stack := stackBuf[:0]
+	var stack []byte
+	at, which := -1, -1
 	line := r.LineOf(min(off, r.Len()))
-	startCol := off - r.LineStart(line)
-	end := max(0, line-bracketScanLines, r.LineOf(off-bracketScanBytes))
-	for i := line; i >= end; i-- {
-		if bs, ok := ed.view.lineBrackets(i, opens, closes); ok {
-			for j := len(bs) - 1; j >= 0; j-- {
-				b := bs[j]
-				if i == line && int(b.col) > startCol {
-					continue
-				}
-				if indexByte(closes, b.ch) >= 0 {
-					stack = append(stack, b.ch)
-					continue
-				}
-				oj := indexByte(opens, b.ch)
-				if oj < 0 {
-					continue
-				}
-				if n := len(stack); n > 0 {
-					if stack[n-1] == closes[oj] {
-						stack = stack[:n-1]
-					}
-					continue
-				}
-				return r.LineStart(i) + int(b.col), oj, true
-			}
-			continue
-		}
-		maxCol := -1
-		if i == line {
-			maxCol = startCol
-		}
-		if pos, oj, found := ed.unmatchedOpenerLine(i, maxCol, opens, closes, &stack); found {
-			return pos, oj, true
-		}
-	}
-	return 0, 0, false
-}
-
-// scanBracketLineForward scans line i on demand from fromCol to end of line
-// without allocating a per-line bracket summary.
-func (ed *editor) scanBracketLineForward(i, fromCol int, same, want byte, depth *int) (int, bool) {
-	r := &ed.view.text
-	var s string
-	var lineStart int
-	if l, ok := ed.view.lines.m[i]; ok {
-		s = l.text
-		if fromCol >= len(s) {
-			return 0, false
-		}
-		lineStart = -1
-	} else {
-		start, end := r.LineRange(i)
-		lineLen := end - start
-		if fromCol >= lineLen {
-			return 0, false
-		}
-		if lineLen > maxTokenize {
-			found := -1
-			pos := start + fromCol
-			r.Chunks(pos, end, func(chunk string) bool {
-				for k := 0; k < len(chunk); k++ {
-					c := chunk[k]
-					if c == same {
-						*depth++
-					} else if c == want {
-						if *depth == 0 {
-							found = pos + k
-							return false
-						}
-						*depth--
-					}
-				}
-				pos += len(chunk)
-				return true
-			})
-			return found, found >= 0
-		}
-		s = r.Slice(start, end)
-		lineStart = start
-	}
-	toks := ed.view.lineTokens(i, s)
-	ti := tokenIndexAt(toks, fromCol)
-	for at := fromCol; at < len(s); at++ {
-		c := s[at]
-		if c != same && c != want {
-			continue
-		}
-		for ti < len(toks) && toks[ti].End <= at {
-			ti++
-		}
-		if ti < len(toks) && !bracketToken(toks[ti].Kind) {
-			continue
-		}
-		if c == same {
-			*depth++
-		} else if *depth == 0 {
-			if lineStart < 0 {
-				lineStart = r.LineStart(i)
-			}
-			return lineStart + at, true
-		} else {
-			*depth--
-		}
-	}
-	return 0, false
-}
-
-// scanBracketLineBackward scans line i on demand from maxCol (or end of line
-// when maxCol < 0) down to 0 without allocating a per-line bracket summary.
-func (ed *editor) scanBracketLineBackward(i, maxCol int, same, want byte, depth *int) (int, bool) {
-	r := &ed.view.text
-	var s string
-	var at, lineStart int
-	if l, ok := ed.view.lines.m[i]; ok {
-		s = l.text
-		at = len(s) - 1
-		if maxCol >= 0 && maxCol < at {
-			at = maxCol
-		}
-		if at < 0 {
-			return 0, false
-		}
-		lineStart = -1
-	} else {
-		start, end := r.LineRange(i)
-		lineLen := end - start
-		at = lineLen - 1
-		if maxCol >= 0 && maxCol < at {
-			at = maxCol
-		}
-		if at < 0 {
-			return 0, false
-		}
-		if lineLen > maxTokenize {
-			found := -1
-			chunksBack(r, start, start+at+1, func(pos int, chunk string) bool {
-				for k := len(chunk) - 1; k >= 0; k-- {
-					c := chunk[k]
-					if c == same {
-						*depth++
-					} else if c == want {
-						if *depth == 0 {
-							found = pos + k
-							return false
-						}
-						*depth--
-					}
-				}
-				return true
-			})
-			return found, found >= 0
-		}
-		s = r.Slice(start, end)
-		lineStart = start
-	}
-	toks := ed.view.lineTokens(i, s)
-	ti := tokenIndexAt(toks, at)
-	if ti == len(toks) {
-		ti = len(toks) - 1
-	}
-	for ; at >= 0; at-- {
-		c := s[at]
-		if c != same && c != want {
-			continue
-		}
-		for ti > 0 && toks[ti-1].End > at {
-			ti--
-		}
-		if ti >= 0 && ti < len(toks) && toks[ti].End > at && !bracketToken(toks[ti].Kind) {
-			continue
-		}
-		if c == same {
-			*depth++
-		} else if *depth == 0 {
-			if lineStart < 0 {
-				lineStart = r.LineStart(i)
-			}
-			return lineStart + at, true
-		} else {
-			*depth--
-		}
-	}
-	return 0, false
-}
-
-// unmatchedOpenerLine scans line i backwards on demand from maxCol (or end of
-// line when maxCol < 0) without allocating a per-line bracket summary.
-func (ed *editor) unmatchedOpenerLine(i, maxCol int, opens, closes string, stack *[]byte) (int, int, bool) {
-	r := &ed.view.text
-	var s string
-	var at, lineStart int
-	if l, ok := ed.view.lines.m[i]; ok {
-		s = l.text
-		at = len(s) - 1
-		if maxCol >= 0 && maxCol < at {
-			at = maxCol
-		}
-		if at < 0 {
-			return 0, 0, false
-		}
-		lineStart = -1
-	} else {
-		start, end := r.LineRange(i)
-		lineLen := end - start
-		at = lineLen - 1
-		if maxCol >= 0 && maxCol < at {
-			at = maxCol
-		}
-		if at < 0 {
-			return 0, 0, false
-		}
-		if lineLen > maxTokenize {
-			found, foundWhich := -1, -1
-			chunksBack(r, start, start+at+1, func(pos int, chunk string) bool {
-				for k := len(chunk) - 1; k >= 0; k-- {
-					c := chunk[k]
-					if indexByte(closes, c) >= 0 {
-						*stack = append(*stack, c)
-						continue
-					}
-					oj := indexByte(opens, c)
-					if oj < 0 {
-						continue
-					}
-					if n := len(*stack); n > 0 {
-						if (*stack)[n-1] == closes[oj] {
-							*stack = (*stack)[:n-1]
-						}
-						continue
-					}
-					found, foundWhich = pos+k, oj
-					return false
-				}
-				return true
-			})
-			return found, foundWhich, found >= 0
-		}
-		s = r.Slice(start, end)
-		lineStart = start
-	}
-	toks := ed.view.lineTokens(i, s)
-	ti := tokenIndexAt(toks, at)
-	if ti == len(toks) {
-		ti = len(toks) - 1
-	}
-	for ; at >= 0; at-- {
-		c := s[at]
-		if indexByte(opens, c) < 0 && indexByte(closes, c) < 0 {
-			continue
-		}
-		for ti > 0 && toks[ti-1].End > at {
-			ti--
-		}
-		if ti >= 0 && ti < len(toks) && toks[ti].End > at && !bracketToken(toks[ti].Kind) {
-			continue
-		}
-		if indexByte(closes, c) >= 0 {
-			*stack = append(*stack, c)
-			continue
-		}
-		oj := indexByte(opens, c)
-		if oj < 0 {
-			continue
-		}
-		if n := len(*stack); n > 0 {
-			if (*stack)[n-1] == closes[oj] {
-				*stack = (*stack)[:n-1]
-			}
-			continue
-		}
-		if lineStart < 0 {
-			lineStart = r.LineStart(i)
-		}
-		return lineStart + at, oj, true
-	}
-	return 0, 0, false
-}
-
-// tokenIndexAt returns the index of the first token with End > col,
-// or len(toks) if none.
-func tokenIndexAt(toks []Token, col int) int {
-	lo, hi := 0, len(toks)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if toks[mid].End <= col {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo
-}
-
-// chunksBack calls fn on consecutive leaf slices of [a, b) in reverse order
-// (each with its starting byte offset) until fn returns false.
-func chunksBack(r *rope.Text, a, b int, fn func(pos int, chunk string) bool) {
-	const window = 4096
-	type piece struct {
-		pos int
-		s   string
-	}
-	var buf [32]piece
-	for end := b; end > a; {
-		start := max(a, end-window)
-		pieces := buf[:0]
-		pos := start
-		r.Chunks(start, end, func(s string) bool {
-			pieces = append(pieces, piece{pos: pos, s: s})
-			pos += len(s)
+	r.EachLineBack(line, max(line-bracketScanLines, r.LineOf(off-bracketScanBytes)), func(i, a int, s string) bool {
+		// Brackets are rare: look at the tokens only for lines with some.
+		if !hasAnyByte(s, opens, closes) {
 			return true
-		})
-		for j := len(pieces) - 1; j >= 0; j-- {
-			if !fn(pieces[j].pos, pieces[j].s) {
-				return
-			}
 		}
-		end = start
-	}
+		toks := ed.view.lineTokens(i, s)
+		k := len(s) - 1
+		if off >= a && off < a+len(s) {
+			k = off - a
+		}
+		ti := len(toks) - 1
+		for ; k >= 0; k-- {
+			c := s[k]
+			j := indexByte(opens, c)
+			cj := indexByte(closes, c)
+			if j < 0 && cj < 0 {
+				continue
+			}
+			for ti > 0 && toks[ti-1].End > k {
+				ti--
+			}
+			if ti >= 0 && ti < len(toks) && !bracketToken(toks[ti].Kind) {
+				continue
+			}
+			if cj >= 0 {
+				stack = append(stack, c)
+				continue
+			}
+			if n := len(stack); n > 0 {
+				if stack[n-1] == closes[j] {
+					stack = stack[:n-1]
+				}
+				continue
+			}
+			at, which = a+k, j
+			return false
+		}
+		return true
+	})
+	return at, which, at >= 0
 }
 
 func hasAnyByte(s, a, b string) bool {

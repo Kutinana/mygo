@@ -134,7 +134,9 @@ panics, and `mygo vet` reports it.
 - **Pose:** `s.Pose(s.Transform{X, Y, XPercent, YPercent, Scale, Rotate, OriginX, OriginY})`,
   or a part of it (`s.X`, `s.Y`, `s.Translate`, `s.Scale`, `s.Rotate`,
   `s.Origin`, …), moves, scales and turns the element at paint time
-  without affecting layout (see [Motion](motion.md#poses)).
+  without affecting layout (see [Motion](motion.md#poses)); on a run of
+  a [`RichText`](text.md#rich-text) it poses that run's words alone,
+  in 3D too, the words beside them where they were.
 - **Cursor:** `s.Cursor` takes any `s.Cursor...` value (`s.CursorPointer`,
   `s.CursorText`, `s.CursorGrab`, `s.CursorGrabbing`, `s.CursorMove`,
   `s.CursorResizeEW`, `s.CursorResizeNS`, `s.CursorResizeColumn`,
@@ -213,11 +215,17 @@ ui.ScrollView().Mask(ui.Mask{Image: fadeOut})
   something that changes. Its pose and opacity move the bitmap; it renders
   again only as what is inside it changes, or as its pose scales it, at
   the size it shows at (in steps while an animation scales it), so that
-  it stays sharp.
+  it stays sharp. Its text keeps its subpixels (ClearType on Windows)
+  only over an opaque background painted inside it, its own
+  (`s.Background`) or a child's, not over what lies under it in the
+  window: give a cached element over an opaque background that
+  background too, or its text is smoothed in grayscale.
 - `Element.Blur(sigma)` blurs the element and its children by `sigma`
   DIPs, as CSS's `filter: blur()`, from a bitmap of them as `Cache` keeps:
   a blur a signal or a transition moves blurs that bitmap again, without
-  painting what is inside.
+  painting what is inside. On a run of a
+  [`RichText`](text.md#rich-text) it blurs that run's words alone,
+  under its pose, the words beside them crisp.
 
 ## Interactive states
 
@@ -325,7 +333,11 @@ Prefer them to `OnHover` with a signal and a style function, which run a
 binding per change and build a whole style each time.
 
 Built-in widgets set their own base style underneath yours, so
-`ui.Button("Save").Style(pill)` merges over the button's defaults. When
+`ui.Button("Save").Style(pill)` merges over the button's defaults. A width
+or height you set takes the place of the widget's own maximum along that
+axis, as a `ui.Dialog` panel's 560 DIPs, unless it is a size of the
+content (`Auto`, `MinContent`, `MaxContent`, `Fit`); a maximum you set
+still holds. When
 writing a reusable component of your own, set its defaults with
 `Element.BaseStyle` so callers can override them with `Element.Style`.
 
@@ -380,13 +392,15 @@ Create colors with package `style`:
 
 ### Theme tokens and adaptive pairs
 
-- **`s.Palette`** names the 20 colors of the active theme: `Background`,
+- **`s.Palette`** names the 22 colors of the active theme: `Background`,
   `Surface`, `SurfaceHover`, `SurfacePressed`, `Border`, `Text`,
   `TextMuted`, `Accent`, `AccentHover`, `AccentPressed`, `AccentText`,
   `Danger`, `Warning`, `Success`, `Selection`, `Focus`, `Scrollbar`,
-  `BorderStrong`, and `Inverse` with `InverseText`: the theme turned over,
+  `BorderStrong`, `Inverse` with `InverseText`: the theme turned over,
   dark in a light theme and light in a dark one, as tooltips and toasts
-  stand out from what they are over.
+  stand out from what they are over, and `MenuHighlight` with
+  `MenuHighlightText`: the item highlighted in a drawn menu, a select or a
+  combobox, the accent unless the theme sets them.
 - **`s.LightDark(light, dark)`** creates an adaptive color that resolves
   to `light` in light themes and `dark` in dark themes at paint time,
   without bindings (define pairs once as package variables; up to 224
@@ -445,13 +459,15 @@ c.SetTheme(&t)
   your own pair of themes (`c.SetThemes(nil, nil)` resets to defaults).
 - `ui.Theme` holds `Dark`, the 20 palette colors, `Radius`, `FontSize`,
   `Font`, `Spacing`, `FocusRingWidth`, `FocusRingOffset`,
-  `ScrollbarWidth`, `ScrollbarStyle` and `TooltipDelay` (default `0.6s`;
-  negative shows immediately).
+  `ScrollbarWidth`, `ScrollbarStyle`, `TooltipDelay` (default `0.6s`;
+  negative shows immediately) and `TooltipWarm` (how long after a tip the
+  next shows immediately; negative never).
 - `Theme.Space(n)` returns `n` units of the theme's `Spacing` (4 DIPs by
   default), and `Theme.Rem(n)` `n` times its `FontSize`, as CSS's `rem`,
   to size an app's own elements in step: a theme with a larger
-  `Spacing` spaces them out. The built-in widgets follow the window's
-  theme's `Spacing` too: their paddings, gaps and sizes, made for 4,
+  `Spacing` spaces them out. The built-in widgets follow the `Spacing`
+  of the theme they show in, the window's or a `Themed`'s, too: their
+  paddings, gaps and sizes, made for 4,
   scale with it (3 compact, 5 roomy), as do the base styles of your own
   components (`Element.BaseStyle`). What `Element.Style` sets stays as it
 is.
@@ -462,6 +478,12 @@ ui.Column().Style(s.Gap(t.Space(2)), s.Padding(t.Space(4)))
 ui.Icon(star).Style(s.Width(t.Rem(1.25)))
 ```
 
+- `Theme.Radius` (6 in the default themes) rounds the corners of the
+  built-in controls in the theme, the window's or a `Themed`'s: buttons,
+  fields, segmented controls and tabs, menus and popovers, list, tree and
+  table rows. Corners made rounder or squarer than a button's (a menu's 8,
+  a segment's 4) move with it, to no less than 0. A radius set with
+  `s.Radius` on an element stays as it is.
 - `ScrollbarStyle` styles the window's scroll bars (see
   [Scroll view](scroll.md#scroll-bars)).
 - Keyboard-focused controls automatically draw a focus ring in
@@ -500,11 +522,41 @@ ui.Effect(func() {
 A window not taking the keyboard draws the accent in
 `Theme.InactiveAccent` (see [Windows](windows.md#active-hidden-and-region)).
 
+### Component theme values
+
+A component library can keep a value on a theme with `ui.NewThemeKey[T]`.
+Create the key once and share its pointer. Two keys of the same type
+hold independent values.
+
+```go
+var rimWidth = ui.NewThemeKey[float32]()
+
+func preview() {
+	theme := rimWidth.With(ui.LightTheme(), 2)
+	ui.Themed(theme).Children(func() {
+		ui.Box().Style(s.Width(80), s.Height(32)).Draw(func(p *ui.Painter, r ui.Rect) {
+			width, ok := rimWidth.Lookup(p.Theme())
+			if !ok {
+				width = 1
+			}
+			p.Border(r, s.Palette.Border, width, 4)
+		})
+	})
+}
+```
+
+`With` returns a new theme and leaves its input unchanged. `WithAccent`,
+`WithPreferences` and the copy used when a window becomes inactive keep
+the values. `Lookup` returns the zero value and false for a missing key
+or nil theme. A stored zero value still returns true. Treat reference
+values such as slices and maps as immutable across copies.
+
 ### Themes for part of a view
 
 `ui.Themed(t)` shows what it holds in the theme `t` rather than the
 window's: a column whose `s.Palette` colors resolve in `t`, whose texts
-take `t`'s `Font`, `FontSize` and `Text`, and which paints `t`'s
+take `t`'s `Font`, `FontSize` and `Text`, whose widgets follow `t`'s
+`Spacing`, and which paints `t`'s
 `Background` unless styled otherwise (`s.Transparent` keeps what is
 behind it). `c.Theme()` returns `t` while its elements are made and
 `p.Theme()` while they paint, and the popovers, menus, tooltips, dialogs

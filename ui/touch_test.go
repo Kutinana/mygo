@@ -14,7 +14,7 @@ var tall = style.Of(style.Height(1000), style.NoShrink(true))
 // scrollOf returns how far el scrolled down and what shows past its ends.
 func scrollOf(tt *Tester, el Element) (y, over float32) {
 	x := tt.e.x(el.id)
-	return x.scrollY, x.overY
+	return x.scroll.scrollY, x.scroll.overY
 }
 
 func withOverscroll(t *testing.T, k overscroll) {
@@ -194,7 +194,7 @@ func TestTouchLocksAxis(t *testing.T) {
 	tt.FingerMove(Point{70, 52}) // across
 	tt.Advance(16 * time.Millisecond)
 	tt.FingerMove(Point{40, 90}) // then diagonally: it keeps going across
-	if ix, oy := tt.e.x(inner.id).scrollX, tt.e.x(outer.id).scrollY; ix != 30 || oy != 0 {
+	if ix, oy := tt.e.x(inner.id).scroll.scrollX, tt.e.x(outer.id).scroll.scrollY; ix != 30 || oy != 0 {
 		t.Errorf("across: inner %v, outer %v", ix, oy)
 	}
 	tt.FingerUp(Point{40, 90})
@@ -204,7 +204,7 @@ func TestTouchLocksAxis(t *testing.T) {
 	tt.FingerMove(Point{102, 120}) // down the list, from outside the inner one
 	tt.Advance(16 * time.Millisecond)
 	tt.FingerMove(Point{102, 100})
-	if oy := tt.e.x(outer.id).scrollY; oy != 20 {
+	if oy := tt.e.x(outer.id).scroll.scrollY; oy != 20 {
 		t.Errorf("down: outer %v", oy)
 	}
 	tt.FingerUp(Point{102, 100})
@@ -264,6 +264,139 @@ func TestTouchOverscrolls(t *testing.T) {
 	tt.FingerUp(Point{100, 110})
 }
 
+// A short inner view leaves the drag to its parent unless it can bounce.
+func TestAlwaysBounce(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		kind         overscroll
+		list, always bool
+	}{
+		{"default", overscrollBounce, false, false},
+		{"scroll view", overscrollBounce, false, true},
+		{"virtual list", overscrollStretch, true, true},
+		{"no overscroll", overscrollNone, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withOverscroll(t, tc.kind)
+			var child Element
+			parent := NewScrollState()
+			tt := NewTester(func() {
+				ScrollView().TrackScroll(parent).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					if tc.list {
+						child = List([]int{1}, func(i int) int { return i }, func(i int, _ ListRow) { Textf("item %d", i) }).Element
+					} else {
+						child = ScrollView().Children(func() { Box().Style(style.Height(50)) })
+					}
+					child.Style(style.Width(style.Fill), style.Height(160), style.NoShrink(true))
+					if tc.always {
+						child.AlwaysBounce()
+					}
+					Box().Style(tall)
+				})
+			}, 200, 200)
+			defer tt.Close()
+			tt.FingerDown(Point{100, 120})
+			tt.FingerMove(Point{100, 100})
+			tt.FingerMove(Point{100, 20})
+			over := func() float32 {
+				if o := tt.e.touch.(*fingers).overOf(child.id); o != nil {
+					return o.over[1]
+				}
+				return 0
+			}
+			want := tc.always && tc.kind != overscrollNone
+			if (over() > 0) != want || (parent.Y() > 0) == want {
+				t.Errorf("child overscroll %v, parent scrolled %v, want child to bounce %v", over(), parent.Y(), want)
+			}
+			tt.FingerUp(Point{100, 20})
+			tt.Advance(2 * time.Second)
+			if got := over(); got != 0 {
+				t.Errorf("after release, child still overscrolled by %v", got)
+			}
+			// Pulling past the top bounces in the opposite direction too,
+			// while a downward drag at rest still yields to an enclosing sheet.
+			if want {
+				if tt.SurfaceScrollsAt(Point{100, 80}, 20) {
+					t.Errorf("downward drag at top should yield to an enclosing sheet")
+				}
+				if !tt.SurfaceScrollsAt(Point{100, 80}, -20) {
+					t.Errorf("upward drag should claim vertical drag to bounce")
+				}
+				tt.FingerDown(Point{100, 40})
+				tt.FingerMove(Point{100, 60})
+				tt.FingerMove(Point{100, 140})
+				if got := over(); got >= 0 {
+					t.Errorf("pulled past top: child overscroll %v, want < 0", got)
+				}
+				tt.FingerUp(Point{100, 140})
+				tt.Advance(2 * time.Second)
+				if got := over(); got != 0 {
+					t.Errorf("after top release, child still overscrolled by %v", got)
+				}
+			}
+		})
+	}
+}
+
+type stubPlacer struct{}
+
+func (stubPlacer) ContentSize() (float32, float32) { return 50, 50 }
+func (stubPlacer) Place(w, h float32)              {}
+
+// AlwaysBounce applies to horizontal scroll containers and ignores non-scroll
+// Placer boxes without panicking.
+func TestAlwaysBounceHorizontalAndPlacer(t *testing.T) {
+	t.Run("horizontal", func(t *testing.T) {
+		withOverscroll(t, overscrollBounce)
+		var child Element
+		parent := NewScrollState()
+		tt := NewTester(func() {
+			Box().TrackScroll(parent).Style(style.Overflow(style.ScrollX), style.Direction(style.Horizontal), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				child = Box().Style(style.Overflow(style.ScrollX), style.Direction(style.Horizontal), style.Width(160), style.Height(style.Fill), style.NoShrink(true)).AlwaysBounce().Children(func() {
+					Box().Style(style.Width(50), style.Height(style.Fill), style.NoShrink(true))
+				})
+				Box().Style(style.Width(1000), style.Height(style.Fill), style.NoShrink(true))
+			})
+		}, 200, 200)
+		defer tt.Close()
+		overX := func() float32 {
+			if o := tt.e.touch.(*fingers).overOf(child.id); o != nil {
+				return o.over[0]
+			}
+			return 0
+		}
+		tt.FingerDown(Point{120, 100})
+		tt.FingerMove(Point{100, 100})
+		tt.FingerMove(Point{20, 100})
+		if overX() <= 0 || parent.X() != 0 {
+			t.Errorf("horizontal bounce: child overX %v, parent X %v", overX(), parent.X())
+		}
+		tt.FingerUp(Point{20, 100})
+		tt.Advance(2 * time.Second)
+		if got := overX(); got != 0 {
+			t.Errorf("after release, horizontal child still overscrolled by %v", got)
+		}
+	})
+	t.Run("placer", func(t *testing.T) {
+		withOverscroll(t, overscrollBounce)
+		parent := NewScrollState()
+		tt := NewTester(func() {
+			ScrollView().TrackScroll(parent).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				Box().Placer(stubPlacer{}).Style(style.Width(style.Fill), style.Height(160), style.NoShrink(true)).AlwaysBounce()
+				Box().Style(tall)
+			})
+		}, 200, 200)
+		defer tt.Close()
+		tt.FingerDown(Point{100, 120})
+		tt.FingerMove(Point{100, 100})
+		tt.FingerMove(Point{100, 20})
+		tt.FingerUp(Point{100, 20})
+		if parent.Y() <= 0 {
+			t.Errorf("non-scroll Placer with AlwaysBounce should leave drag to parent, parent Y=%v", parent.Y())
+		}
+	})
+}
+
 // A virtual list pans, flings and overscrolls as a scroll view does.
 func TestTouchPansList(t *testing.T) {
 	withOverscroll(t, overscrollBounce)
@@ -277,19 +410,19 @@ func TestTouchPansList(t *testing.T) {
 			Textf("item %d", i)
 		}).Element.Style(style.Width(style.Fill), style.Height(style.Fill))
 	}, 200, 200)
-	off := func() float64 { o, _, _ := tt.e.x(l.id).virt.bar(); return o }
+	off := func() float64 { o, _, _ := tt.e.x(l.id).scroll.virt.bar(); return o }
 	// Past the top.
 	tt.FingerDown(Point{100, 10})
 	tt.FingerMove(Point{100, 20})
 	tt.FingerMove(Point{100, 190})
-	if o, over := off(), tt.e.x(l.id).overY; o != 0 || over >= 0 {
+	if o, over := off(), tt.e.x(l.id).scroll.overY; o != 0 || over >= 0 {
 		t.Errorf("pulled past the top: at %v, over %v", o, over)
 	}
 	tt.FingerUp(Point{100, 190})
 	for range 200 {
 		tt.Advance(16 * time.Millisecond)
 	}
-	if over := tt.e.x(l.id).overY; over != 0 {
+	if over := tt.e.x(l.id).scroll.overY; over != 0 {
 		t.Errorf("after the spring: over %v", over)
 	}
 	// Down, and on.
@@ -307,6 +440,25 @@ func TestTouchPansList(t *testing.T) {
 	if o := off(); o <= 40 || tt.FingersMoving() {
 		t.Errorf("after the fling: at %v, moving %v", o, tt.FingersMoving())
 	}
+}
+
+// A finger held still inside a disabled ancestor long-presses
+// nothing: not inside it, and not through it to one around it.
+func TestTouchLongPressDisabledAncestor(t *testing.T) {
+	long := 0
+	tt := NewTester(func() {
+		Box().Style(style.Width(style.Fill), style.Height(style.Fill)).OnLongPress(func() { long++ }).Children(func() {
+			Box().Style(style.Width(200), style.Height(200)).Disabled(true).Children(func() {
+				Box().Style(style.Width(100), style.Height(100)).OnLongPress(func() { long++ })
+			})
+		})
+	}, 300, 300)
+	tt.FingerDown(Point{50, 50})
+	tt.Advance(time.Second)
+	if long != 0 {
+		t.Errorf("long presses inside a disabled ancestor: %d", long)
+	}
+	tt.FingerUp(Point{50, 50})
 }
 
 // A finger held still long-presses, which clicks nothing; moved first, it
@@ -373,7 +525,7 @@ func TestTouchDragAcrossInScroll(t *testing.T) {
 	}
 	tt.FingerUp(Point{101, 20})
 	tt.Advance(5 * time.Second)
-	tt.e.x(sv.id).scrollY = 0
+	tt.e.x(sv.id).scrollOf().scrollY = 0
 	tt.e.mark(sv.id, dirtyPaint)
 	tt.Frame()
 	// Across: the row.
@@ -472,6 +624,63 @@ func TestTouchLeavesNoHover(t *testing.T) {
 	tt.FingerUp(Point{50, 50})
 	if tt.e.n(b.id).state&stateHover != 0 {
 		t.Errorf("hovered after the finger lifted")
+	}
+}
+
+// A finger that scrolls hovers nothing: not what it went down on, nor the
+// rows that come there. It may have pressed nothing, quicker than the
+// press delay or on what takes no press.
+func TestScrollingFingerHoversNothing(t *testing.T) {
+	for _, held := range []time.Duration{0, time.Second} {
+		hovered := map[int]bool{}
+		tt := NewTester(func() {
+			ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				for i := range 40 {
+					Box().Style(style.Height(60), style.NoShrink(true)).OnHover(func(on bool) {
+						if on {
+							hovered[i] = true
+						} else {
+							delete(hovered, i)
+						}
+					})
+				}
+			})
+		}, 300, 600)
+		tt.FingerDown(Point{150, 330})
+		tt.Advance(held)
+		if !hovered[5] {
+			t.Fatalf("held for %v: hovers %v, not the row under the finger", held, hovered)
+		}
+		for y := float32(300); y >= 40; y -= 10 {
+			tt.FingerMove(Point{150, y})
+			tt.Frame()
+			if len(hovered) > 0 {
+				t.Fatalf("held for %v, then scrolled by %v: hovers %v", held, 330-y, hovered)
+			}
+		}
+		tt.FingerUp(Point{150, 40})
+	}
+}
+
+// Nor does a finger that goes back from the edge, where the app does so
+// itself, without a Router moving the page.
+func TestEdgeSwipeHoversNothing(t *testing.T) {
+	withOverscroll(t, overscrollBounce)
+	hovered := false
+	tt := NewTester(func() {
+		Shortcut(0, KeyBack, func() {})
+		ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			Box().Style(style.Height(1000), style.NoShrink(true)).OnHover(func(on bool) { hovered = on })
+		})
+	}, 300, 600)
+	tt.FingerDown(Point{5, 300})
+	if !hovered {
+		t.Fatal("a finger down hovers nothing")
+	}
+	tt.FingerMove(Point{60, 300})
+	tt.Frame()
+	if hovered {
+		t.Error("swiping back, the page is hovered")
 	}
 }
 
@@ -617,19 +826,34 @@ func TestPullToRefreshOverContent(t *testing.T) {
 	tt.FingerMove(Point{100, 190})
 	tt.Frame()
 	o := tt.e.touch.(*fingers).overOf(sv.id)
-	if o == nil || -o.over[1] < refreshPull {
+	if o == nil || -o.over[1] < swipeRefreshPull {
 		t.Fatalf("pulled, it shows %+v", o)
 	}
 	img := tt.Image()
 	if !red(img.RGBAAt(100, 105)) || !red(img.RGBAAt(5, 105)) {
 		t.Error("the content moved as the finger pulled")
 	}
-	cy := int(min(-o.over[1], refreshPull*1.5) - 20)
+	cy := int(swipeTop(-o.over[1]) + swipeDisc/2)
 	if img.RGBAAt(100, cy) == img.RGBAAt(5, cy) {
 		t.Errorf("no indicator at %v", cy)
 	}
 	tt.FingerUp(Point{100, 190})
 	if !refreshing.Peek() {
 		t.Error("the pull did not refresh")
+	}
+}
+
+func BenchmarkNearestPressable(b *testing.B) {
+	tt := NewTester(func() {
+		Box().Style(style.Width(200), style.Height(200)).Children(func() {
+			Box().Style(style.Position(style.Absolute), style.Left(10), style.Top(10), style.Width(30), style.Height(30)).OnClick(func() {})
+		})
+	}, 200, 200)
+	tt.FingerDown(Point{150, 150})
+	tt.FingerUp(Point{150, 150})
+	f := tt.e.touch.(*fingers)
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = f.nearestPressable(150, 150)
 	}
 }

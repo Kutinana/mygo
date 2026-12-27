@@ -54,6 +54,71 @@ func (e *engine) resolveWidthBound(id nodeID, l style.Length, cb float32) (float
 	return 0, false
 }
 
+// boundBase returns what the minimum or maximum l resolves against: cb,
+// or vis, the size of the scrollport, where l is a percentage on an axis
+// that scrolls. There a size in percent has no length, since what scrolls
+// has no size, but a bound in percent is of what shows, as CSS's
+// percentages of a scroll container's content box: an element of
+// MinWidth(Fill) in a column that scrolls sideways is at least as wide as
+// the column shows, and wider as its content needs, and one of
+// MaxHeight(Fill) in a column that scrolls down is at most as high as
+// the column shows.
+func boundBase(l style.Length, cb, vis float32, scrolls bool) float32 {
+	if scrolls {
+		if _, ok := l.Percent(); ok {
+			return vis
+		}
+	}
+	return cb
+}
+
+// scrollClamp bounds v by the minimum mn and the maximum mx where they are
+// percentages on an axis that scrolls: of vis, the size of the
+// scrollport. The minimum wins over the maximum, as clampSize's.
+func scrollClamp(v float32, mn, mx style.Length, vis float32) float32 {
+	if _, ok := mx.Percent(); ok {
+		if m, ok := mx.Resolve(vis); ok {
+			v = min(v, m)
+		}
+	}
+	if _, ok := mn.Percent(); ok {
+		if m, ok := mn.Resolve(vis); ok {
+			v = max(v, m)
+		}
+	}
+	return v
+}
+
+// hasScrollBound reports whether an in-flow child of id has a minimum or
+// a maximum in percent across its width (w) or its height, which
+// scrollClamp resolves.
+func (e *engine) hasScrollBound(id nodeID, w bool) bool {
+	flag := lmHasMinMaxH
+	if w {
+		flag = lmHasMinMaxW
+	}
+	for c := e.firstKid(id); c != 0; c = e.nextKid(c, id) {
+		cn := &e.nodes[c]
+		if e.styles.meta[cn.rstyle&styleSlotMask].flags&(flag|lmOutOfFlow) != flag {
+			continue
+		}
+		cs := &e.styles.list[cn.rstyle&styleSlotMask]
+		mn, mx := cs.MinHeight, cs.MaxHeight
+		if w {
+			mn, mx = cs.MinWidth, cs.MaxWidth
+		}
+		if hasPercent(mn) || hasPercent(mx) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPercent(l style.Length) bool {
+	_, ok := l.Percent()
+	return ok
+}
+
 // clampWFor bounds w by s.MinWidth and s.MaxWidth, resolving intrinsic keywords.
 func (e *engine) clampWFor(id nodeID, s *cstyle, w, cb float32) float32 {
 	if !s.MinWidth.IsIntrinsic() && !s.MaxWidth.IsIntrinsic() {
@@ -214,7 +279,7 @@ func (e *engine) measureWidths(id nodeID) (most, least float32) {
 		return most + pad, least + pad
 	case n.flags&flagVirtual != 0:
 		// It scrolls: its rows take no room of their own.
-		w, _ := e.ext[id].virt.contentSize()
+		w, _ := e.ext[id].scroll.virt.contentSize()
 		return w + pad, pad
 	}
 	if n.first == 0 && m.flags&lmGrid == 0 && e.ext[id] == nil {
@@ -564,7 +629,7 @@ func (e *engine) contentHeight(id nodeID, s *cstyle, cw float32) float32 {
 	case n.flags&flagVirtual != 0:
 		// As high as its rows, known or estimated: it does not measure
 		// them.
-		_, h := e.ext[id].virt.contentSize()
+		_, h := e.ext[id].scroll.virt.contentSize()
 		return h
 	}
 	if m := e.measurer(id); m != nil {
@@ -655,10 +720,16 @@ type flexLine struct {
 //go:noinline
 func (e *engine) clearDirtyChain(id, c nodeID) {
 	n := e.n(id)
+	if n.dirtyKid == dirtyKidSome {
+		e.dropDirtyKids(id)
+	}
 	n.dirty &^= dirtyLayout << 16
 	n.dirtyKid = 0
 	for p := e.n(c).parent; p != 0 && p != id; p = e.n(p).parent {
 		pn := e.n(p)
+		if pn.dirtyKid == dirtyKidSome {
+			e.dropDirtyKids(p)
+		}
 		pn.dirty &^= dirtyLayout | dirtyLayout<<16
 		pn.dirtyKid = 0
 	}
@@ -675,6 +746,9 @@ func (e *engine) restoreDirtyChain(id, c nodeID) {
 		if pn.dirtyKid == 0 {
 			pn.dirtyKid = prev
 		} else if pn.dirtyKid != prev {
+			if pn.dirtyKid == dirtyKidSome {
+				e.dropDirtyKids(p)
+			}
 			pn.dirtyKid = dirtyKidMany
 		}
 		if p == id {
@@ -717,7 +791,7 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 	if n.kind != kindBox || n.flags&flagVirtual != 0 || n.dirtyKid == 0 || n.dirtyKid == dirtyKidMany {
 		return false
 	}
-	if x := e.ext[id]; x != nil && (x.widget != nil || x.snap != nil) {
+	if x := e.ext[id]; x != nil && (x.widget != nil || x.scroll.snap != nil) {
 		return false
 	}
 	s := e.style(id)
@@ -728,10 +802,19 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 	if needSameHeight && row {
 		return false
 	}
+	if n.dirtyKid == dirtyKidSome {
+		return e.tryArrangeMultiDirty(id, w, h, needSameHeight, depth)
+	}
 	c := n.dirtyKid
 	for c != 0 && e.n(c).kind == kindGroup {
 		gn := e.n(c)
 		if gn.dirty&dirtyLayout != 0 || gn.flags&(flagHidden|flagExiting) != 0 || gn.dirtyKid == 0 || gn.dirtyKid == dirtyKidMany {
+			return false
+		}
+		if gn.dirtyKid == dirtyKidSome {
+			if gn.parent == id {
+				return e.tryArrangeGroupMultiDirty(id, c, w, h, needSameHeight, depth)
+			}
 			return false
 		}
 		c = gn.dirtyKid
@@ -740,8 +823,12 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 		return false
 	}
 	cn := e.n(c)
-	deferredChild := cn.deferred && cn.hpass == hpassStale
-	if !cn.laid || (cn.dirty&dirtyLayout != 0 && !deferredChild) || cn.dirty&(dirtyLayout<<16) == 0 || cn.flags&(flagHidden|flagExiting|flagMoving|flagEntering|flagCollapsing) != 0 {
+	// c's own layout bit says what is in it changed, as a text's words or
+	// a box's children: what places c among its siblings did not, as a
+	// change of its style has its parent lay out all its children (reslot).
+	// In a row, such a child takes the width its content needs unless
+	// its width is fixed, which it seldom is: the row lays out whole.
+	if !cn.laid || !layoutDirty(cn) || row && cn.dirty&dirtyLayout != 0 || cn.flags&(flagHidden|flagExiting|flagMoving|flagEntering|flagCollapsing) != 0 {
 		return false
 	}
 	cs := e.style(c)
@@ -750,24 +837,8 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 	}
 	arrangedChild := false
 	chainCleared := false
-	childClip, childClipped := e.layClip, e.layClipped
-	if n.flags&(flagPosed|flagMoving) != 0 {
-		childClipped = false
-	} else if sx, sy := s.scrolls(); sx || sy {
-		vc := s.clipTo(Rect{0, 0, w, h})
-		if childClipped {
-			vc = childClip.Intersect(vc)
-		}
-		if x := e.ext[id]; x != nil {
-			vc.X += x.scrollX
-			vc.Y += x.scrollY
-		}
-		childClip, childClipped = vc, true
-	} else if s.clips() && childClipped {
-		childClip = childClip.Intersect(s.clipTo(Rect{0, 0, w, h}))
-	}
 	if cs.outOfFlow() {
-		if deferredChild || cs.Attach != 0 {
+		if cs.Attach != 0 {
 			return false
 		}
 		bt, br, bb, bl := s.borders()
@@ -838,31 +909,20 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 			chainCleared = true
 			outer := e.arranging
 			e.arranging = id
-			const deferMargin = 128
-			offClip := childClipped &&
-				(cn.x+cn.w <= childClip.X-deferMargin || cn.x >= childClip.X+childClip.W+deferMargin ||
-					cn.y+cn.h <= childClip.Y-deferMargin || cn.y >= childClip.Y+childClip.H+deferMargin) &&
-				e.canDefer(c)
-			if !offClip {
-				prevClip, prevClipped := e.layClip, e.layClipped
-				if childClipped {
-					e.layClip, e.layClipped = Rect{childClip.X - cn.x, childClip.Y - cn.y, childClip.W, childClip.H}, true
-				} else {
-					e.layClipped = false
-				}
-				arrangedChild = e.tryFastArrange(c, cn.w, cn.h, true, depth+1)
-				e.layClip, e.layClipped = prevClip, prevClipped
-			}
-			if arrangedChild {
+			if e.tryFastArrange(c, cn.w, cn.h, true, depth+1) {
 				e.arranging = outer
+				arrangedChild = true
 			} else {
 				cn = e.n(c)
-				sameH := !mainFixed && cn.hpass == hpassStale && cn.hw == cn.w
-				if sameH {
+				var sameH bool
+				if !mainFixed && cn.hpass != 0 && cn.hpass != e.pass && cn.hw == cn.w {
 					oldH := cn.hh
-					if newH := e.naturalHeight(c, cs, cn.w, ch); newH != oldH {
-						sameH = false
-					}
+					sameH = e.naturalHeight(c, cs, cn.w, ch) == oldH
+				} else if cm := e.meta(c); ch >= inf && cm.flags&(lmFixedH|lmPctH|lmHasMinMaxH|lmHasBasis|lmHasAspect|lmHasGrow|lmYieldGrow) == 0 {
+					// Down a column that scrolls, nothing grows or shrinks:
+					// c is as high as its content, as it was when laid out
+					// (streamColumn), whose height marking it forgot.
+					sameH = max(e.naturalHeight(c, cs, cn.w, ch), cm.padT+cm.padB) == cn.h
 				}
 				e.arranging = outer
 				if !sameH {
@@ -884,29 +944,37 @@ func (e *engine) tryFastArrange(id nodeID, w, h float32, needSameHeight bool, de
 			delete(e.altHeight, id)
 		}
 	}
-	if needSameHeight && n.hw == w {
-		if n.hpass == hpassStale {
-			n.hpass = e.pass
+	if !needSameHeight || n.hw != w {
+		if n.hpass != e.pass {
+			n.hpass = 0
 		}
-	} else if n.hpass != e.pass {
-		n.hpass = 0
 	}
-	if !arrangedChild && (childClipped || !deferredChild) {
-		cn = e.n(c)
+	if cn = e.n(c); !arrangedChild && !cn.deferred {
+		// A box out of the view of the scroll view around it stays
+		// deferred, and one out of the view of id, which scrolls, is
+		// deferred as id's layout would (arrangeClipped): what is in it
+		// lays out as it shows (realize).
 		outer := e.arranging
-		prevClip, prevClipped := e.layClip, e.layClipped
+		wasClip, wasClipped := e.layClip, e.layClipped
 		prevWI, prevHI := e.layWIndep, e.layHIndep
 		e.arranging = id
 		e.layWIndep, e.layHIndep = cn.tight, cn.tight
-		if childClipped {
-			e.layClip, e.layClipped = childClip, true
+		if sx, sy := s.scrolls(); (sx || sy) && n.flags&(flagPosed|flagMoving) == 0 {
+			// Its own view, as laid out (arrange), not cut by those
+			// around it: what shows of c arranges, and maybe more.
+			vc := s.clipTo(Rect{0, 0, w, h})
+			if x := e.ext[id]; x != nil {
+				vc.X += x.scroll.scrollX
+				vc.Y += x.scroll.scrollY
+			}
+			e.layClip, e.layClipped = vc, true
 			e.arrangeClipped(c, cn.x, cn.y, cn.w, cn.h)
 		} else {
 			e.layClipped = false
 			e.arrange(c, cn.w, cn.h)
 		}
 		e.layWIndep, e.layHIndep = prevWI, prevHI
-		e.layClip, e.layClipped = prevClip, prevClipped
+		e.layClip, e.layClipped = wasClip, wasClipped
 		e.arranging = outer
 	}
 	if e.n(c).flags&flagOverflows != 0 {
@@ -975,7 +1043,7 @@ func (e *engine) flex(id nodeID, s *cstyle, cw, ch float32, commit, sx, sy bool,
 	} else {
 		c = e.firstKid(id)
 	}
-	for ; c != 0; {
+	for c != 0 {
 		nextC := nodeID(0)
 		if commit {
 			nextC = e.nextKidCommit(c, id)
@@ -1053,6 +1121,9 @@ func (e *engine) flex(id nodeID, s *cstyle, cw, ch float32, commit, sx, sy bool,
 			default:
 				k.cross = e.fitWidthIn(c, cw-marginCr, cw, ch)
 			}
+			if sx {
+				k.cross = scrollClamp(k.cross, cs.MinWidth, cs.MaxWidth, visW)
+			}
 			k.flags |= kidCrossKnown
 		}
 		// The flex base size.
@@ -1086,10 +1157,10 @@ func (e *engine) flex(id nodeID, s *cstyle, cw, ch float32, commit, sx, sy bool,
 		// the element asked for itself still wins over the maximum.
 		k.minMain, k.maxMain = 0, inf
 		if row {
-			if v, ok := e.resolveWidthBound(c, cs.MaxWidth, cw); ok {
+			if v, ok := e.resolveWidthBound(c, cs.MaxWidth, boundBase(cs.MaxWidth, cw, visW, sx)); ok {
 				k.maxMain = v
 			}
-			if v, ok := e.resolveWidthBound(c, cs.MinWidth, cw); ok {
+			if v, ok := e.resolveWidthBound(c, cs.MinWidth, boundBase(cs.MinWidth, cw, visW, sx)); ok {
 				k.minMain = v
 			} else if !e.clipsContent(c, cs, true) {
 				k.minMain = min(e.intrinsic(c, false), k.maxMain)
@@ -1098,10 +1169,10 @@ func (e *engine) flex(id nodeID, s *cstyle, cw, ch float32, commit, sx, sy bool,
 				}
 			}
 		} else {
-			if v, ok := e.resolveHeightBound(c, cs, cs.MaxHeight, k.cross, ch); ok {
+			if v, ok := e.resolveHeightBound(c, cs, cs.MaxHeight, k.cross, boundBase(cs.MaxHeight, ch, visH, sy)); ok {
 				k.maxMain = v
 			}
-			if v, ok := e.resolveHeightBound(c, cs, cs.MinHeight, k.cross, ch); ok {
+			if v, ok := e.resolveHeightBound(c, cs, cs.MinHeight, k.cross, boundBase(cs.MinHeight, ch, visH, sy)); ok {
 				k.minMain = v
 			} else if !e.clipsContent(c, cs, false) && grow == 0 {
 				var mh float32
@@ -1253,6 +1324,10 @@ func (e *engine) flex(id nodeID, s *cstyle, cw, ch float32, commit, sx, sy bool,
 				cross := e.heightAt(k.id, size, ch)
 				k = &e.kidsBuf[i] // measuring may have moved the stack
 				k.cross = cross
+			}
+			if row && sy {
+				ks := e.style(k.id)
+				k.cross = scrollClamp(k.cross, ks.MinHeight, ks.MaxHeight, visH)
 			}
 			lineCross = max(lineCross, k.cross+k.xs+k.xe)
 		}
@@ -1621,7 +1696,7 @@ func (e *engine) canDefer(id nodeID) bool {
 	if n.kind != kindBox || n.first == 0 || n.flags&(flagVirtual|flagMoving|flagEntering|flagExiting|flagPosed|flagCollapsing) != 0 {
 		return false
 	}
-	if x := e.ext[id]; x != nil && (x.widget != nil || x.snap != nil) {
+	if x := e.ext[id]; x != nil && (x.widget != nil || x.scroll.snap != nil) {
 		return false
 	}
 	cm := &e.styles.meta[n.rstyle&styleSlotMask]
@@ -1708,7 +1783,7 @@ func (e *engine) isTightBoundary(id nodeID) bool {
 		n.flags&(flagVirtual|flagHidden|flagExiting|flagMoving|flagEntering|flagCollapsing) != 0 {
 		return false
 	}
-	if x := e.ext[id]; x != nil && (x.widget != nil || x.snap != nil) {
+	if x := e.ext[id]; x != nil && (x.widget != nil || x.scroll.snap != nil) {
 		return false
 	}
 	s := e.style(id)
@@ -1739,10 +1814,17 @@ func (e *engine) isTightBoundary(id nodeID) bool {
 // running flex on their ancestors.
 func (e *engine) layoutTight() {
 	n := len(e.tightDirty)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id := e.tightDirty[i]
 		bn := e.n(id)
 		if bn.flags&(flagRemoved|flagHidden|flagExiting) != 0 || !bn.laid || bn.deferred || bn.dirty&(dirtyLayout|dirtyLayout<<16) == 0 {
+			continue
+		}
+		if e.underHidden(id) {
+			// Inside a hidden element, as a page a router keeps: it keeps
+			// its marks and lays out as that shows again, which finds it by
+			// the marks of what holds it.
+			e.markToHidden(id)
 			continue
 		}
 		e.layWIndep, e.layHIndep = true, true
@@ -1754,6 +1836,40 @@ func (e *engine) layoutTight() {
 		}
 	}
 	e.tightDirty = append(e.tightDirty[:0], e.tightDirty[n:]...)
+}
+
+// underHidden reports whether an ancestor of id is hidden, but by its
+// toolbar, which measures what it hides.
+func (e *engine) underHidden(id nodeID) bool {
+	for p := e.n(id).parent; p != 0; p = e.n(p).parent {
+		if e.n(p).flags&flagHidden != 0 && !e.overHidden(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// markToHidden marks what holds id, up to the hidden element, as holding a
+// node to lay out: mark stopped at id, a boundary (tightDirty).
+func (e *engine) markToHidden(id nodeID) {
+	for child, p := id, e.n(id).parent; p != 0; child, p = p, e.n(p).parent {
+		n := e.n(p)
+		if n.dirty&(dirtyLayout<<16) == 0 {
+			if n.dirtyKid == dirtyKidSome {
+				e.dropDirtyKids(p)
+			}
+			n.dirtyKid = child
+		} else if n.dirtyKid != child {
+			if n.dirtyKid == dirtyKidSome {
+				e.dropDirtyKids(p)
+			}
+			n.dirtyKid = dirtyKidMany
+		}
+		n.dirty |= dirtyLayout << 16
+		if n.flags&flagHidden != 0 && !e.overHidden(p) {
+			return
+		}
+	}
 }
 
 // tryArrangeSingleText arranges a plain box holding a single non-wrapping text
@@ -1769,7 +1885,7 @@ func (e *engine) tryArrangeSingleText(id nodeID, w, h float32) bool {
 		cn.flags&(flagHidden|flagExiting|flagMoving|flagEntering|flagCollapsing|flagPosed) != 0 {
 		return false
 	}
-	if x := e.ext[id]; x != nil && (x.widget != nil || x.snap != nil) {
+	if x := e.ext[id]; x != nil && (x.widget != nil || x.scroll.snap != nil) {
 		return false
 	}
 	s := e.style(id)
@@ -1947,8 +2063,14 @@ func (e *engine) layoutStack(id nodeID, s *cstyle, cw, ch float32, commit, sx, s
 				w = e.fitWidthIn(c, cw-ml-mr, cw, ch)
 			}
 		}
+		if sx {
+			w = scrollClamp(w, cs.MinWidth, cs.MaxWidth, visW)
+		}
 		if !hasH {
 			h = e.heightAt(c, w, ch)
+		}
+		if sy {
+			h = scrollClamp(h, cs.MinHeight, cs.MaxHeight, visH)
 		}
 		usedW = max(usedW, w+ml+mr)
 		usedH = max(usedH, h+mt+mb)
@@ -2044,4 +2166,106 @@ func stackOffset(a style.Alignment, free float32, rtl bool) float32 {
 		return 0
 	}
 	return 0
+}
+
+// tryArrangeMultiDirty arranges a small batch (<= maxDirtyKids) of
+// independent dirty children of id in O(K) using e.dirtyLists, avoiding
+// scanning all N siblings. Works for any non-wrapping flex container and
+// any child kind whose box in id cannot change (Text, fixed/unchanged-height
+// Box, or single-dirty Group). Any change of outer size or new invalidation
+// falls back to normal flex.
+func (e *engine) tryArrangeMultiDirty(id nodeID, w, h float32, same bool, depth int) bool {
+	var kids [maxDirtyKids]nodeID
+	count := 0
+	for i := range e.dirtyLists {
+		if e.dirtyLists[i].parent == id {
+			dl := e.dirtyLists[i]
+			count = int(dl.n)
+			kids = dl.kids
+			last := len(e.dirtyLists) - 1
+			e.dirtyLists[i] = e.dirtyLists[last]
+			e.dirtyLists = e.dirtyLists[:last]
+			break
+		}
+	}
+	if count < 2 {
+		return false
+	}
+	for _, c := range kids[:count] {
+		cn := e.n(c)
+		if cn.parent != id || !layoutDirty(cn) {
+			continue
+		}
+		n := e.n(id)
+		n.dirty |= dirtyLayout << 16
+		n.dirtyKid = c
+		if !e.tryFastArrange(id, w, h, same, depth) || layoutDirty(e.n(id)) {
+			n = e.n(id)
+			if n.dirtyKid == dirtyKidSome {
+				e.dropDirtyKids(id)
+			}
+			n.dirty |= dirtyLayout << 16
+			n.dirtyKid = dirtyKidMany
+			return false
+		}
+	}
+	n := e.n(id)
+	n.dirty &^= dirtyLayout << 16
+	n.dirtyKid = 0
+	return true
+}
+
+// tryArrangeGroupMultiDirty arranges a small batch of dirty children inside
+// a direct kindGroup child g of id (such as a For/ForStore group) in O(K).
+func (e *engine) tryArrangeGroupMultiDirty(id, g nodeID, w, h float32, same bool, depth int) bool {
+	var kids [maxDirtyKids]nodeID
+	count := 0
+	for i := range e.dirtyLists {
+		if e.dirtyLists[i].parent == g {
+			dl := e.dirtyLists[i]
+			count = int(dl.n)
+			kids = dl.kids
+			last := len(e.dirtyLists) - 1
+			e.dirtyLists[i] = e.dirtyLists[last]
+			e.dirtyLists = e.dirtyLists[:last]
+			break
+		}
+	}
+	if count < 2 {
+		return false
+	}
+	for _, c := range kids[:count] {
+		cn := e.n(c)
+		if cn.parent != g || !layoutDirty(cn) {
+			continue
+		}
+		gn := e.n(g)
+		gn.dirty |= dirtyLayout << 16
+		gn.dirtyKid = c
+		n := e.n(id)
+		n.dirty |= dirtyLayout << 16
+		n.dirtyKid = g
+		if !e.tryFastArrange(id, w, h, same, depth) || layoutDirty(e.n(id)) {
+			gn = e.n(g)
+			if gn.dirtyKid == dirtyKidSome {
+				e.dropDirtyKids(g)
+			}
+			gn.dirty |= dirtyLayout << 16
+			gn.dirtyKid = dirtyKidMany
+			n = e.n(id)
+			if n.dirtyKid == dirtyKidSome {
+				e.dropDirtyKids(id)
+			}
+			n.dirty |= dirtyLayout << 16
+			n.dirtyKid = dirtyKidMany
+			return false
+		}
+	}
+	gn := e.n(g)
+	gn.dirty &^= dirtyLayout << 16
+	gn.dirtyKid = 0
+	n := e.n(id)
+	n.dirty &^= dirtyLayout << 16
+	n.dirtyKid = 0
+	return true
 }

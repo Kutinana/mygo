@@ -32,7 +32,7 @@ func TestControlBases(t *testing.T) {
 		t.Helper()
 		n, ok := accessNodeOf(tt, label)
 		if !ok {
-			t.Fatalf("no %q in %+v", label, tt.Access().Nodes)
+			t.Fatalf("no %q in %+v", label, tt.accessTree().Nodes)
 		}
 		return n
 	}
@@ -209,6 +209,18 @@ func TestMenuBase(t *testing.T) {
 	tt.Key(0, KeyEscape)
 	if open.Peek() {
 		t.Error("Escape left the menu open")
+	}
+}
+
+// TestMenuBaseWithoutElement: Element.MenuBase on an element that is not
+// in a window does nothing, as the element's own methods do.
+func TestMenuBaseWithoutElement(t *testing.T) {
+	m := Element{}.MenuBase(NewSignal(false))
+	m.Popup(func(Element) { t.Fatal("a detached menu made its panel") })
+	m.Group(func(Element) { t.Fatal("a detached menu made its group") })
+	m.Close()
+	if m.Item().Valid() || m.CheckItem(NewSignal(false)).Valid() || m.Separator().Valid() || m.Submenu().Trigger.Valid() {
+		t.Error("a detached menu made elements")
 	}
 }
 
@@ -398,7 +410,7 @@ func TestChoiceAndDisclosureBases(t *testing.T) {
 		t.Error("Space did not open the second section")
 	}
 	var items []platform.AccessNode
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Role == platform.RoleTreeItem {
 			items = append(items, n)
 		}
@@ -717,7 +729,7 @@ func TestTooltipBaseEmpty(t *testing.T) {
 	tt.Hover("Bare")
 	tt.Advance(time.Second)
 	tt.UseScreenReader()
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Role == platform.RoleTooltip {
 			t.Errorf("a tip without text or content shows: %+v", n)
 		}

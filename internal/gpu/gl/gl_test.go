@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package gl
 
@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/internal/gpu/gputest"
 	"github.com/egoist/mygo/internal/raster"
+	"github.com/egoist/mygo/internal/scene"
 )
 
 // apis are the APIs the renderer draws with: OpenGL 3.3 and OpenGL ES 3.0.
@@ -168,21 +169,42 @@ func TestDrawsVideoAsTheCPURenderer(t *testing.T) {
 			defer r.Release()
 			// Twice: the second frame updates the planes in place.
 			for i := range 2 {
-				for _, op := range s.Ops {
-					op.Image.Changed()
+				for j := range s.Ops {
+					s.ImageOf(&s.Ops[j]).Changed()
 				}
 				if err := r.Render(s); err != nil {
 					t.Fatal(err)
 				}
 				gputest.Compare(t, "gl-video", read(), s.Width*4, s)
 				if i == 0 {
-					for _, op := range s.Ops {
-						if t := r.images[op.Image.ID()]; t == nil || t.chroma == 0 {
+					for j := range s.Ops {
+						if t := r.images[s.ImageOf(&s.Ops[j]).ID()]; t == nil || t.chroma == 0 {
 							panic("a frame of video drew from RGBA, not its planes")
 						}
 					}
 				}
 			}
+		})
+	}
+}
+
+// An image larger than textures can be shows scaled down to fit (#3343).
+func TestImageLargerThanTextures(t *testing.T) {
+	for _, api := range apis {
+		t.Run(api.name, func(t *testing.T) {
+			read := offscreen(t, api.es, 8, 8)
+			r, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Release()
+			r.maxSize = 16
+			gputest.LargeImage(t, 64, func(s *scene.Scene) []byte {
+				if err := r.Render(s); err != nil {
+					t.Fatal(err)
+				}
+				return read()
+			})
 		})
 	}
 }

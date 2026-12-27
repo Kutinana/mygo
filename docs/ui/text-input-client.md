@@ -67,12 +67,27 @@ recognized by the engine:
   commands (`"copy"`, `"cut"`, `"paste"`, `"selectAll"`, `"delete"`,
   etc.) while focused; returns whether the command is enabled, and runs
   it when `run` is true.
+- `PrimarySelectionText() string`: the text Linux's PRIMARY selection
+  offers, which a middle click pastes in other apps and in MyGo's
+  editable inputs (including `TextInputClient`, which receives the
+  pasted text through `IndexForPoint` and `ReplaceText`, where its
+  `PointerCursor`, if it has one, shows the text cursor), unless the
+  desktop turned middle-click paste off. Without it, the
+  focused client's `Selection()` range is offered; implement it to offer
+  every selection of a multi-caret editor, or to return `""` for text
+  that must not leave the app, as a password. The engine reads it after
+  an event or a change of `Selection()`, not every frame, and offers
+  nothing while text is marked (an input method composing).
 
 Keyboard navigation, pointer selection, clipboard policy and rendering
 belong to your element's `OnKey`, `OnPointer`, `OnScroll` and `Draw`
-handlers. To expose the text and selection to assistive technology,
-attach `Element.Access` (and `Element.AccessChildren` for per-line
-nodes).
+handlers. While assistive technology is reading the window, the engine
+lazily reads the element's accessible value from `TextForRange`,
+converts `Selection()` from UTF-16 code units to runes, and reflects
+`TextInputOptions.ReadOnly()`; pair `TextInputClient` with
+`Element.Role(ui.RoleTextField)`, `Element.Label`, `Element.Placeholder`,
+`Element.Multiline`, and `Element.ReadOnly` as needed, and call
+`Element.Repaint` when the client's text or selection changes.
 
 ## `TextClient`
 
@@ -92,7 +107,9 @@ type TextClient interface {
 `ui.TextInputState` carries `Caret` (in window coordinates), `Text` (the
 surrounding paragraph), `Start` and `End` (in runes), and `Multiline`.
 A `TextClient` can also implement `PointerCursor(x, y float32) s.Cursor`,
-`Command(name string, run bool) bool`, and `KeyReleased(ui.KeyEvent) bool`.
+`Command(name string, run bool) bool`, `KeyReleased(ui.KeyEvent) bool`,
+and `PrimarySelectionText() string`, the selection offered as Linux's
+PRIMARY (a terminal's, whose `TextInputState` has none).
 
 ## Retained text layout
 
@@ -119,8 +136,9 @@ For single-line glyph-by-glyph placement, see `ui.Shape` and
 
 ## Rich text layout
 
-`ui.ShapeRichText(spans, style, width)` (or `c.ShapeRichText`, in the
-window's theme font and size where `style` names none) lays a
+`ui.ShapeRichText(spans, style, width)` (or `c.ShapeRichText`, or
+`p.ShapeRichText` in a `Draw`, in the window's theme font and size where
+`style` names none, and in the painter's text system) lays a
 `[]ui.Span` out as `ShapeText` lays a string, each span in the font its `Style` gives over
 `style`'s, with its inline objects (`ObjectWidth`, `ObjectHeight`,
 `ObjectDescent`, whose boxes are the layout's glyphs marked `Object`) and

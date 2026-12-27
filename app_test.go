@@ -3,6 +3,10 @@
 package mygo
 
 import (
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -63,6 +67,38 @@ func TestAppMenuSetWhileRunning(t *testing.T) {
 	}
 	if got := onMainValue(fb.AppMenu); got != nil {
 		t.Errorf("the backend kept the menu: %+v", got)
+	}
+}
+
+// Concurrent SetMenu calls converge: the backend ends with the menu
+// App.Menu reports. Calls reach the main thread in post order, not
+// assignment order, so the apply must read the menu set last.
+func TestAppMenuConcurrentSetMenuConverges(t *testing.T) {
+	defer App.SetMenu(App.Menu())
+	for round := range 300 {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := range 4 {
+			wg.Go(func() {
+				<-start
+				label := fmt.Sprintf("round%d-g%d", round, g)
+				App.SetMenu(NewMenu([]*MenuItem{{Label: label}}))
+			})
+		}
+		close(start)
+		wg.Wait()
+		want := App.Menu()
+		if want == nil || len(want.items) != 1 {
+			t.Fatalf("round %d: App.Menu = %+v", round, want)
+		}
+		got := onMainValue(fb.AppMenu)
+		if got == nil || len(got.Items) != 1 || got.Items[0].Label != want.items[0].Label {
+			gotLabel := ""
+			if got != nil && len(got.Items) == 1 {
+				gotLabel = got.Items[0].Label
+			}
+			t.Fatalf("round %d: divergence: App.Menu=%q backend=%q", round, want.items[0].Label, gotLabel)
+		}
 	}
 }
 
@@ -151,5 +187,31 @@ func TestDockHideShow(t *testing.T) {
 	App.Dock.Show()
 	if got := App.ActivationPolicy(); got != ActivationPolicyRegular {
 		t.Errorf("showing the Dock icon left the policy %q", got)
+	}
+}
+
+func TestAppOpenFilesBatch(t *testing.T) {
+	var got []string
+	offFirst := App.OnOpenFiles(func(paths []string) {
+		got = append(got, "batch "+strings.Join(paths, ","))
+		paths[0] = "/changed"
+	})
+	defer offFirst()
+	offSecond := App.OnOpenFiles(func(paths []string) {
+		got = append(got, "copy "+strings.Join(paths, ","))
+	})
+	defer offSecond()
+	offFile := App.OnOpenFile(func(path string) { got = append(got, "file "+path) })
+	defer offFile()
+
+	onMain(func() {
+		appHandler{}.OpenFiles(nil)
+		appHandler{}.OpenFiles([]string{"/one", "/two"})
+		offFirst()
+		appHandler{}.OpenFiles([]string{"/three"})
+	})
+	want := []string{"batch /one,/two", "copy /one,/two", "file /one", "file /two", "copy /three", "file /three"}
+	if !slices.Equal(got, want) {
+		t.Errorf("open callbacks = %q, want %q", got, want)
 	}
 }

@@ -5,6 +5,8 @@ examples/*/dist/
 examples/*/build/
 /mygo
 /cmd/mygo/mygo
+# Test binaries of go test -c.
+/*.test
 packages/cli/npm/*/bin/
 .DS_Store
 mygo.ts
@@ -14,7 +16,3 @@ benchmarks/dashboard/*/target
 # What Zig 0.16 fetches into the packages of native libraries.
 zig-pkg/
 .zig-cache/
-
-# Compiled Go test binaries (go test -c).
-*.test
-*.test.exe

@@ -36,7 +36,7 @@ func tableOf(cols []TableColumn, names []string, w float32, opts func(tb *TableE
 // head returns the box of a column's header.
 func head(t *testing.T, tt *Tester, title string) Rect {
 	t.Helper()
-	b := accessNode(t, tt.Access(), RoleColumnHeader, title).Bounds
+	b := accessNode(t, tt.accessTree(), RoleColumnHeader, title).Bounds
 	return Rect{float32(b.X), float32(b.Y), float32(b.W), float32(b.H)}
 }
 
@@ -63,8 +63,9 @@ func TestTableResize(t *testing.T) {
 		t.Fatalf("dragged 30 DIPs wider: %v, the header %v", w, h)
 	}
 	// The column before it, sharing the room left, kept its width, for the
-	// edge to follow the pointer.
-	if w := layout.Peek().Widths["Name"]; w != 300 {
+	// edge to follow the pointer: the table's, less the others' and the
+	// scroll bar's room after them.
+	if w := layout.Peek().Widths["Name"]; w != 300-(ScrollbarStyle{}).Resolve(tt.e.theme).TrackWidth {
 		t.Errorf("Name took %v", w)
 	}
 	// No narrower than its least.
@@ -115,7 +116,7 @@ func TestTableReorder(t *testing.T) {
 	}
 	// Assistive technology reads them in their new order.
 	var order []string
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Role == RoleColumnHeader {
 			order = append(order, n.Label)
 		}
@@ -295,7 +296,8 @@ func TestTableScrollsSideways(t *testing.T) {
 	size = head(t, tt, "Size")
 	first, _ := (*tb).Rows.Visible()
 	cell = textBox(tt, strconv.Itoa(first+1)+" KB")
-	if size.X != 10 || cell.X+cell.W != size.X+size.W-10 {
+	// The scroll bar's room is after the last column, on the left.
+	if room := (ScrollbarStyle{}).Resolve(tt.e.theme).TrackWidth; size.X != 10+room || cell.X+cell.W != size.X+size.W-10 {
 		t.Errorf("right to left, scrolled: Size at %v, its cell at %v", size, cell)
 	}
 }
@@ -479,6 +481,24 @@ func TestTableVirtualColumnsScrolls(t *testing.T) {
 	}
 }
 
+// A table made wider, still narrower than its columns, makes those that
+// come into view.
+func TestTableVirtualColumnsWidened(t *testing.T) {
+	for _, frozen := range []int{0, 1} {
+		tt, _ := wideTable(100, 100, frozen, true, nil)
+		tt.Resize(1500, 300)
+		for _, name := range []string{"r0c0", "r0c14", "r5c14"} {
+			if !tt.HasExactText(name) {
+				t.Errorf("%d frozen: %s is not made", frozen, name)
+			}
+		}
+		tt.Resize(500, 300)
+		if tt.HasExactText("r0c14") {
+			t.Errorf("%d frozen: r0c14 stays made, far from view", frozen)
+		}
+	}
+}
+
 // A column sharing the room left cannot be placed without the others:
 // every column is made then.
 func TestTableVirtualColumnsNeedsWidths(t *testing.T) {
@@ -501,7 +521,7 @@ func TestTableVirtualColumnsNeedsWidths(t *testing.T) {
 func TestTableVirtualColumnsAccess(t *testing.T) {
 	tt, _ := wideTable(60, 100, 0, true, nil)
 	tt.Scroll(Point{250, 150}, 3000, 0)
-	tree := tt.Access()
+	tree := tt.accessTree()
 	if table := accessNode(t, tree, RoleTable, "Sheet"); table.ColCount != 60 {
 		t.Errorf("the table says %d columns, want all 60", table.ColCount)
 	}
@@ -657,7 +677,7 @@ func TestTableSortableHeaderByKeyboard(t *testing.T) {
 	if sort.Peek() != (SortOrder{Column: "Name", Descending: true}) {
 		t.Errorf("Space on Name: %+v", sort.Peek())
 	}
-	tree := tt.Access()
+	tree := tt.accessTree()
 	if n := accessNode(t, tree, RoleColumnHeader, "Kind"); n.States&platform.AccessFocusable != 0 {
 		t.Error("Kind, which does not sort, takes the focus")
 	}
@@ -754,5 +774,91 @@ func TestTableMovedHeaderAbove(t *testing.T) {
 	tt.Release(Point{name.X + 60, y})
 	if tt.e.style(cell).ZIndex != 0 {
 		t.Error("let go, the header stays above the others")
+	}
+}
+
+// The last column's text stays clear of the rows' scroll bar, which lies
+// over them at their side, in the header and the rows alike, whether the
+// bar shows or not, and on the left right to left.
+func TestTableLastColumnClearsTheScrollbar(t *testing.T) {
+	cols := []TableColumn{{Title: "Name"}, {Title: "Size", Width: 90, Align: style.End}}
+	for _, rtl := range []bool{false, true} {
+		for _, n := range []int{3, 200} {
+			tt := NewTester(func() {
+				Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					Table(ints(n), self, cols, func(row, col int) {
+						if col == 0 {
+							Textf("file %d", row)
+						} else {
+							Text("974 MB")
+						}
+					}).Style(style.Grow(1))
+				})
+			}, 400, 300)
+			if rtl {
+				tt.SetDirection(RightToLeft)
+			}
+			room := ScrollbarStyle{}.Resolve(tt.e.theme).TrackWidth
+			for _, label := range []string{"Size", "974 MB"} {
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("no %q", label)
+				}
+				if !rtl && r.X+r.W > 400-room || rtl && r.X < room {
+					t.Errorf("rtl %v, %d rows: %q at %v, under the scroll bar's %v", rtl, n, label, r, room)
+				}
+			}
+		}
+	}
+}
+
+// A finger dragging a column's edge resizes the column, not a row around
+// the table that drags across.
+func TestTableResizeTouchInDraggable(t *testing.T) {
+	layout := NewSignalFunc(TableLayout{}, TableLayout.Equal)
+	off := NewSignal(Point{})
+	cols := []TableColumn{{Title: "Name"}, {Title: "Kind", Width: 100, MinWidth: 60}}
+	tt := NewTester(func() {
+		Box().Style(style.Width(500), style.Height(300)).Draggable(off, DraggableOptions{Axis: style.Horizontal}).Children(func() {
+			Table(ints(2), self, cols, func(row, col int) { Text("cell") }).
+				Columns(layout).Style(style.Width(style.Fill), style.Height(style.Fill))
+		})
+	}, 500, 300)
+	kind := head(t, tt, "Kind")
+	from := Point{kind.X + kind.W - 2, kind.Y + kind.H/2}
+	tt.FingerDown(from)
+	for d := float32(3); d <= 30; d += 3 {
+		tt.FingerMove(Point{from.X + d, from.Y})
+	}
+	tt.FingerUp(Point{from.X + 30, from.Y})
+	if w := layout.Peek().Widths["Kind"]; w != 130 || off.Peek() != (Point{}) {
+		t.Errorf("Kind %v, row %v, want 130 and the row still", w, off.Peek())
+	}
+}
+
+func TestTableFlexColumnsWithUnequalMinWidths(t *testing.T) {
+	cols := []TableColumn{
+		{ID: "name", Title: "Name", Width: 112, Fixed: true, Frozen: true},
+		{ID: "cpu", Title: "CPU", MinWidth: 68, Align: style.End},
+		{ID: "memory", Title: "Memory", MinWidth: 92, Align: style.End},
+		{ID: "network", Title: "Network", MinWidth: 92, Align: style.End},
+	}
+	tt, _ := tableOf(cols, []string{"App"}, 376, nil)
+	for _, want := range []struct {
+		title string
+		minW  float32
+	}{
+		{"Name", 112},
+		{"CPU", 68},
+		{"Memory", 92},
+		{"Network", 92},
+	} {
+		r, ok := tt.Find(want.title)
+		if !ok {
+			t.Fatalf("missing column header %q", want.title)
+		}
+		if r.W < want.minW {
+			t.Errorf("header %q width = %v, want >= %v (rect=%+v)", want.title, r.W, want.minW, r)
+		}
 	}
 }

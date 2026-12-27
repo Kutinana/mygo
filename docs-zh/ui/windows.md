@@ -44,6 +44,8 @@ ui.Column().DragWindow().Style(s.Dynamic(func() s.Attr {
 })
 ```
 
+`b.ControlsLeft` 是左侧控件从左边缘开始的距离（macOS 上红绿灯按钮中关闭按钮的位置），`b.ControlsRight` 是右侧控件结束处到右边缘的距离（Windows 上为 0，控件紧贴右边缘）。在 macOS 上，`b.Left` 止于缩放按钮，红绿灯按钮下方宽为 `b.Left + b.ControlsLeft` 的侧边栏在按钮后面留出与前面同样多的空间。
+
 在 `Frameless` 窗口中，`DragWindow` 移动窗口，双击则使窗口最大化。要在保留拖动窗口的同时自己处理双击，如双击侧边栏空白处新建条目，添加 `OnWindowDoubleClick`：
 
 ```go
@@ -154,6 +156,15 @@ ui.Shortcut(ui.Cmd, ui.Key0, func() { c.SetZoom(1) })
 ```go
 size := c.Size()
 ui.Show(func() bool { return size.Get().Width >= 700 }, sidebar)
+```
+
+`c.Scale()` 返回一个 `ui.Reader[float32]`，表示窗口的每个 DIP 对应多少设备像素。窗口移到缩放比例不同的显示器时，它会更新。`c.SetZoom` 不改变这个值。为 24 DIP 的图标选择位图时，在绑定里乘上内容缩放比例，就能同时跟随这两种变化。
+
+```go
+scale := c.Scale()
+ui.Image(func() ui.ImageSource {
+	return iconForPixels(24 * scale.Get() * c.Zoom())
+}).Style(style.Width(24), style.Height(24))
 ```
 
 ## 关闭

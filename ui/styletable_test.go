@@ -77,16 +77,16 @@ func TestStyleHashThemedColors(t *testing.T) {
 	}
 }
 
-// A sweep frees the styles nothing holds, and keeps the held and the
-// pinned; a slot made again has a new id, which the old one never names.
+// A sweep frees the styles nothing holds, and keeps the held; a slot made
+// again has a new id, which the old one never names.
 func TestStyleTableSweep(t *testing.T) {
 	tb := newStyleTable()
 	held := tb.styleID(style.Of(style.Width(1), style.Hover(style.Opacity(0.5))))
-	pinned := tb.pin(tb.styleID(style.Width(2)))
+	pinned := tb.styleID(style.Width(2))
 	gone := tb.styleID(style.Width(3))
 	hovered := tb.resolve(held, uint16(stateHover), false)
 	goneHovered := tb.resolve(tb.styleID(style.Of(style.Width(4), style.Hover(style.Width(5)))), uint16(stateHover), false)
-	tb.sweep(func(keep func(uint32)) { keep(held); keep(hovered) })
+	tb.sweep(func(t *styleTable) { t.keep(&held); t.keep(&hovered); t.keep(&pinned) })
 	if len(tb.free) != 3 {
 		t.Fatalf("%d slots freed, not 3 (Width 3 and 4, and 4 hovered)", len(tb.free))
 	}
@@ -253,11 +253,11 @@ func TestStyleTableSweepShortcuts(t *testing.T) {
 	a, b := tb.styleID(style.Width(1)), tb.styleID(style.Height(2))
 	m := tb.merged(a, b)
 	gone := tb.styleID(style.Gap(3))
-	tb.sweep(func(keep func(uint32)) { keep(a); keep(b) })
+	tb.sweep(func(t *styleTable) { t.keep(&a); t.keep(&b) })
 	if again := tb.styleID(style.Gap(3)); again == gone || tb.get(again).Gap != 3 {
 		t.Fatalf("a swept style interned again is id %d (was %d), holding %+v", again, gone, *tb.get(again))
 	}
-	if again := tb.merged(a, b); again == m || !tb.get(again).equal(ptr(resolved(style.Width(1), style.Height(2)))) {
+	if again := tb.merged(a, b); again == m || !tb.get(again).equal(new(resolved(style.Width(1), style.Height(2)))) {
 		t.Fatalf("a swept merge made again is id %d (was %d), holding %+v", again, m, *tb.get(again))
 	}
 	if tb.styleID(style.Width(1)) != a || tb.styleID(style.Height(2)) != b {
@@ -269,15 +269,12 @@ func TestStyleTableSweepShortcuts(t *testing.T) {
 // between fields.
 func stylePadding(off uintptr) bool {
 	for _, p := range styleLayout.pads {
-		if uintptr(p.i) == off/8 {
-			return p.keep>>(off%8*8)&0xff == 0
+		if uintptr(p.i) == off/styleWord {
+			return p.keep>>(off%styleWord*8)&0xff == 0
 		}
 	}
 	return false
 }
-
-// ptr returns a pointer to a copy of v.
-func ptr[T any](v T) *T { return &v }
 
 // TestComposeOverNothing: an app's style over no style of an element's
 // own, at the default spacing, is the app's, as composeStyle takes it
@@ -293,27 +290,28 @@ func TestComposeOverNothing(t *testing.T) {
 		style.Of(style.Shadow(style.BoxShadow{Y: 2, Blur: 8}), style.Radius(6), style.MinWidth(40), style.NoShrink(true)),
 	} {
 		app := e.styles.styleID(a)
-		if got := e.compose(0, app, 1); got != app {
+		if got := e.compose(0, app, 1, 0); got != app {
 			t.Errorf("%s over nothing is style %d, not the app's %d", describeAttr(a), got, app)
 		}
 	}
 }
 
 // TestTextDiffRange checks that the units textDiff compares lie where
-// styleDiff compares their bytes first, from Font to Hover.
+// styleDiff compares their bytes first, from Font to Direction.
 func TestTextDiffRange(t *testing.T) {
 	typ := reflect.TypeFor[cstyle]()
 	for _, name := range []string{"Font", "FontSize", "FontWeight", "Italic", "LineHeight", "LetterSpacing",
 		"TextAlign", "MaxLines", "NoWrap", "SingleLine", "FixedLineHeight", "FontFeatures", "TabSize",
 		"Balance", "Pretty", "BreakAll", "Ellipsis", "BaselineShift", "TextColor", "Underline", "Strikethrough",
 		"WavyUnderline", "DottedUnderline", "DecorationColor", "DecorationThickness", "UnderlineOffset",
-		"TextBackground", "TextStroke", "TextShadow", "SelectionColor", "CaretColor", "PlaceholderColor", "CaretWidth"} {
+		"TextBackground", "TextStroke", "TextShadow", "SelectionColor", "CaretColor", "PlaceholderColor", "CaretWidth",
+		"TextBoxTrim", "TextBoxEdge"} {
 		f, ok := typ.FieldByName(name)
 		if !ok {
 			t.Fatalf("no field %s", name)
 		}
-		if f.Offset < sa.OffFont || f.Offset+f.Type.Size() > sa.OffHover {
-			t.Errorf("%s at %d..%d, outside %d..%d", name, f.Offset, f.Offset+f.Type.Size(), sa.OffFont, sa.OffHover)
+		if f.Offset < sa.OffFont || f.Offset+f.Type.Size() > sa.OffDirection {
+			t.Errorf("%s at %d..%d, outside %d..%d", name, f.Offset, f.Offset+f.Type.Size(), sa.OffFont, sa.OffDirection)
 		}
 	}
 	a, b := resolved(style.TextColor(style.RGB(1, 2, 3))), resolved(style.TextColor(style.RGB(1, 2, 4)))

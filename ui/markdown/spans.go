@@ -1,7 +1,9 @@
 package markdown
 
 import (
+	"html"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/style"
@@ -36,6 +38,10 @@ type para struct {
 	// Options.LinkColor, which linkColor says was set, gave them.
 	colored   []coloredLink
 	linkColor bool
+	// lines tells whether the paragraph keeps the lines of its source,
+	// as Options.PreserveLineBreaks says: it builds anew when the option
+	// changes.
+	lines bool
 }
 
 // piece is spans of a paragraph up to end, or the object of one: words
@@ -51,6 +57,7 @@ type piece struct {
 // whether its destination is all there, for Options.Preview.
 type paraLink struct {
 	dest, tip, note string
+	refStart        int
 	live            bool
 }
 
@@ -104,21 +111,31 @@ type spanBuilder struct {
 	// and CodeLink), and resolvers says which of those are set.
 	resolve   func(in parser.Inline) (string, bool)
 	resolvers uint8
+	// lines keeps the lines of a paragraph's source, as
+	// Options.PreserveLineBreaks says.
+	lines bool
 	// base is the size of the paragraph's text, which sub text shrinks.
 	base float32
 	// math makes math within text objects (Options.InlineMath), and
 	// linkIcon the objects at the start of links (Options.LinkIcon).
 	math     func(tex string, size float32) (InlineObject, bool)
 	linkIcon func(dest string, size float32) (InlineObject, bool)
-	// note is the label of the reference to a footnote being added, and
-	// noteLink 1 + the index of its paraLink once made.
-	note     string
-	noteLink int
+	// note is the label of the reference to a footnote being added,
+	// noteStart its byte offset in the source, and noteLink 1 + the index
+	// of its paraLink once made.
+	note      string
+	noteStart int
+	noteLink  int
 	// cur is the link being built: its inline and destination, and 1 +
 	// the index of its paraLink once its first span made it.
 	cur     *parser.Inline
 	curDest string
 	curLink int
+	// codeEnd is the size of the last span when it is code, whose margin
+	// at its end the text after it sets (Theme.InlineCodeMargin), else 0.
+	codeEnd float32
+	// codeBox distinguishes adjacent code elements from pieces of one.
+	codeBox uint32
 }
 
 // coloredLink is the color Options.LinkColor gave a link to dest.
@@ -141,12 +158,14 @@ func (sb *spanBuilder) colorLink(dest string) Color {
 
 // build makes the paragraph of block i, of base style s.
 func (sb *spanBuilder) build(p *para, base spanStyle) {
-	*p = para{resolvers: sb.resolvers, linkColor: sb.linkColor != nil}
+	*p = para{resolvers: sb.resolvers, linkColor: sb.linkColor != nil, lines: sb.lines}
 	sb.p = p
 	sb.in = sb.d.Inlines(sb.block)
 	sb.html = sb.html[:0]
 	sb.style = base
 	sb.cur, sb.curLink = nil, 0
+	sb.codeEnd = 0
+	sb.codeBox = 0
 	sb.inlines(0, len(sb.in), base)
 }
 
@@ -294,19 +313,30 @@ func (sb *spanBuilder) addSpan(text string, src, end int, exact bool, s spanStyl
 		opt(size != 0, style.FontSize(size)), opt(font != "", style.Font(font)),
 		opt(bg.IsSet(), style.Background(bg)), opt(bg.IsSet() && radius > 0, style.Radius(radius)),
 		opt(color.IsSet(), style.TextColor(color)))
+	var box uint32
+	if s.code {
+		if pad := th.em(th.InlineCodePadding); pad > 0 {
+			box = sb.codeBox + 1
+			st = style.Of(st, style.PaddingX(pad))
+		}
+		st = sb.codeMargin(st, size)
+	} else {
+		r, _ := utf8.DecodeRuneInString(text)
+		sb.endCode(r)
+	}
 	p := sb.p
 	link := 0
 	if sb.note != "" {
 		// A click scrolls to the footnote.
 		if sb.noteLink == 0 {
-			p.links = append(p.links, paraLink{note: sb.note})
+			p.links = append(p.links, paraLink{note: sb.note, refStart: sb.noteStart})
 			sb.noteLink = len(p.links)
 		}
 		link = sb.noteLink
 	} else if s.inLink && !s.pendingLink {
 		link = sb.linkOf()
 	}
-	p.spans = append(p.spans, ui.Span{Text: text, Style: st})
+	p.spans = append(p.spans, ui.Span{Text: text, Style: st, Box: box})
 	p.marks = append(p.marks, runMark{rune: p.runes, src: src, end: end, exact: exact})
 	p.runes += utf8.RuneCountInString(text)
 	if k := len(p.pieces) - 1; k >= 0 && p.pieces[k].obj == 0 && p.pieces[k].link == link {
@@ -314,6 +344,91 @@ func (sb *spanBuilder) addSpan(text string, src, end int, exact bool, s spanStyl
 	} else {
 		p.pieces = append(p.pieces, piece{end: len(p.spans), link: link})
 	}
+}
+
+// codeHug is how far, in times its size, the rounded background of code
+// within text reaches past its glyphs: as far as ui paints the
+// background of a run with a Radius and no Padding.
+const codeHug = 0.22
+
+// codeMargin returns st, the style of a span of code of the size, with
+// the margin that keeps the text before it from its background, when it
+// starts the code, and notes its size for the margin at its end, which
+// the text after it, if any, gives it (endCode): the code's spans, as
+// those fading in one by one, are one box.
+func (sb *spanBuilder) codeMargin(st style.Attr, size float32) style.Attr {
+	if sb.th.InlineCodeMargin <= 0 {
+		return st
+	}
+	if sb.codeEnd == 0 {
+		if k := len(sb.p.spans) - 1; k >= 0 {
+			r, _ := utf8.DecodeLastRuneInString(sb.p.spans[k].Text)
+			if m := sb.codeRoom(r, size, false); m > 0 {
+				st = style.Of(st, style.MarginStart(m))
+			}
+		}
+	}
+	sb.codeEnd = size
+	return st
+}
+
+// endCode gives the last span, of code, its margin at its end, as text
+// starting with r comes after it (codeMargin).
+func (sb *spanBuilder) endCode(r rune) {
+	if sb.codeEnd == 0 {
+		return
+	}
+	if m, k := sb.codeRoom(r, sb.codeEnd, true), len(sb.p.spans)-1; m > 0 && k >= 0 {
+		sp := &sb.p.spans[k]
+		sp.Style = style.Of(sp.Style, style.MarginEnd(m))
+	}
+	sb.codeEnd = 0
+}
+
+// codeRoom returns the margin of code of the size beside r, which comes
+// after the code when after is set, else before it: room for its
+// background and Theme.InlineCodeMargin past it, as CSS's text-autospace
+// spaces ideographs from Latin letters. A space beside it is room
+// enough, and punctuation, as a parenthesis or a comma, has its own: it
+// keeps only the background from covering it. Full-width punctuation
+// has room only on one side of its cell, as JLREQ and CLREQ set it,
+// which put no space between it and Latin text since that half of the
+// cell is blank: on the side its ink faces the code, it gets the margin
+// of an ideograph (#4086).
+func (sb *spanBuilder) codeRoom(r rune, size float32, after bool) float32 {
+	// Explicit padding already holds the background.
+	if sb.th.InlineCodePadding > 0 {
+		size = 0
+	}
+	switch {
+	case unicode.IsSpace(r):
+		return 0
+	case unicode.IsPunct(r) && !wideInk(r, after):
+		return size * codeHug
+	}
+	return size*codeHug + sb.th.em(sb.th.InlineCodeMargin)
+}
+
+// wideInk reports whether r is full-width punctuation whose ink reaches
+// the side of its cell that faces code before it, when after is set, or
+// after it: an opening bracket draws in the end half of its cell; a
+// closing bracket, a comma, a full stop, a colon, a semicolon, an
+// exclamation or a question mark in the start half, as Chinese fonts
+// draw the last four; other full-width punctuation, as a wave dash,
+// across it. Katakana's middle dot, in the middle with room on both
+// sides, is not in these blocks.
+func wideInk(r rune, after bool) bool {
+	if !(r >= 0x3000 && r <= 0x303F || r >= 0xFE10 && r <= 0xFE1F ||
+		r >= 0xFE30 && r <= 0xFE4F || r >= 0xFF01 && r <= 0xFF60) {
+		return false
+	}
+	switch {
+	case unicode.Is(unicode.Ps, r) || unicode.Is(unicode.Pi, r):
+		return !after
+	case unicode.Is(unicode.Pe, r) || unicode.Is(unicode.Pf, r) || strings.ContainsRune("、。，．：；！？︐︑︒︓︔︕︖﹐﹑﹒﹔﹕﹖﹗", r):
+		return after
+	}
+	return true
 }
 
 // linkOf returns 1 + the index of the paraLink of the link being built,
@@ -373,7 +488,12 @@ func (sb *spanBuilder) inlines(from, to int, s spanStyle) {
 			exact := n.End-n.Start == len(n.Text) && sb.d.Source()[n.Start:n.End] == n.Text
 			sb.addText(n, exact, sb.htmlStyle(s))
 		case parser.SoftBreak:
-			sb.add(" ", n.Start, n.End, false, s)
+			if sb.lines {
+				// The line of the source keeps its own line.
+				sb.add("\n", n.Start, n.End, false, s)
+			} else {
+				sb.add(" ", n.Start, n.End, false, s)
+			}
 		case parser.LineBreak:
 			sb.add("\n", n.Start, n.End, false, s)
 		case parser.Mention, parser.Reference:
@@ -400,6 +520,9 @@ func (sb *spanBuilder) inlines(from, to int, s spanStyle) {
 			sb.inLink(n, dest, func() { sb.addText(n, exact, cs) })
 		case parser.Code:
 			cs := sb.htmlStyle(s)
+			if !cs.code {
+				sb.codeBox++
+			}
 			cs.code = true
 			// The code's text is its source's bytes but for the spaces
 			// stripped at its ends and line endings as spaces.
@@ -467,7 +590,7 @@ func (sb *spanBuilder) inlines(from, to int, s spanStyle) {
 			}
 			sb.add("["+alt+"]", n.Start, n.End, false, cs)
 		case parser.HTML:
-			if !sb.inlineHTML(n) {
+			if !sb.inlineHTML(n, s) {
 				sb.add(n.Text, n.Start, n.End, true, s)
 			}
 		case parser.Math:
@@ -481,7 +604,8 @@ func (sb *spanBuilder) inlines(from, to int, s spanStyle) {
 			if !cs.italic {
 				cs.size = sb.th.em(sb.th.CodeSize)
 			}
-			sb.add(n.Text, mathStart(sb.d.Source(), n), n.End, false, cs)
+			a, z := mathText(sb.d.Source(), n)
+			sb.add(n.Text, a, z, z < n.End, cs)
 		case parser.FootnoteRef:
 			cs := s
 			cs.sub = true
@@ -495,7 +619,7 @@ func (sb *spanBuilder) inlines(from, to int, s spanStyle) {
 				label = itoa(num)
 			}
 			// A click scrolls to the footnote.
-			sb.note, sb.noteLink = n.Text, 0
+			sb.note, sb.noteStart, sb.noteLink = n.Text, n.Start, 0
 			sb.add("["+label+"]", n.Start, n.End, false, cs)
 			sb.note = ""
 		}
@@ -532,6 +656,7 @@ func (sb *spanBuilder) addObject(o InlineObject, src, end int, s spanStyle, size
 	}
 	// The object's character, which the element it is takes in the
 	// text.
+	sb.endCode('\uFFFC')
 	p.spans = append(p.spans, ui.Span{Text: "\uFFFC", Style: style.FontSize(size)})
 	p.marks = append(p.marks, runMark{rune: p.runes, src: src, end: end})
 	p.runes++
@@ -577,12 +702,19 @@ func codeStart(src string, n *parser.Inline) int {
 	return i
 }
 
-func mathStart(src string, n *parser.Inline) int {
-	i := n.Start
-	for i < n.End && (src[i] == '$' || src[i] == '\\' || src[i] == '(' || src[i] == '[') && i-n.Start < 2 {
-		i++
+// mathText returns where the TeX of math within text is in the source,
+// between its delimiters, or up to the end of n when its text is not the
+// source's bytes, as over the lines of a quote.
+func mathText(src string, n *parser.Inline) (start, end int) {
+	start = n.Start + 2 // $$, \( or \[
+	if strings.HasPrefix(src[n.Start:], "$") && !strings.HasPrefix(src[n.Start:], "$$") {
+		start = n.Start + 1
 	}
-	return i
+	start = min(start, n.End)
+	if strings.HasPrefix(src[start:n.End], n.Text) {
+		return start, start + len(n.Text)
+	}
+	return start, n.End
 }
 
 func itoa(n int) string {
@@ -609,17 +741,46 @@ func itoa(n int) string {
 
 // inlineHTML applies the inline HTML tags of formatting language models
 // write, <b>, <i>, <code>, <br> and the like, and reports whether n's tag
-// was one: others show as text.
-func (sb *spanBuilder) inlineHTML(n *parser.Inline) bool {
+// was one: others show as text. An <img> shows its description, as a
+// Markdown image within text does, in style s, and an HTML anchor
+// (<a id="…"> or <a name="…">, without href) and its closing </a> show as
+// nothing.
+func (sb *spanBuilder) inlineHTML(n *parser.Inline, s spanStyle) bool {
 	tag := n.Text
-	t := strings.ToLower(strings.Trim(tag, "<>/ \t\n"))
-	if i := strings.IndexAny(t, " \t\n"); i >= 0 {
-		t = t[:i]
-	}
-	closing := strings.HasPrefix(tag, "</")
+	t, closing, selfClosing := htmlTagName(tag)
 	switch t {
 	case "br":
 		sb.addSpan("\n", n.Start, n.End, false, sb.style, 1)
+		return true
+	case "img":
+		if !closing {
+			cs := s
+			cs.color = sb.th.Muted
+			alt := htmlAttr(tag, "alt")
+			if alt == "" {
+				alt = "image"
+			}
+			sb.add("["+alt+"]", n.Start, n.End, false, cs)
+		}
+		return true
+	case "picture", "source":
+		return true
+	case "a":
+		if closing {
+			for i := len(sb.html) - 1; i >= 0; i-- {
+				if sb.html[i] == "a" {
+					sb.html = append(sb.html[:i], sb.html[i+1:]...)
+					return true
+				}
+			}
+			return false
+		}
+		if _, _, ok := htmlAnchorNames(tag); !ok {
+			return false
+		}
+		if !selfClosing {
+			sb.html = append(sb.html, "a")
+		}
 		return true
 	case "b", "strong", "i", "em", "u", "ins", "s", "del", "strike", "code", "kbd", "samp", "mark", "sub", "sup", "small":
 	default:
@@ -632,10 +793,237 @@ func (sb *spanBuilder) inlineHTML(n *parser.Inline) bool {
 				break
 			}
 		}
-	} else if !strings.HasSuffix(tag, "/>") {
+	} else if !selfClosing {
+		if (t == "code" || t == "kbd" || t == "samp") && !sb.htmlStyle(s).code {
+			sb.codeBox++
+		}
 		sb.html = append(sb.html, t)
 	}
 	return true
+}
+
+// htmlTagName returns the lower-cased tag name of an HTML tag, whether it
+// is a closing tag, and whether it is self-closing.
+func htmlTagName(tag string) (name string, closing, selfClosing bool) {
+	if len(tag) < 3 || tag[0] != '<' || tag[len(tag)-1] != '>' {
+		return "", false, false
+	}
+	inner := tag[1 : len(tag)-1]
+	if strings.HasPrefix(inner, "/") {
+		closing = true
+		inner = inner[1:]
+	} else if strings.HasSuffix(inner, "/") {
+		selfClosing = true
+		inner = inner[:len(inner)-1]
+	}
+	inner = strings.TrimLeft(inner, " \t\n\r")
+	if i := strings.IndexAny(inner, " \t\n\r/"); i >= 0 {
+		inner = inner[:i]
+	}
+	return strings.ToLower(inner), closing, selfClosing
+}
+
+// htmlAnchorNames reports whether tag is an HTML anchor opening tag
+// (<a id="…"> or <a name="…">, without href) and returns its non-empty id
+// and name attribute values.
+func htmlAnchorNames(tag string) (id, name string, ok bool) {
+	t, closing, _ := htmlTagName(tag)
+	if closing || t != "a" {
+		return "", "", false
+	}
+	if _, hasHref := htmlAttrLookup(tag, "href"); hasHref {
+		return "", "", false
+	}
+	id, _ = htmlAttrLookup(tag, "id")
+	name, _ = htmlAttrLookup(tag, "name")
+	id, name = strings.TrimSpace(id), strings.TrimSpace(name)
+	if id == "" && name == "" {
+		return "", "", false
+	}
+	return id, name, true
+}
+
+// htmlAttr returns the value of attribute name of HTML tag, entities
+// resolved, or "" when it has none.
+func htmlAttr(tag, name string) string {
+	val, _ := htmlAttrLookup(tag, name)
+	return val
+}
+
+// htmlAttrLookup returns the value of attribute name of HTML tag,
+// entities resolved, and whether the attribute is present.
+func htmlAttrLookup(tag, name string) (string, bool) {
+	i := strings.IndexAny(tag, " \t\n\r")
+	for i >= 0 && i < len(tag) {
+		i += len(tag[i:]) - len(strings.TrimLeft(tag[i:], " \t\n\r/"))
+		a := i
+		for i < len(tag) && !strings.ContainsRune(" \t\n\r=/>", rune(tag[i])) {
+			i++
+		}
+		key := tag[a:i]
+		if key == "" {
+			return "", false
+		}
+		for i < len(tag) && strings.ContainsRune(" \t\n\r", rune(tag[i])) {
+			i++
+		}
+		val := ""
+		if i < len(tag) && tag[i] == '=' {
+			i++
+			for i < len(tag) && strings.ContainsRune(" \t\n\r", rune(tag[i])) {
+				i++
+			}
+			if i < len(tag) && (tag[i] == '"' || tag[i] == '\'') {
+				q := tag[i]
+				e := strings.IndexByte(tag[i+1:], q)
+				if e < 0 {
+					return "", false
+				}
+				val, i = tag[i+1:i+1+e], i+2+e
+			} else {
+				a := i
+				for i < len(tag) && !strings.ContainsRune(" \t\n\r>", rune(tag[i])) {
+					if tag[i] == '/' && i+1 < len(tag) && tag[i+1] == '>' {
+						break
+					}
+					i++
+				}
+				val = tag[a:i]
+			}
+		}
+		if strings.EqualFold(key, name) {
+			return html.UnescapeString(val), true
+		}
+	}
+	return "", false
+}
+
+// scanHTMLTagEnd returns the index after the closing '>' of the HTML tag
+// starting at start, respecting quoted attribute values, or -1.
+func scanHTMLTagEnd(s string, start int) int {
+	var quote byte
+	for i := start + 1; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '>' {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// isEmptyHTMLAnchorBlock reports whether an HTML block's source consists
+// solely of empty HTML anchor elements (<a id/name="…"></a> or
+// <a id/name="…"/>) and whitespace.
+func isEmptyHTMLAnchorBlock(s string) bool {
+	found := false
+	openAnchor := false
+	i := 0
+	for i < len(s) {
+		for i < len(s) && strings.ContainsRune(" \t\n\r", rune(s[i])) {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		if s[i] != '<' {
+			return false
+		}
+		end := scanHTMLTagEnd(s, i)
+		if end < 0 {
+			return false
+		}
+		tag := s[i:end]
+		i = end
+		if openAnchor {
+			t, closing, _ := htmlTagName(tag)
+			if t != "a" || !closing {
+				return false
+			}
+			openAnchor = false
+			continue
+		}
+		if _, _, ok := htmlAnchorNames(tag); !ok {
+			return false
+		}
+		found = true
+		if _, _, selfClosing := htmlTagName(tag); !selfClosing {
+			openAnchor = true
+		}
+	}
+	return found && !openAnchor
+}
+
+// isEmptyHTMLAnchorPara reports whether a paragraph's inlines consist
+// solely of empty HTML anchor elements and whitespace.
+func isEmptyHTMLAnchorPara(in []parser.Inline) bool {
+	found := false
+	openAnchor := false
+	for k := range in {
+		switch n := &in[k]; n.Kind {
+		case parser.SoftBreak, parser.LineBreak:
+		case parser.Text:
+			if strings.TrimSpace(n.Text) != "" {
+				return false
+			}
+		case parser.HTML:
+			if openAnchor {
+				t, closing, _ := htmlTagName(n.Text)
+				if t != "a" || !closing {
+					return false
+				}
+				openAnchor = false
+				continue
+			}
+			if _, _, ok := htmlAnchorNames(n.Text); !ok {
+				return false
+			}
+			found = true
+			if _, _, selfClosing := htmlTagName(n.Text); !selfClosing {
+				openAnchor = true
+			}
+		default:
+			return false
+		}
+	}
+	return found && !openAnchor
+}
+
+// htmlBlockHasAnchor reports whether an HTML block contains an anchor
+// tag whose id or name matches target, ignoring case and HTML comments.
+func htmlBlockHasAnchor(s, target string) bool {
+	for i := 0; i < len(s); {
+		k := strings.IndexByte(s[i:], '<')
+		if k < 0 {
+			return false
+		}
+		i += k
+		if strings.HasPrefix(s[i:], "<!--") {
+			end := strings.Index(s[i+4:], "-->")
+			if end < 0 {
+				return false
+			}
+			i += 4 + end + 3
+			continue
+		}
+		end := scanHTMLTagEnd(s, i)
+		if end < 0 {
+			return false
+		}
+		if id, aname, ok := htmlAnchorNames(s[i:end]); ok &&
+			(strings.EqualFold(id, target) || strings.EqualFold(aname, target)) {
+			return true
+		}
+		i = end
+	}
+	return false
 }
 
 // htmlStyle returns s with the inline HTML tags open applied.

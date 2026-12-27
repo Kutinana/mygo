@@ -72,7 +72,7 @@ func sameImage(a, b *image.RGBA) string {
 
 // layerOf returns the layer of the element el, nil for none.
 func layerOf(tt *Tester, el Element) *effectState {
-	st, _ := tt.e.x(el.node()).fx.(*effectState)
+	st, _ := tt.e.x(el.node()).more.fx.(*effectState)
 	return st
 }
 
@@ -209,6 +209,43 @@ func TestCacheMoved(t *testing.T) {
 	tt.Frame()
 	if n := tt.Stats().Layers - before.Layers; n != 1 {
 		t.Errorf("moved by half a DIP: layer drawn %d times, want 1", n)
+	}
+}
+
+// At scales whose pixels are not exact in DIPs, what a layer holds lands on
+// the pixels it lands on in the window wherever the element is, its edges
+// in the middle of a pixel too, which round up in both.
+func TestLayerOnThePixelsOfTheWindow(t *testing.T) {
+	plain := func(Element) {}
+	for _, layer := range []struct {
+		name string
+		make func(Element)
+	}{
+		{"cached", func(el Element) { el.Cache() }},
+		{"blurred", func(el Element) { el.Blur(0.001) }},
+	} {
+		for _, scale := range []float32{1.25, 1.5, 1.75, 3} {
+			for pad := range 24 {
+				show := func(in func(Element)) *image.RGBA {
+					tt := NewTester(func() {
+						Column().Style(style.Background(gWhite), style.Padding(float32(pad)+0.5), style.Align(style.Start)).Children(func() {
+							in(Row().Style(style.Padding(3.5), style.Gap(5)).Children(func() {
+								sized(10, 10, style.Background(gRed))
+								sized(11, 13, style.Background(gBlue))
+								Checkbox(NewSignal(true), "")
+							}))
+						})
+					}, 110, 80)
+					defer tt.Close()
+					tt.SetScale(scale)
+					tt.Frame()
+					return tt.Image()
+				}
+				if d := sameImage(show(layer.make), show(plain)); d != "" {
+					t.Errorf("%s at scale %v, %v DIPs in: differs from painted as it is: %s", layer.name, scale, float32(pad)+0.5, d)
+				}
+			}
+		}
 	}
 }
 

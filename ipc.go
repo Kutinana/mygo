@@ -508,6 +508,42 @@ func handleCall(w *Window, ctx context.Context, raw string, trusted bool) {
 	w.enqueue(encodeReply(m.ID, m.K, result, err), false)
 }
 
+// refuseCall answers a call from a page that may not call Go methods. It
+// reads only the call's id and token, which the bridge writes right after
+// its type, as {"t":"call","id":1,"k":"token",...: the rest, the
+// arguments above all, is never decoded, so a page cannot make the process
+// decode a call of any size it may not make. A call written otherwise is
+// dropped, which only a page's own script could do: the bridge never does.
+func refuseCall(w *Window, raw string) {
+	rest, ok := strings.CutPrefix(raw, `{"t":"call","id":`)
+	if !ok {
+		return
+	}
+	digits := 0
+	for digits < len(rest) && digits < 16 && '0' <= rest[digits] && rest[digits] <= '9' {
+		digits++
+	}
+	id, err := strconv.ParseInt(rest[:digits], 10, 64)
+	if err != nil {
+		return
+	}
+	rest, ok = strings.CutPrefix(rest[digits:], `,"k":"`)
+	if !ok {
+		return
+	}
+	// The bridge's token is letters and digits: one needing escapes is
+	// not the bridge's.
+	end := strings.IndexByte(rest[:min(len(rest), 64)], '"')
+	if end < 0 || strings.IndexByte(rest[:end], '\\') >= 0 {
+		return
+	}
+	err = errors.New("this page is not allowed to call Go methods (see PageOptions.TrustedOrigins)")
+	if w.untrusted {
+		err = errors.New("this page is untrusted (PageOptions.Untrusted) and may not call Go methods")
+	}
+	w.enqueue(encodeReply(id, rest[:end], nil, err), false)
+}
+
 var closeBrace = []byte("}")
 
 func encodeReply(id int64, token string, result any, err error) message {
@@ -532,7 +568,7 @@ type callerKey struct{}
 
 // CallerWindow returns the window whose page called a bound method, given
 // the context.Context passed to that method, or whose page made a request
-// to a custom scheme (Protocol), given the request's Context: for the page
+// to a custom scheme (package protocol), given the request's Context: for the page
 // of a web view (WebView), the window it is in. It returns nil for other
 // contexts.
 func CallerWindow(ctx context.Context) *Window {
@@ -545,7 +581,7 @@ type pageKey struct{}
 
 // CallerPage returns the page that called a bound method, given the
 // context.Context passed to that method, or that made a request to a
-// custom scheme (Protocol), given the request's Context: the page of the
+// custom scheme (package protocol), given the request's Context: the page of the
 // calling window, or of a web view in it (WebView), whose window
 // CallerWindow returns. It returns nil for other contexts.
 func CallerPage(ctx context.Context) *Page {
@@ -615,8 +651,19 @@ func (e *Event[T]) Emit(w *Window, payload T) error {
 		return nil
 	}
 	w.enqueue(msg, true)
+	if devTabs != nil {
+		// The browser tabs of `mygo dev` stand in for the window.
+		for _, t := range devTabs(w) {
+			t.enqueue(msg, true)
+		}
+	}
 	return nil
 }
+
+// devTabs returns the browser tabs of `mygo dev` (devbrowser.go) that
+// stand in for w, or every tab for nil. Builds that serve no tabs, every
+// build but `mygo dev`'s, leave it nil.
+var devTabs func(w *Window) []*Window
 
 // EmitPage sends the event to a page: of a window, or of a web view
 // (WebView.Page).
@@ -642,6 +689,11 @@ func (e *Event[T]) Broadcast(payload T) error {
 	for _, w := range pageWindows() {
 		if !w.untrusted {
 			w.enqueue(msg, true)
+		}
+	}
+	if devTabs != nil {
+		for _, t := range devTabs(nil) {
+			t.enqueue(msg, true)
 		}
 	}
 	return nil

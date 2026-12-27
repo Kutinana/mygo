@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"encoding/base64"
 	"image"
 	"image/color"
+	"net/url"
 	"slices"
 	"testing"
 
@@ -195,6 +197,63 @@ func TestPictureFollowsTheTextColor(t *testing.T) {
 	}
 }
 
+// Pictures of one SVG at one size in two text colors each show their
+// own: one changing color then leaves the other's as it was.
+func TestPicturesInTwoColors(t *testing.T) {
+	logo := MustParseSVG([]byte(logoSrc))
+	second := NewSignal(style.RGB(0, 0, 255))
+	tt := NewTester(func() {
+		Row().Children(func() {
+			Image(logo).Style(style.Width(30), style.Height(30), style.TextColor(style.RGB(0, 255, 255))).Label("cyan")
+			Image(logo).Style(style.Width(30), style.Height(30), style.Dynamic(func() style.Attr { return style.TextColor(second.Get()) })).Label("second")
+		})
+	}, 100, 100)
+	at := func(label string) color.RGBA {
+		r := box(t, tt, label)
+		return tt.Image().RGBAAt(int(r.X+r.W*25/30), int(r.Y+r.H/2))
+	}
+	if c := at("cyan"); c != (color.RGBA{0, 255, 255, 255}) {
+		t.Errorf("the cyan picture shows %v", c)
+	}
+	if c := at("second"); c != (color.RGBA{0, 0, 255, 255}) {
+		t.Errorf("the blue picture shows %v", c)
+	}
+	second.Set(style.RGB(255, 0, 255))
+	tt.Frame()
+	if c := at("cyan"); c != (color.RGBA{0, 255, 255, 255}) {
+		t.Errorf("the cyan picture shows %v once the other changed color", c)
+	}
+	if c := at("second"); c != (color.RGBA{255, 0, 255, 255}) {
+		t.Errorf("the other picture shows %v after its change of color", c)
+	}
+	second.Set(style.RGB(0, 255, 255))
+	tt.Frame()
+	second.Set(style.RGB(0, 0, 255))
+	tt.Frame()
+	if c := at("cyan"); c != (color.RGBA{0, 255, 255, 255}) {
+		t.Errorf("the cyan picture shows %v once the other took its color and left it", c)
+	}
+	if n := len(tt.e.pictures); n > 3 {
+		t.Errorf("%d pictures for two elements", n)
+	}
+	// The element that drew a picture another shows changes color.
+	first := NewSignal(style.RGB(0, 255, 255))
+	tt = NewTester(func() {
+		Row().Children(func() {
+			Image(logo).Style(style.Width(30), style.Height(30), style.Dynamic(func() style.Attr { return style.TextColor(first.Get()) })).Label("second")
+			Image(logo).Style(style.Width(30), style.Height(30), style.TextColor(style.RGB(0, 255, 255))).Label("cyan")
+		})
+	}, 100, 100)
+	first.Set(style.RGB(255, 0, 255))
+	tt.Frame()
+	if c := at("cyan"); c != (color.RGBA{0, 255, 255, 255}) {
+		t.Errorf("the cyan picture shows %v once the element that drew it changed color", c)
+	}
+	if c := at("second"); c != (color.RGBA{255, 0, 255, 255}) {
+		t.Errorf("the element that drew the picture shows %v after its change of color", c)
+	}
+}
+
 func TestIconsInAccessibility(t *testing.T) {
 	check := MustParseSVG([]byte(checkSrc))
 	tt := NewTester(func() {
@@ -272,6 +331,23 @@ func TestSVGUnsupported(t *testing.T) {
 	}
 }
 
+func TestSVGImageDisplaysEmbeddedBadgeLogo(t *testing.T) {
+	const logo = `<svg viewBox="0 0 4 4"><rect width="4" height="4" fill="#fff"/></svg>`
+	badge := `<svg width="60" height="20">
+		<rect width="60" height="20" fill="#27272a"/>
+		<image x="5" y="3" width="14" height="14" href="data:image/svg+xml,` + url.PathEscape(logo) + `"/>
+	</svg>`
+	s := MustParseSVG([]byte(badge))
+	tt := NewTester(func() { Image(s) }, 60, 20)
+	img := tt.Image()
+	if c := img.RGBAAt(10, 10); c != (color.RGBA{255, 255, 255, 255}) {
+		t.Errorf("the embedded logo is %v, want white", c)
+	}
+	if c := img.RGBAAt(20, 10); c != (color.RGBA{39, 39, 42, 255}) {
+		t.Errorf("the badge beside the logo is %v, want #27272a", c)
+	}
+}
+
 // TestSVGText draws text with the system's fonts, centered where
 // text-anchor says.
 func TestSVGText(t *testing.T) {
@@ -330,5 +406,81 @@ func TestSVGImage(t *testing.T) {
 	}
 	if b := s.Image(-1, 3, nil).Bounds(); !b.Empty() {
 		t.Errorf("an image of no pixels is %v", b)
+	}
+}
+
+// The colors a transition goes through leave no pictures behind: those
+// no frame painted lately are forgotten once there are many, and the
+// icons still show their own colors.
+func TestPicturesOfPastColorsForgotten(t *testing.T) {
+	logo := MustParseSVG([]byte(logoSrc))
+	col := NewSignal(style.RGB(0, 0, 0))
+	tt := NewTester(func() {
+		Row().Children(func() {
+			Image(logo).Style(style.Width(30), style.Height(30), style.TextColor(style.RGB(0, 255, 255))).Label("still")
+			for range 3 {
+				Image(logo).Style(style.Width(30), style.Height(30), style.Dynamic(func() style.Attr { return style.TextColor(col.Get()) }))
+			}
+		})
+	}, 200, 100)
+	for i := range 200 {
+		col.Set(style.RGB(uint8(i), 0, 255))
+		tt.Frame()
+	}
+	if n := len(tt.e.pictures); n > 40 {
+		t.Errorf("%d pictures kept after 200 colors", n)
+	}
+	r := box(t, tt, "still")
+	if c := tt.Image().RGBAAt(int(r.X+r.W*25/30), int(r.Y+r.H/2)); c != (color.RGBA{0, 255, 255, 255}) {
+		t.Errorf("the icon that stayed shows %v", c)
+	}
+}
+
+// TestSVGReadmeCardAndBadge verifies end-to-end rendering of SVG patterns
+// common in GitHub READMEs: numeric weight in CSS font shorthands, forwards
+// @keyframes animations, CSS transform-origin/rotate, and inline SVG images.
+func TestSVGReadmeCardAndBadge(t *testing.T) {
+	icon := base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>`))
+	src := `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80" viewBox="0 0 160 80">
+		<style>
+			.title { font: 600 14px sans-serif; fill: #2f80ed; }
+			.row { opacity: 0; animation: fade 0.3s forwards; }
+			@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+		</style>
+		<rect width="160" height="80" fill="#000"/>
+		<image x="10" y="10" width="16" height="16" href="data:image/svg+xml;base64,` + icon + `"/>
+		<text class="title" x="34" y="23">Stats</text>
+		<rect class="row" x="10" y="45" width="30" height="20" fill="#0f0"/>
+	</svg>`
+	s := MustParseSVG([]byte(src))
+	if u := s.Unsupported(); len(u) != 0 {
+		t.Fatalf("Unsupported() = %q, want empty", u)
+	}
+	tt := NewTester(func() {
+		Image(s).Style(style.Width(160), style.Height(80))
+	}, 160, 80)
+	img := tt.Image()
+	if c := img.RGBAAt(18, 18); c != (color.RGBA{255, 255, 255, 255}) {
+		t.Errorf("embedded badge icon at (18,18) = %v, want white", c)
+	}
+	if c := img.RGBAAt(25, 55); c != (color.RGBA{0, 255, 0, 255}) {
+		t.Errorf("forwards-animated row at (25,55) = %v, want green", c)
+	}
+	// Title at 14px should have blue ink near y=10..26 and NOT overflow to y=60.
+	blueTitle, blueOverflow := 0, 0
+	for y := range 80 {
+		for x := 34; x < 140; x++ {
+			c := img.RGBAAt(x, y)
+			if c.B > 180 && c.R < 100 {
+				if y <= 32 {
+					blueTitle++
+				} else if y >= 45 {
+					blueOverflow++
+				}
+			}
+		}
+	}
+	if blueTitle == 0 || blueOverflow > 0 {
+		t.Errorf("title blue pixels: in header=%d, overflow below y=45=%d", blueTitle, blueOverflow)
 	}
 }

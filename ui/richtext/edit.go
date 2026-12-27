@@ -26,6 +26,7 @@ func (ed *editor) changed() {
 // attributes, as a step of undo (joining typing's when typing), and puts
 // the caret after it.
 func (ed *editor) replace(start, end int, s string, typing bool) {
+	defer ed.doc.naming("typing")()
 	d := ed.doc
 	d.lock()
 	attrs := typingAttributes(d.text, start, end)
@@ -75,6 +76,7 @@ func (ed *editor) replace(start, end int, s string, typing bool) {
 // does, and takes the selection it leaves.
 func (ed *editor) edit(fn func(e *Edit)) {
 	d := ed.doc
+	defer d.naming("typing")()
 	d.lock()
 	d.edit(false, fn)
 	d.coalesce = false
@@ -165,6 +167,7 @@ func unstyle(s *ParagraphStyle) {
 // list and an empty one leaves it, a heading ends at its end, and "```"
 // starts a block of code.
 func (ed *editor) enter() {
+	defer ed.doc.naming("typing")()
 	a, z := ed.selection()
 	p := ed.caretPara()
 	para := seqAt(ed.text.seq(), p)
@@ -218,24 +221,56 @@ func (ed *editor) enter() {
 	attrs := d.TypingAttributes()
 	caret := a + 1
 	d.lock()
-	d.edit(false, func(e *Edit) {
-		e.ReplaceString(a, z, "\n", attrs)
-		// The new paragraph: after the caret's, or before it at its start,
-		// as Notes keeps the item it moves down checked.
-		at := caret
-		if atStart {
-			at = caret - 1
-		}
-		e.FormatParagraphs(at, at, func(s *ParagraphStyle) {
-			if atEnd && s.Heading > 0 {
-				s.Heading = 0
+	keepTyping := true
+	var (
+		spans [][2]int
+		plain bool
+		ok    bool
+	)
+	if a != z {
+		spans, _, plain, ok = keepCells(d.text, a, z, "")
+	}
+	if ok {
+		d.edit(false, func(e *Edit) {
+			for k := len(spans) - 1; k >= 0; k-- {
+				e.ReplaceString(spans[k][0], spans[k][1], "", attrs)
 			}
-			s.Checked = false
+			if plain {
+				unrow(e, a)
+			}
+			if e.Text().ParagraphStyleAt(a).Row != NoRow {
+				keepTyping = false
+				tableEnterEdit(e, e.Text().paraAt(a))
+				return
+			}
+			e.ReplaceString(a, a, "\n", attrs)
+			e.FormatParagraphs(caret, caret, func(s *ParagraphStyle) {
+				s.Checked = false
+			})
+			d.anchor, d.caret = caret, caret
 		})
-		d.anchor, d.caret = caret, caret
-	})
-	keep := attrs
-	d.typing = &keep
+	} else {
+		d.edit(false, func(e *Edit) {
+			e.ReplaceString(a, z, "\n", attrs)
+			// The new paragraph: after the caret's, or before it at its start,
+			// as Notes keeps the item it moves down checked.
+			at := caret
+			if atStart {
+				at = caret - 1
+			}
+			e.FormatParagraphs(at, at, func(s *ParagraphStyle) {
+				if atEnd && s.Heading > 0 {
+					s.Heading = 0
+				}
+				s.Checked = false
+			})
+			d.anchor, d.caret = caret, caret
+		})
+	}
+	if keepTyping {
+		keep := attrs
+		d.typing = &keep
+	}
 	d.coalesce = false
 	d.unlock()
 	ed.reveal = true
@@ -454,6 +489,7 @@ func (ed *editor) editCommand(name string) bool {
 		}
 		return true
 	case "cut":
+		defer ed.doc.naming("cut")()
 		if a != z && !ed.opts.ReadOnly {
 			ed.c.Clipboard().SetData(clipboardData(ed.text.Slice(a, z)))
 			ed.deleteRange(a, z, false)
@@ -491,6 +527,7 @@ func (ed *editor) editCommand(name string) bool {
 // format the editor reads, or its plain text in the typing attributes when
 // matching the style.
 func (ed *editor) paste(matchStyle bool) {
+	defer ed.doc.naming("paste")()
 	cb := ed.c.Clipboard()
 	var t Text
 	ok := false
@@ -616,39 +653,47 @@ func firstCellEnd(line string) int {
 	return utf8.RuneCountInString(line)
 }
 
+// addRowEdit adds an empty row after row p, of as many cells as its table
+// has columns, and puts the caret in its first cell.
+func addRowEdit(e *Edit, p int) {
+	t := e.Text()
+	st := seqAt(t.seq(), p).style
+	n := rowColumns(st, strings.Count(lineOf(t, p), string(CellSeparator))+1)
+	pe := t.paraStart(p) + seqAt(t.seq(), p).n
+	e.ReplaceString(pe, pe, "\n"+strings.Repeat(string(CellSeparator), n-1), Attributes{})
+	e.FormatParagraphs(pe+1, pe+1, func(s *ParagraphStyle) {
+		s.Row, s.Columns, s.Heading, s.List = BodyRow, st.Columns, 0, NoList
+	})
+	e.Select(pe+1, pe+1)
+}
+
 // addRow adds an empty row after row p, of as many cells as its table
 // has columns, and puts the caret in its first cell.
 func (ed *editor) addRow(p int) {
-	st := seqAt(ed.text.seq(), p).style
-	n := rowColumns(st, strings.Count(lineOf(ed.text, p), string(CellSeparator))+1)
-	pe := ed.text.paraStart(p) + seqAt(ed.text.seq(), p).n
-	ed.edit(func(e *Edit) {
-		e.ReplaceString(pe, pe, "\n"+strings.Repeat(string(CellSeparator), n-1), Attributes{})
-		e.FormatParagraphs(pe+1, pe+1, func(s *ParagraphStyle) {
-			s.Row, s.Columns, s.Heading, s.List = BodyRow, st.Columns, 0, NoList
-		})
-		e.Select(pe+1, pe+1)
-	})
+	ed.edit(func(e *Edit) { addRowEdit(e, p) })
 }
 
-// tableEnter adds a row under the caret's; on an empty last row, it
-// leaves the table, as Enter on an empty item leaves its list.
-func (ed *editor) tableEnter() {
-	t := ed.text
-	p := t.paraAt(ed.caret)
+// tableEnterEdit adds a row under row p; on an empty last row, it leaves
+// the table, as Enter on an empty item leaves its list.
+func tableEnterEdit(e *Edit, p int) {
+	t := e.Text()
 	st := seqAt(t.seq(), p).style
 	last := p+1 >= t.ParagraphCount() || !sameTable(st, seqAt(t.seq(), p+1).style)
 	if last && strings.Trim(lineOf(t, p), string(CellSeparator)) == "" {
 		ps := t.paraStart(p)
 		n := seqAt(t.seq(), p).n
-		ed.edit(func(e *Edit) {
-			e.ReplaceString(ps, ps+n, "", Attributes{})
-			e.FormatParagraphs(ps, ps, func(s *ParagraphStyle) { s.Row, s.Columns = NoRow, "" })
-			e.Select(ps, ps)
-		})
+		e.ReplaceString(ps, ps+n, "", Attributes{})
+		e.FormatParagraphs(ps, ps, func(s *ParagraphStyle) { s.Row, s.Columns = NoRow, "" })
+		e.Select(ps, ps)
 		return
 	}
-	ed.addRow(p)
+	addRowEdit(e, p)
+}
+
+// tableEnter adds a row under the caret's; on an empty last row, it
+// leaves the table, as Enter on an empty item leaves its list.
+func (ed *editor) tableEnter() {
+	ed.edit(func(e *Edit) { tableEnterEdit(e, e.Text().paraAt(ed.caret)) })
 }
 
 // Command takes a command of the Edit or Format menu, as ui.TextClient's

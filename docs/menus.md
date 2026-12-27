@@ -442,6 +442,24 @@ The items of a tray's menu can show [icons](#icons), as a country's flag
 beside each server, and change as the items of any menu do: the menu
 shows their state the next time it opens.
 
+A menu that shows live state, as the latency of each server or a list
+sorted by use, is best made as it opens rather than pushed with `SetMenu`
+while it is closed: `OnMenuWillOpen` runs on the main thread as the menu
+opens, and the menu it sets is the one that shows.
+
+```go
+tray.OnMenuWillOpen(func() {
+	tray.SetMenu(buildMenu()) // items with the same IDs each time
+})
+```
+
+On macOS (as AppKit is about to show the menu) and Windows the menu waits
+for it. On Linux the panel shows the menu it has and asks the app as it
+opens it (dbusmenu's `AboutToShow`), then shows the changes: give the
+items made again the same `MenuItem.ID`, so that they keep their places
+and an open menu stays open. It isn't called for an icon without a menu;
+build a menu with `PopUpMenu` in `OnRightClick` for that.
+
 A title that shows a changing number, such as a network speed, should
 keep its width, or the item grows and shrinks and the icon and the items
 beside it move. On macOS the title's digits all have the same width, so a
@@ -482,6 +500,22 @@ Windows, where the user chooses which icons show on the taskbar rather
 than in its overflow, an icon with an `ID` keeps that choice, whatever
 order the app makes its icons in.
 
+`Tray.SetVisible(false)` hides an icon without destroying it, and
+`SetVisible(true)` shows it again; `Visible` reports which, and
+`OnVisibleChange` tells of every change. On macOS an icon made with
+`Removable` can also be taken out of the menu bar by the user, dragging it
+out with ⌘ held, as the system's own items can: the app keeps running,
+`OnVisibleChange` gets `false`, and the app can offer the icon back from a
+setting with `SetVisible(true)`. With an `ID`, macOS remembers it hidden
+at the next launch too, so check `Visible` once the icon is made. On
+Linux a hidden icon's status is Passive, which panels hide; on Windows it
+leaves the notification area.
+
+```go
+tray, _ := mygo.NewTray(mygo.TrayOptions{ID: "status", Icon: icon, Removable: true})
+tray.OnVisibleChange(func(visible bool) { settings.ShowInMenuBar.Set(visible) })
+```
+
 A template icon follows the menu bar by itself. An icon in color, as one
 drawing each of its measures in its own color, draws its ink for the bar
 it shows on: `Tray.Dark` reports whether that bar is dark (the macOS menu
@@ -494,6 +528,21 @@ draw := func() { tray.SetIcon(meterIcon(tray.Dark()), false) }
 tray.OnAppearanceChange(draw)
 draw()
 ```
+
+`SetIcon` draws the image 18 points tall on macOS. For another size, or a
+width that changes as the app runs, such as a sparkline of a rate,
+`Tray.SetIconSize(png, template, width, height)` draws it at that many points,
+whatever the PNG's pixel density; an empty `png` removes the image and leaves
+the title. Windows and Linux size tray icons themselves: there it is `SetIcon`.
+
+An icon with no title needs words for VoiceOver: `Tray.SetAccessibilityLabel`
+gives them (macOS; Windows reads the tooltip).
+
+`Tray.SetFileDropEnabled(true)` lets users drop files from Finder onto the icon
+(macOS), for a file shelf or a quick upload. `OnFileDragOver` tells when files
+are dragged over it or away, and the icon highlights meanwhile; `OnFileDrop`
+gets the files' paths. The files are copied, never moved: the app reads them
+where they are.
 
 `Tray.PopUpMenu` opens the menu set with `SetMenu` programmatically. On
 macOS, AppKit places it below the status item and highlights its button
@@ -514,15 +563,12 @@ every icon again, so an app never needs to rebuild its tray.
 A tray icon does not keep the app running: the app quits when its last
 window closes ([Quitting](app.md#quitting)). To close a window to the
 tray, hide it instead, which keeps the window and the app. A quit, as the
-tray menu's `RoleQuit`, starts before the windows close, so `OnClose` can
-tell the closes it makes from the user's:
+tray menu's `RoleQuit`, closes the windows too, and one kept open cancels
+it: `CloseEvent.Quitting` tells those closes from the user's:
 
 ```go
-var quitting bool // OnBeforeQuit and OnClose run on the main thread
-mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
-
 win.OnClose(func(e *mygo.CloseEvent) {
-	if !quitting {
+	if !e.Quitting {
 		e.PreventDefault()
 		win.Hide()
 	}
@@ -578,8 +624,8 @@ Modifiers:
 
 Keys:
 
-- a character: a letter, a digit or a sign such as `,` or `/` (`Plus` for
-  `+`);
+- a character: a letter, a digit or a sign such as `,` or `/` (`Comma` for
+  `,` and `Plus` for `+`);
 - `F1` to `F24`;
 - `Enter` (`Return`), `Tab`, `Space`, `Backspace`, `Delete` (`Del`),
   `Insert` (`Ins`), `Escape` (`Esc`);

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/uihook"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/ui"
 )
@@ -67,7 +68,7 @@ func click(t *testing.T, tt *ui.Tester, label string) {
 // chosen returns the title of the row chosen, as assistive technology
 // reads it.
 func chosen(tt *ui.Tester) string {
-	for _, n := range tt.Access().Nodes {
+	for _, n := range uihook.AccessTree(tt).Nodes {
 		if n.Role == ui.RoleListItem && n.States&platform.AccessSelected != 0 {
 			return n.Label
 		}
@@ -386,7 +387,7 @@ func TestActiveDescendant(t *testing.T) {
 	_, tt, _ := paletteTest(items)
 	click(t, tt, "Open palette")
 	focusLabel := func() string {
-		tree := tt.Access()
+		tree := uihook.AccessTree(tt)
 		for _, n := range tree.Nodes {
 			if n.ID == tree.Focus {
 				return n.Label
@@ -402,7 +403,7 @@ func TestActiveDescendant(t *testing.T) {
 		t.Fatalf("after Down, assistive technology's focus is on %q", got)
 	}
 	var field, list platform.AccessNode
-	for _, n := range tt.Access().Nodes {
+	for _, n := range uihook.AccessTree(tt).Nodes {
 		switch {
 		case n.Role == ui.RoleComboBox:
 			field = n
@@ -462,5 +463,42 @@ func TestPressesKeepTheField(t *testing.T) {
 	tt.Frame()
 	if len(*picked) != 1 || (*picked)[0] != "settings" {
 		t.Errorf("picked %v", *picked)
+	}
+}
+
+// The rows are as tall as the theme's text needs, following a theme set
+// while the palette is open, and the palette reads the theme tracked.
+func TestRowsFollowTheTheme(t *testing.T) {
+	s := NewState()
+	items := itemsOf(Item{ID: "open", Title: "Open File"}, Item{ID: "save", Title: "Save"})
+	var c *ui.Context
+	tt := ui.NewTester(func() {
+		c = ui.Current()
+		Palette(s, items, func(string) {})
+	}, 800, 600)
+	s.Open.Set(true)
+	tt.Frame()
+	row := func() float32 {
+		t.Helper()
+		r, ok := tt.Find("Open File")
+		r2, ok2 := tt.Find("Save")
+		if !ok || !ok2 {
+			t.Fatalf("rows not shown: %v", tt.Texts())
+		}
+		return r2.Y - r.Y
+	}
+	// The default text is 13 on macOS and 14 elsewhere.
+	if got, want := row(), max(48, c.Theme().FontSize*1.5+28); got != want {
+		t.Errorf("rows %v apart with the default theme's text of %v, want %v", got, c.Theme().FontSize, want)
+	}
+	th := *c.Theme()
+	th.FontSize = 30
+	c.SetTheme(&th)
+	tt.Frame()
+	if got, want := row(), float32(30*1.5+28); got != want {
+		t.Errorf("rows %v apart with text of 30, want %v", got, want)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
 	}
 }

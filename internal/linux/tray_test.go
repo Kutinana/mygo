@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -84,12 +84,21 @@ func TestTrayPixmapSizes(t *testing.T) {
 }
 
 type trayTestHandler struct {
-	clicks, rightClicks int
-	changed             func()
+	clicks, rightClicks, opens int
+	changed, willOpen          func()
 }
 
-func (h *trayTestHandler) Clicked()      { h.clicks++ }
-func (h *trayTestHandler) RightClicked() { h.rightClicks++ }
+func (h *trayTestHandler) Clicked()              { h.clicks++ }
+func (h *trayTestHandler) RightClicked()         { h.rightClicks++ }
+func (h *trayTestHandler) MenuWillOpen() {
+	h.opens++
+	if h.willOpen != nil {
+		h.willOpen()
+	}
+}
+func (h *trayTestHandler) FileDragOver(bool)     {}
+func (h *trayTestHandler) FilesDropped([]string) {}
+func (h *trayTestHandler) VisibleChanged(bool)   {}
 func (h *trayTestHandler) AppearanceChanged() {
 	if h.changed != nil {
 		h.changed()

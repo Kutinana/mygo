@@ -111,7 +111,8 @@ that compares two values, or nil to wake readers on every `Set`:
 tags := ui.NewSignalFunc([]string{"go"}, slices.Equal)
 ```
 
-Signals a component makes last as long as it does. State that outlives a
+A signal belongs to no one: it lasts as long as something holds it,
+whether a component made it or the app's model did. State that outlives a
 component, or that several share, goes in signals of the app's model,
 made once and passed to the components that show it:
 
@@ -166,6 +167,43 @@ shown := ui.NewMemoFunc(func() []string {
 	return out
 }, slices.Equal)
 ```
+
+A memo, unlike a signal, belongs to the component that made it, as its
+effects and bindings do, and goes with it: from then on it keeps its last
+value, and nothing that reads it hears of a change again. So a memo made
+in a view is not kept past it, on the model or on an object that several
+views share. A view made again (a `Show` turned on again, a `Dynamic`, a
+pane made anew as its focus changes) would read the memo of the view that
+went, and show its last value for good. Share the signals, and derive in
+each view that shows the value:
+
+```go
+type Thread struct {
+	Rows *ui.Signal[[]Row] // the model's, shared by every view of the thread
+}
+
+func transcript(th *Thread) {
+	// The view's own: each view of the thread makes one, which goes with it.
+	shown := ui.NewMemoFunc(func() []Row { return visible(th.Rows.Get()) }, slices.Equal)
+	ui.For(shown, func(r Row) string { return r.ID }, row)
+}
+```
+
+A derived value the model needs itself, apart from any view, is a memo
+made with the model, outside any component (not lazily by the first view
+that shows it): it belongs to no one, and lasts as long as the model
+holds it.
+
+Development builds report a memo used after the component that made it
+went: a read of it, by `Get` or `Peek`, with where it was read and where
+the memo was made, and a binding, effect or memo still depending on it
+once the teardown that disposed it ends, which no read would show, as its
+reader may have read it last before it went. The log and the inspector's
+**Issues** say where, and a `ui.Tester`'s `DisposedMemos()` returns them.
+A teardown that takes the memo with all its readers, a cleanup reading
+it, and the bindings of an element playing its Exit are not reported.
+If an exiting row comes back, a dependency it still has on the
+disposed memo is reported even without another read.
 
 Writes apply together: what an event handler's writes woke runs once, as
 the handler returns, and `ui.Flush()` applies it sooner when the rest of
@@ -228,6 +266,29 @@ signals (`c.Theme()`, `c.Preferences()`, `c.Zoom()`, `c.Modifiers()`,
 `c.Direction()`) are reported the same; `ui.Untrack(c.Theme)` reads one
 once on purpose.
 
+`Get` subscribes only what is running to subscribe: a binding, memo or
+effect, or a `Watch`'s compute. Anywhere else (a handler, a `Watch`'s
+apply, a goroutine's `Post`, a test) it reads the value now and is
+reported nowhere. So an accessor of the app's model reads with `Get`
+once, for every caller, rather than in a pair of a following and a
+peeking twin:
+
+```go
+// statusOf is machine name's status: followed where a memo or binding
+// calls it, read once in a handler, a Watch's apply or a test.
+func (a *App) statusOf(name string) string { return a.machines.Get()[name].Status }
+
+label := ui.NewMemo(func() string { return name + ": " + a.statusOf(name) }) // follows
+ui.Button("Check").OnClick(func() { check(name, a.statusOf(name)) })         // reads now
+```
+
+Called in a component's body, it reads once and is reported, which is
+what the report is for: bind it instead (`ui.Text(func() string { return
+a.statusOf(name) })`), or say the read is once with `Peek` or
+`ui.Untrack` at that place. MyGo does not export whether something is
+being tracked: an accessor that peeked when nothing tracks would read
+once in a body without the report.
+
 ## Structure that changes
 
 A plain `if` or `for` in a view runs once. Structure that changes as
@@ -260,7 +321,9 @@ ui.For(files, func(f File) string { return f.Path }, func(f File) {
 ```
 
 A row is given its item as a value, so a row whose item changed under
-the same key is made anew: changed as `==` says, or `reflect.DeepEqual`
+the same key is made anew: changed as its `Equal` method says
+(`func (T) Equal(T) bool`, or on `*T`, for a non-pointer `T`, as
+[stores](data.md#stores) use), otherwise `==`, or `reflect.DeepEqual`
 for items `==` can't compare, as a struct holding a slice, so an item
 equal to the one before keeps its row. **`ui.ForStore`** keeps the row
 instead: its rows are given the item's **store**, as Solid 2's `For`
@@ -339,6 +402,60 @@ ui.DynamicOn(page.Get, func(p Page) {
 Its function runs as a view's body does: a signal it reads with `Get`
 is reported as read untracked in development, as it never makes the
 elements anew. Read it with `Peek`, or bind it.
+
+A key is the same as `==` tells. For a key `==` does not compare, as the
+ids of the rows chosen, `ui.DynamicOnFunc` takes how to compare it:
+`ui.DynamicOnFunc(selected.Get, detailsView, slices.Equal)`. A pointer is
+the same only as itself:
+a memo returning a new pointer to the same contents (a copy of the
+model) keys a `DynamicOn` that makes everything it shows anew on each
+update, though nothing changed, and its sizes, scroll offsets and `Enter`
+poses start over with it. Key it by a value (an id, a page), or return
+the same pointer while nothing changed. Development builds count each
+remake where its `Dynamic` or `DynamicOn` was called: the inspector's
+**Issues** list one that makes more than 100 nodes anew time after time,
+and one whose key changed but prints the same, which a window with
+developer tools logs once; a `ui.Tester`'s `Remakes()` returns them all,
+for a test to budget ([testing](testing.md#work-budgets-and-untracked-reads)).
+
+A pointer key may follow identity on purpose, as a pane's header keyed
+by the pane's node beside another node that looks the same. Moving to a
+node that looks like the last, once or back and forth among a few, is a
+remake for a new key; only a key that goes to a new pointer printing as
+the last three times in a row, as a memo's copy does on each update, is
+reported as one that prints the same.
+
+### Moving an element
+
+`ReparentTo` moves an element, with what is inside it, to the end of
+another parent, and `ReparentBefore` before one of that parent's
+children. Nothing is made again: a text input keeps what was typed and
+its selection, a scroll view its offset, a focused control the focus,
+unless it moves into what is disabled or hidden.
+The next frame lays it out and paints it where it now is:
+
+```go
+var left, right, logs ui.Element
+ui.Row().Children(func() {
+	left = ui.Column().Children(func() {
+		logs = logPanel() // a filter field and a scrolled list
+	})
+	right = ui.Column()
+})
+
+ui.Button("Move to the right").OnClick(func() { logs.ReparentTo(right) })
+```
+
+Both report whether the element moved. A move stays in one window and
+one layer, and within the part of the view that comes and goes as one:
+an element can move inside a `For` row or a branch of a reactive `Show`
+or `Dynamic`, but not out of it nor into another, as that part would
+take it along when it goes. Make what moves outside them, and move it
+between parents made outside them too. Containers that place their own
+children, as a [Table](table.md), a [Form](form.md) or a
+[List](list.md), keep them; such a container moves as a whole. A
+[Toolbar](toolbar.md) takes controls in, before its overflow button,
+and gives its look to what comes in and takes it off what leaves.
 
 ## Events and handlers
 
@@ -466,6 +583,23 @@ go func() {
 Outside a view, `Window.Update` of package mygo does the same for a
 window. A goroutine that streams many values posts each; what the posts
 change runs before the next frame, so a burst of them paints once.
+
+Reading is no safer than writing: `Get` in a goroutine makes what the main
+thread runs at that moment follow the signal, and the app panics later, in
+code that did nothing wrong. Take the value before the goroutine starts, or
+read it in the `Post`:
+
+```go
+q := query.Get() // in the handler that starts it
+go func() {
+	got := search(q)
+	c.Post(func() { results.Set(got) })
+}()
+```
+
+Development builds log the line of a goroutine that reads or writes a
+signal, and the [inspector](inspector.md)'s Issues list it; `mygo vet`
+finds the ones it can see in the code.
 
 ## Development
 

@@ -33,8 +33,9 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/jsexpr"
 	"github.com/egoist/mygo/internal/wait"
+	"github.com/egoist/mygo/protocol"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -106,11 +107,14 @@ window.run = async () => {
 };
 </script></body></html>`
 
+var appRoutes = http.NewServeMux()
+
 func TestMain(m *testing.M) {
 	if os.Getenv("MYGO_E2E") == "" {
 		fmt.Println("skipping e2e tests; set MYGO_E2E=1 to run them in a desktop session")
 		os.Exit(0)
 	}
+	takeEarlyInput()
 	if mode := os.Getenv("MYGO_E2E_CLIPBOARD_PEER"); mode != "" {
 		clipboardPeer(mode)
 		return
@@ -147,8 +151,20 @@ func TestMain(m *testing.M) {
 		programName()
 		return
 	}
+	if os.Getenv("MYGO_E2E_FLATPAK_APP") == "1" {
+		flatpakApp()
+		return
+	}
+	if os.Getenv("MYGO_E2E_SHOW_INACTIVE_MAXIMIZED") == "1" {
+		showInactiveMaximized()
+		return
+	}
+	if kind := os.Getenv("MYGO_E2E_ACCESSORY_FULL_SCREEN"); kind != "" {
+		accessoryFullScreen(kind)
+		return
+	}
 	mygo.Bind(Greeter{}, probe, streams, Bench{})
-	mux := http.NewServeMux()
+	mux := appRoutes
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, page)
@@ -170,6 +186,8 @@ func TestMain(m *testing.M) {
 		io.WriteString(w, pipPage)
 	})
 	mux.HandleFunc("/session/", sessionPage)
+	mux.HandleFunc("/console/", consolePage)
+	mux.HandleFunc("/eval-errors", evalErrorsPage)
 	mux.HandleFunc("/cross-origin-frame", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, crossOriginFramePage)
@@ -181,7 +199,7 @@ func TestMain(m *testing.M) {
 	usePlugins(mux)
 	useBench(mux)
 	useSchemeStreams(mux)
-	if err := mygo.Protocol.Handle("app", mux); err != nil {
+	if err := protocol.Handle("app", mux); err != nil {
 		panic(err)
 	}
 	// Another scheme, so another origin than app:// (TestSchemeCORS).
@@ -204,7 +222,7 @@ func TestMain(m *testing.M) {
 		w.Header().Set("Content-Type", "text/javascript")
 		io.WriteString(w, `fetch("/data").then(r => r.text()).then(t => parent.postMessage("script, " + t, "*"), e => parent.postMessage("fetch failed: " + e, "*"))`)
 	})
-	if err := mygo.Protocol.Handle("assets", assets); err != nil {
+	if err := protocol.Handle("assets", assets); err != nil {
 		panic(err)
 	}
 	mygo.App.OnWindowAllClosed(func() {})
@@ -226,6 +244,21 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Exit(code)
+}
+
+// takeEarlyInput has WebView2's browser give a page the input that comes
+// before its first frame. Chromium holds back that frame of a page at an
+// http or https URL until it has something to show, and drops the input
+// that comes meanwhile without a word, that of the DevTools protocol
+// included: a test that clicks such a page as soon as its script ran lost
+// the click now and then. ChromeDriver starts Chrome with the same switch.
+// The processes the tests start inherit the variable, as a browser running
+// with other arguments refuses them its data.
+func takeEarlyInput() {
+	const name, flag = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--allow-pre-commit-input"
+	if args := os.Getenv(name); runtime.GOOS == "windows" && !strings.Contains(args, flag) {
+		os.Setenv(name, strings.TrimSpace(args+" "+flag))
+	}
 }
 
 // warmUp shows a page once before the tests, so that the first test to
@@ -574,6 +607,31 @@ func newWindow(t *testing.T, opts mygo.WindowOptions) *mygo.Window {
 	return w
 }
 
+func TestRuntimeName(t *testing.T) {
+	for _, name := range []string{"", "desktop", "__mygo", "location"} {
+		t.Run("name="+name, func(t *testing.T) {
+			w := newWindow(t, mygo.WindowOptions{Hidden: true, Page: mygo.PageOptions{
+				RuntimeName:   name,
+				PreloadScript: `window.atStart = window.desktop || window.mygo`,
+			}})
+			if err := w.Page().LoadURL("app://localhost/session/runtime"); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, w, "document.title === 'runtime'")
+			if name == "desktop" {
+				if mustEval(t, w, `window.atStart === window.desktop && !("mygo" in window)`) != true {
+					t.Fatal("the custom name should leave window.mygo free")
+				}
+			} else if mustEval(t, w, `window.atStart === window.mygo`) != true {
+				t.Fatal("empty and reserved names should use the default")
+			}
+			if got := mustEval(t, w, `window.atStart.call("Greeter.Greet", "page")`); got != "Hello, page!" {
+				t.Errorf("call through the runtime: %v", got)
+			}
+		})
+	}
+}
+
 func TestIPCAndProtocol(t *testing.T) {
 	w := newWindow(t, mygo.WindowOptions{Title: "IPC", Width: 400, Height: 300})
 	var dom atomic.Bool
@@ -729,6 +787,116 @@ func TestEvalForms(t *testing.T) {
 	var evalErr *mygo.EvalError
 	if _, err := w.Page().Eval("throw new Error('boom')"); !errors.As(err, &evalErr) || evalErr.Message != "boom" {
 		t.Errorf("Eval(throw) = %v", err)
+	}
+}
+
+// evalErrorsPage hears the errors and the violations of its Content
+// Security Policy (?csp, which allows its own script alone) that the page
+// is told of.
+func evalErrorsPage(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("csp") {
+		w.Header().Set("Content-Security-Policy", "script-src 'nonce-e2e'")
+	}
+	w.Header().Set("Content-Type", "text/html")
+	io.WriteString(w, `<!doctype html><title>`+r.URL.RawQuery+`</title><script nonce="e2e">
+window.heard = [];
+addEventListener("error", (e) => heard.push(e.message));
+document.addEventListener("securitypolicyviolation", (e) => heard.push("violation of " + e.effectiveDirective));
+</script>`)
+}
+
+// TestEvalStatementsRaiseNoError: Eval of statements tells the page of no
+// error, under a Content Security Policy that forbids eval too. WebKit
+// tells the page's error event of a script that does not compile ("Script
+// error.": the script has no URL), and Eval tries code as an expression
+// first, so it must not try code that cannot be one.
+func TestEvalStatementsRaiseNoError(t *testing.T) {
+	w := newWindow(t, mygo.WindowOptions{Hidden: true})
+	cases := []struct{ code, want string }{
+		{"1 + 1", "2"},
+		{"document.title;", "csp"},
+		{"const xs = [1, 2]; return xs.map(x => x * 3)", "[3 6]"},
+		{"let n = 0\nfor (const x of [1, 2, 3]) n += x\nreturn n", "6"},
+		{"if (document.title) { return 'if' }", "if"},
+		{"document.body.dataset.a = 'b'\ndocument.body.dataset.c = 'd'", "<nil>"},
+		{"await new Promise(r => setTimeout(r)); return 'later'", "later"},
+		{"window.runs = (window.runs || 0) + 1; if (runs > 1) throw new Error('ran twice')", "<nil>"},
+	}
+	for _, query := range []string{"no-csp", "csp"} {
+		if err := w.Page().LoadURL("app://localhost/eval-errors?" + query); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, w, fmt.Sprintf("document.title === %q && window.heard", query))
+		for _, c := range cases {
+			want := c.want
+			if want == "csp" {
+				want = query
+			}
+			v, err := w.Page().Eval(c.code)
+			if err != nil || fmt.Sprint(v) != want {
+				t.Errorf("%s: Eval(%q) = %v, %v; want %s", query, c.code, v, err, want)
+			}
+		}
+		var evalErr *mygo.EvalError
+		if _, err := w.Page().Eval("throw new Error('boom')"); !errors.As(err, &evalErr) || evalErr.Message != "boom" {
+			t.Errorf("%s: Eval(throw) = %v", query, err)
+		}
+		if got := mustEval(t, w, "document.body.dataset.a + document.body.dataset.c"); got != "bd" {
+			t.Errorf("%s: statements on two lines ran as %v", query, got)
+		}
+		if got := mustEval(t, w, "JSON.stringify(heard)"); got != "[]" {
+			t.Errorf("%s: the page heard %s", query, got)
+		}
+		// Code that compiles in neither form fails with the engine's
+		// SyntaxError, as it did.
+		if _, err := w.Page().Eval("return 1 +"); err == nil || errors.As(err, &evalErr) || !strings.HasPrefix(err.Error(), "SyntaxError") {
+			t.Errorf("%s: Eval of code that does not compile = %v", query, err)
+		}
+	}
+}
+
+// TestNotExpressionInTheEngine: what jsexpr.NotExpression tells cannot be
+// an expression does not compile as Eval's expression in the webview's
+// engine, so that Eval, which runs it as a function body at once, returns
+// what trying it would have.
+func TestNotExpressionInTheEngine(t *testing.T) {
+	b, err := os.ReadFile("../jsexpr/testdata/codes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codes []struct{ Code string }
+	if err := json.Unmarshal(b, &codes); err != nil {
+		t.Fatal(err)
+	}
+	var bodies, nots []string
+	for _, c := range codes {
+		// As Eval tries an expression.
+		expr := jsexpr.Expr(c.Code)
+		if jsexpr.NotExpression(expr) {
+			nots = append(nots, c.Code)
+			bodies = append(bodies, fmt.Sprintf(jsexpr.ExprForm, expr))
+		}
+	}
+	js, err := json.Marshal(bodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWindow(t, mygo.WindowOptions{Hidden: true})
+	w.Page().LoadHTML("<p>engine</p>", "")
+	waitFor(t, w, "document.querySelector('p')")
+	got, err := mygo.EvalAs[[]string](w.Page(), `((bodies) => bodies.map((b) => {
+	try { new (async function () {}).constructor(b); return "compiles" } catch (e) { return e.name }
+}))(`+string(js)+`)`)
+	if err != nil || len(got) != len(nots) {
+		t.Fatalf("compiling %d codes: %q, %v", len(nots), got, err)
+	}
+	for i, code := range nots {
+		if got[i] != "SyntaxError" {
+			t.Errorf("%q is no expression to jsexpr, but the engine says %s", code, got[i])
+		}
+	}
+	if len(nots) == 0 {
+		t.Error("no code to check")
 	}
 }
 
@@ -981,6 +1149,15 @@ func TestNativeGlassOverWebView(t *testing.T) {
 	if class := hitView(w, 200, 250); !strings.Contains(class, "WebView") {
 		t.Errorf("the view at the page is %q, not the web view", class)
 	}
+	// A window only shortened keeps the glass's place in the content, which
+	// the next frames don't place again: the glass stays at the top (#2927).
+	w.SetSize(400, 220)
+	eventually(t, "the window shortened", func() bool { return float64(w.ContentBounds().Height) < h-50 })
+	eventually(t, "the glass at the top of the shorter window", func() bool {
+		_, f, _, ok := nativeGlass(w)
+		nh := float64(w.ContentBounds().Height)
+		return ok && math.Abs(f[0]) <= 1 && math.Abs(f[1]-(nh-60)) <= 1 && math.Abs(f[2]-400) <= 1 && math.Abs(f[3]-60) <= 1
+	})
 	// The glass of an element that goes away is removed, not only hidden.
 	mygo.RunOnMain(func() { show.Set(false) })
 	eventually(t, "the glass removed", func() bool { class, _, _, ok := nativeGlass(w); return !ok || class == "" })
@@ -1170,10 +1347,10 @@ func TestFullScreenToolbar(t *testing.T) {
 
 // AppKit lays the title bar out again when the title or the appearance,
 // the application's or the window's own, changes, which must not move the
-// traffic lights back.
+// traffic lights back. The position wins over TitleBarHeight.
 func TestTrafficLightPosition(t *testing.T) {
 	w := newWindow(t, mygo.WindowOptions{Width: 400, Height: 240, TitleBarStyle: mygo.TitleBarHidden,
-		TrafficLightPosition: &mygo.Point{X: 18, Y: 19}})
+		TrafficLightPosition: &mygo.Point{X: 18, Y: 19}, TitleBarHeight: 40})
 	if _, _, ok := trafficLights(w); !ok {
 		t.Skip("only macOS windows have traffic lights")
 	}
@@ -1206,6 +1383,48 @@ func TestTrafficLightPosition(t *testing.T) {
 	placed("after the appearance changed")
 	setWindowAppearance(w, !mygo.Theme.IsDark())
 	placed("after the window took an appearance of its own")
+}
+
+// TitleBarHeight makes the title bar of macOS as tall, with the traffic
+// lights centered in it, where AppKit puts them across.
+func TestTitleBarHeightCentersTrafficLights(t *testing.T) {
+	var btnH float64
+	for _, c := range []struct {
+		style  mygo.TitleBarStyle
+		height int
+	}{
+		{mygo.TitleBarHidden, 40},
+		{mygo.TitleBarHidden, 41},
+		{mygo.TitleBarHidden, 10},
+		{mygo.TitleBarHiddenInset, 60},
+	} {
+		plain := newWindow(t, mygo.WindowOptions{Width: 400, Height: 240, TitleBarStyle: c.style})
+		x0, _, ok := trafficLights(plain)
+		if !ok {
+			t.Skip("only macOS windows have traffic lights")
+		}
+		w := newWindow(t, mygo.WindowOptions{Width: 400, Height: 240, TitleBarStyle: c.style, TitleBarHeight: c.height})
+		w.Page().LoadHTML("<title>Tall title bar</title>", "")
+		eventually(t, "the page's title", func() bool { return w.Title() == "Tall title bar" })
+		v, _ := mygo.EvalAs[[]float64](w.Page(), `(() => {
+			const s = getComputedStyle(document.documentElement);
+			return ["height", "controls-bottom"].map((k) => parseFloat(s.getPropertyValue("--mygo-titlebar-" + k)) || 0);
+		})()`)
+		x, y, _ := trafficLights(w)
+		if len(v) != 2 {
+			t.Fatalf("%v (%d): title bar vars %v", c.style, c.height, v)
+		}
+		if btnH == 0 {
+			btnH = v[1] - y
+		}
+		wantH := max(float64(c.height), btnH)
+		wantY := float64(max(0, (c.height-int(btnH))/2))
+		wantBottom := wantY + btnH
+		if btnH <= 0 || v[0] != wantH || v[1] != wantBottom || x != x0 || y != wantY {
+			t.Errorf("%v (%d): title bar [height, bottom]=%v, close button at (%v, %v): want [%v %v] and (%v, %v)",
+				c.style, c.height, v, x, y, wantH, wantBottom, x0, wantY)
+		}
+	}
 }
 
 // GTK gives frameless windows no resize borders, so the outer pixels of
@@ -1361,6 +1580,35 @@ func TestMinimizedWindowIsVisible(t *testing.T) {
 	eventually(t, "the window shown again", w.IsVisible)
 	w.Restore()
 	eventually(t, "the window restored", func() bool { return !w.IsMinimized() && w.IsVisible() })
+}
+
+// The page of a hidden or minimized window goes hidden and draws nothing,
+// so that its web view gives memory back, as a tray app's hidden window
+// should (#3521). WebView2 can't tell that its window is minimized: MyGo
+// tells it.
+func TestHiddenWindowPageIsHidden(t *testing.T) {
+	w := newWindow(t, mygo.WindowOptions{Width: 400, Height: 300})
+	w.Page().LoadHTML(`<p id="mark">page</p>`, "")
+	waitFor(t, w, `document.getElementById("mark") && document.visibilityState === "visible"`)
+	w.Hide()
+	waitFor(t, w, `document.visibilityState === "hidden"`)
+	// A hidden window's page can still be captured, and stays hidden.
+	png, err := w.CapturePage()
+	if err != nil || !strings.HasPrefix(string(png), "\x89PNG") {
+		t.Errorf("CapturePage of a hidden window: %d bytes, %v", len(png), err)
+	}
+	waitFor(t, w, `document.visibilityState === "hidden"`)
+	w.Show()
+	waitFor(t, w, `document.visibilityState === "visible"`)
+	if runtime.GOOS == "linux" {
+		return // Xvfb has no window manager to minimize windows
+	}
+	w.Minimize()
+	eventually(t, "the window minimized", w.IsMinimized)
+	waitFor(t, w, `document.visibilityState === "hidden"`)
+	w.Restore()
+	eventually(t, "the window restored", func() bool { return !w.IsMinimized() })
+	waitFor(t, w, `document.visibilityState === "visible"`)
 }
 
 func TestWindowGeometryAndState(t *testing.T) {
@@ -1850,6 +2098,16 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	wait.Until(t, what, cond)
 }
 
+// afterChange runs change on the main thread and waits for a frame drawn
+// after it, frames counting them (countFrames). It reads the count with
+// the change: read before it, a frame still on its way, as the one a drop
+// leaves, would pass for the one showing the change.
+func afterChange(t *testing.T, what string, frames *atomic.Int32, change func()) {
+	t.Helper()
+	before := onMain(func() int32 { change(); return frames.Load() })
+	eventually(t, what, func() bool { return frames.Load() > before })
+}
+
 // windowStateRuns numbers the runs of TestWindowState: the state file is
 // loaded once per process, so each run uses keys of its own.
 var windowStateRuns atomic.Int32
@@ -1887,6 +2145,26 @@ func TestWindowState(t *testing.T) {
 		b := w.Bounds()
 		return b.Width == 500 && b.Height == 400
 	})
+}
+
+// A window made maximized at the bounds of the work area, as a window
+// whose state was saved filling it comes back, stays maximized there: on
+// macOS it is at its standard frame already, which zoom: left (#3346).
+func TestMaximizedAtTheWorkArea(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("maximizing needs a window manager, which Xvfb lacks")
+	}
+	var work mygo.Rectangle
+	for _, d := range mygo.Screen.Displays() {
+		if d.Primary {
+			work = d.WorkArea
+		}
+	}
+	w := newWindow(t, mygo.WindowOptions{X: work.X, Y: work.Y, Width: work.Width, Height: work.Height, Maximized: true})
+	eventually(t, "a maximized window", w.IsMaximized)
+	if b := w.Bounds(); runtime.GOOS == "darwin" && b != work {
+		t.Errorf("bounds = %+v, want the work area %+v", b, work)
+	}
 }
 
 // TestCloseInFrame closes a window from its own content as it builds a
@@ -2006,6 +2284,12 @@ window.drag = (target, type, x, y) => {
   dt.items.add(new File(["hi"], "dropped.txt"));
   return !target.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, clientX: x, clientY: y }));
 };
+// As drag, of data by type instead of a file.
+window.dragData = (data, type, x, y) => {
+  const dt = new DataTransfer();
+  for (const t in data) dt.setData(t, data[t]);
+  return !document.body.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, clientX: x, clientY: y }));
+};
 </script></body>`, "")
 	waitFor(t, w, "window.drag")
 	expectDrop := func(want bool, what string) *mygo.FileDropEvent {
@@ -2061,6 +2345,26 @@ window.drag = (target, type, x, y) => {
 		t.Error("an unhandled file drop was not canceled")
 	}
 	expectDrop(true, "unhandled area")
+
+	// WebKitGTK since 2.50.3 hides the files from the page, which sees a URI
+	// list alone; links come with their text, and are the engine's.
+	if runtime.GOOS == "linux" {
+		setDroppedFiles(w, []string{path})
+		if canceled := eval(`dragData({ "text/uri-list": "", "text/html": "a" }, "dragover", 50, 200)`); canceled != true {
+			t.Error("a drag of hidden files was not accepted")
+		}
+		if canceled := eval(`dragData({ "text/uri-list": "", "text/html": "a" }, "drop", 50, 200)`); canceled != true {
+			t.Error("a drop of hidden files was not canceled")
+		}
+		if e := expectDrop(true, "hidden files"); len(e.Paths) != 1 || e.Paths[0] != path || e.X != 50 || e.Y != 200 {
+			t.Errorf("hidden files: %+v", e)
+		}
+		setDroppedFiles(w, []string{path})
+		if canceled := eval(`dragData({ "text/uri-list": "https://example.com/", "text/plain": "https://example.com/" }, "drop", 50, 200)`); canceled != false {
+			t.Error("a dropped link was canceled by the bridge")
+		}
+		expectDrop(false, "link")
+	}
 
 	// A drag that starts in the page is left alone.
 	setDroppedFiles(w, []string{path})
@@ -3827,7 +4131,7 @@ func TestContentWindowValueText(t *testing.T) {
 	volume, steps := ui.NewSignal(30.0), ui.NewSignal(3.0)
 	view := func() {
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Gap(10)).Draw(countFrames(&frames)).Children(func() {
-			ui.Slider(volume, 0, 100).Label("Volume").Access(func(n *platform.AccessNode) { n.Value = "30 percent" })
+			ui.Slider(volume, 0, 100).Label("Volume").Value("30 percent")
 			ui.Slider(steps, 0, 10).Label("Steps")
 		})
 	}
@@ -3942,6 +4246,46 @@ func TestContentWindowTyping(t *testing.T) {
 	compose(w, "にほん", 3, false)
 	compose(w, "日本", 0, true)
 	eventually(t, "the composed text", func() bool { return text() == "héllo日本" })
+}
+
+// TestContentWindowComposingCommittedOnBlur clicks a button while an input
+// method composes in a text input: the input commits what is composed
+// before the button's OnClick runs, and the input method, told to give the
+// composition up as the focus left, types it no second time (#4090).
+func TestContentWindowComposingCommittedOnBlur(t *testing.T) {
+	var frames atomic.Int32
+	msg := ui.NewSignal("")
+	var sent []string // on the main thread
+	view := func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Gap(20)).Draw(countFrames(&frames)).Children(func() {
+			ui.TextInput(msg).Style(style.Width(300))
+			ui.Button("Send").Style(style.Width(300)).OnClick(func() { sent = append(sent, msg.Peek()) })
+		})
+	}
+	state := func() (m string, s []string) {
+		mygo.RunOnMain(func() { m, s = msg.Peek(), slices.Clone(sent) })
+		return m, s
+	}
+	w := newWindow(t, mygo.WindowOptions{Title: "Composing", Width: 400, Height: 200, Content: ui.View(view)})
+	eventually(t, "a frame", func() bool { return frames.Load() > 0 })
+	if !clickAndType(w, 100, 34, "hi ") {
+		t.Skip("typing automation not available on this platform or input source")
+	}
+	eventually(t, "the typed text", func() bool { m, _ := state(); return m == "hi " })
+	if !compose(w, "にほん", 3, false) {
+		t.Skip("composing automation not available on this platform")
+	}
+	click(w, 100, 82)
+	eventually(t, "Send clicked", func() bool { _, s := state(); return len(s) > 0 })
+	if m, s := state(); m != "hi にほん" || s[0] != "hi にほん" {
+		t.Fatalf("sent %q, the input holds %q; want both %q", s[0], m, "hi にほん")
+	}
+	// Typed after it, at its end, the text has the composition once.
+	clickAndType(w, 300, 34, "!")
+	eventually(t, "the text typed after", func() bool { m, _ := state(); return strings.HasSuffix(m, "!") })
+	if m, _ := state(); m != "hi にほん!" {
+		t.Fatalf("the input holds %q, want %q", m, "hi にほん!")
+	}
 }
 
 // TestContentWindowComposingKeys presses Escape and Return in a dialog's
@@ -4203,9 +4547,7 @@ func TestContentWindow(t *testing.T) {
 		}
 	}
 
-	before := frames.Load()
-	mygo.RunOnMain(func() { label.Set("after") })
-	eventually(t, "a frame after the label changed", func() bool { return frames.Load() > before })
+	afterChange(t, "a frame after the label changed", &frames, func() { label.Set("after") })
 
 	if !click(w, 100, 50) {
 		t.Skip("click automation not available on this platform")

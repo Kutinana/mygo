@@ -45,6 +45,7 @@ func (el Element) TabStop(stop bool) Element {
 	if id := el.node(); id != 0 {
 		e := el.c.e
 		e.n(id).flags |= flagFocusable
+		e.hitDirty = true
 		e.x(id).noTab = !stop
 		if !stop {
 			e.skipTab = e.skipsTab
@@ -56,13 +57,15 @@ func (el Element) TabStop(stop bool) Element {
 // FocusGroup makes the elements inside the element that take the focus
 // one stop of Tab, as the controls of a toolbar, a radio group or a tab
 // list are: Tab moves the focus into the group, to the element of it that
-// had it last (else, in a group of role RoleRadioGroup or RoleTabList,
-// the one Checked, else the first), and on out of it; the arrows that o
-// names move it among them, round from the last to the first, and Home
-// and End to the first and the last. Horizontal is Left and Right (which
-// swap right to left), Vertical Up and Down, Horizontal|Vertical all
-// four. An element inside that takes those keys itself, as a slider or a
-// text input does, keeps them. Groups inside a group are part of it.
+// had it last, else the radio button or tab chosen, else the first (in a
+// group of role RoleRadioGroup or RoleTabList, to the one Checked first;
+// in a toolbar, never to the one chosen), and on out of it; the arrows
+// that o names move it among them, round from the last to the first,
+// and Home and End to the first and the last. Horizontal is Left and
+// Right (which swap right to left), Vertical Up and Down,
+// Horizontal|Vertical all four. An element inside that takes those keys
+// itself, as a slider or a text input does, keeps them. Groups inside a
+// group are part of it.
 //
 //	ui.Row().Role(ui.RoleToolbar).Label("Format").FocusGroup(ui.Horizontal).Children(func() {
 //		ui.Button("Bold").OnClick(bold)
@@ -71,13 +74,13 @@ func (el Element) TabStop(stop bool) Element {
 func (el Element) FocusGroup(o Orientation) Element {
 	if id := el.node(); id != 0 {
 		e := el.c.e
-		e.x(id).group = o
+		e.x(id).moreOf().group = o
 		if e.groupKeys == nil {
 			e.skipTab = e.skipsTab
 			e.groupKeys = e.focusGroupKey
 			e.focusMoved = append(e.focusMoved, func(_, to nodeID) {
 				if g := e.focusGroupOf(to); g != 0 {
-					e.x(g).stop = to
+					e.x(g).moreOf().stop = to
 				}
 			})
 		}
@@ -89,7 +92,7 @@ func (el Element) FocusGroup(o Orientation) Element {
 func (e *engine) focusGroupOf(id nodeID) nodeID {
 	g := nodeID(0)
 	for p := id; p != 0; p = e.n(p).parent {
-		if x := e.ext[p]; x != nil && x.group != 0 && p != id {
+		if x := e.ext[p]; x != nil && x.more.group != 0 && p != id {
 			g = p
 		}
 	}
@@ -112,19 +115,18 @@ func (e *engine) groupMembers(g nodeID) []nodeID {
 		if id != g && n.flags&(flagFocusable|flagTextInput) != 0 {
 			items = append(items, id)
 		}
-		for c := n.first; c != 0; c = e.n(c).next {
-			walk(c)
-		}
+		e.eachChildInOrder(id, walk)
 	}
 	walk(g)
 	return items
 }
 
 // groupEntry returns the element of the focus group g Tab moves the focus
-// to: the one that had it last, the one checked, or the first; in a radio
-// group or a tab list, the one checked first; in a toolbar, the one that
-// had it last or the first. One Tab does not stop at (TabStop(false)) is
-// never it.
+// to: in a radio group or a tab list, the one checked first; in a
+// toolbar, the one that had it last or the first; in another group, the
+// one that had it last, the radio button or tab chosen (not a check box
+// or a toggle that is on), or the first. One Tab does not stop at
+// (TabStop(false)) is never it.
 func (e *engine) groupEntry(g nodeID) nodeID {
 	members := e.groupMembers(g)
 	members = slices.DeleteFunc(members, func(id nodeID) bool { return e.ext[id] != nil && e.ext[id].noTab })
@@ -132,21 +134,28 @@ func (e *engine) groupEntry(g nodeID) nodeID {
 		return 0
 	}
 	x := e.ext[g]
+	chooses := x.role == platform.RoleRadioGroup || x.role == platform.RoleTabList
 	checked := nodeID(0)
 	for _, m := range members {
-		if e.n(m).state&stateChecked != 0 {
+		if e.n(m).state&stateChecked != 0 && (chooses || e.chosen(m)) {
 			checked = m
 			break
 		}
 	}
-	chooses := x.role == platform.RoleRadioGroup || x.role == platform.RoleTabList
-	if x.stop != 0 && slices.Contains(members, x.stop) && (checked == 0 || !chooses) {
-		return x.stop
+	if x.more.stop != 0 && slices.Contains(members, x.more.stop) && (checked == 0 || !chooses) {
+		return x.more.stop
 	}
 	if checked != 0 && x.role != platform.RoleToolbar {
 		return checked
 	}
 	return members[0]
+}
+
+// chosen reports whether id is a radio button or a tab, whose being
+// checked makes it where Tab enters its group.
+func (e *engine) chosen(id nodeID) bool {
+	x := e.ext[id]
+	return x != nil && (x.role == platform.RoleRadio || x.role == platform.RoleTab)
 }
 
 // focusGroupKey moves the focus among the elements of the focused one's
@@ -156,7 +165,7 @@ func (e *engine) focusGroupKey(k KeyEvent) bool {
 	if g == 0 || k.Mods != 0 {
 		return false
 	}
-	o := e.ext[g].group
+	o := e.ext[g].more.group
 	members := e.groupMembers(g)
 	at := slices.Index(members, e.focused)
 	n := len(members)
@@ -208,9 +217,12 @@ func (el Element) FocusBind[T comparable](sig *Signal[T], value T) Element {
 	}
 	e := el.c.e
 	e.n(id).flags |= flagFocusable
+	e.hitDirty = true
 	b := focusBindingOf(e, sig)
 	for _, m := range b.members {
-		if m.value == value && m.el.node() != 0 {
+		// One a Dynamic making its elements anew replaces is still bound
+		// until the run went through: this element takes its place.
+		if m.value == value && m.el.node() != 0 && !e.replaced(m.el.node()) {
 			panic("ui: FocusBind value bound twice to one signal")
 		}
 	}
@@ -342,7 +354,7 @@ func (b *focusBinding[T]) request() {
 	e := b.e
 	want := b.sig.Peek()
 	for _, m := range b.members {
-		if m.value != want {
+		if m.value != want || e.replaced(m.el.node()) {
 			continue
 		}
 		id := m.el.node()
@@ -524,15 +536,14 @@ func (e *engine) leadsTo(id, target nodeID) bool {
 
 // FocusTakesText reports whether the element with the keyboard focus
 // takes text, typed or composed: a text input or a text area, or an
-// editor of rich text or code, that is not read only. It is the web's
-// guard of single-key shortcuts (isContentEditable, an input or a
-// textarea): a command palette's letter steps aside while a field takes
-// it as text.
+// editor of rich text or code, that is not read only. Shortcuts and
+// OnShortcut of keys that type step aside while it is true; it is the
+// guard of other handlers of such keys, as the web's (isContentEditable,
+// an input or a textarea): a list's OnKey picking the row a letter
+// starts leaves the letter to the filter field inside it.
 //
-//	ui.Shortcut(0, ui.KeyK, func() {
-//		if !ui.Current().FocusTakesText() {
-//			palette.Set(true)
-//		}
+//	list.OnKey(func(k ui.KeyEvent) bool {
+//		return !ui.Current().FocusTakesText() && typeAhead(k)
 //	})
 //
 // It is false while the window does not have the keyboard.
@@ -551,4 +562,41 @@ func (c *Context) FocusTakesText() bool {
 	active := false
 	e.handle(func() { active = ed.inputState().Active })
 	return active
+}
+
+// FocusSelectsText reports whether the element with the keyboard focus is
+// text the user can select but not edit: a Selectable text or container,
+// or a text input or an editor that is read only. A press on it leaves the
+// focus there, and Copy and Select All are its own: an app that moves the
+// focus after a click, as to the control nearest to it, leaves it where
+// this is true. Unlike FocusTakesText, it does not ask whether the window
+// has the keyboard.
+func (c *Context) FocusSelectsText() bool {
+	e := c.e
+	if e.focused == 0 || e.disabledIn(e.focused, 0) {
+		return false
+	}
+	if e.scopeOfText(e.focused) != nil {
+		return true // a text of a Selectable container
+	}
+	switch cm := e.commanderOf(e.focused).(type) {
+	case *selScope:
+		return cm.made && !cm.off
+	case *textNode:
+		return cm.selectable
+	case *textEdit:
+		return cm.readOnly
+	case TextInputOptions:
+		return cm.ReadOnly()
+	}
+	return false
+}
+
+// FocusInOverlay reports whether the element with the keyboard focus is in
+// an open overlay: a menu, a popover or a dialog, which gives the focus
+// back as it closes. An app that moves the focus after a click, as to the
+// control nearest to it, leaves it where this is true: the click may have
+// opened what has it.
+func (c *Context) FocusInOverlay() bool {
+	return c.e.focused != 0 && c.e.layerIndex(c.e.focused) >= 0
 }

@@ -85,6 +85,9 @@ its edge facing the anchor, unless its style sets `OriginX` or
   before the dialog). Clicking outside a `Popover` closes it and lets the
   click reach what is underneath (clicking the anchor itself does not
   double-toggle it). `Select` popups and menus swallow the outside click.
+  `Placement.SwallowOutside` makes any panel it places take the click that
+  dismisses it: it reaches neither the control under it nor the dialog the
+  panel opened in, which stays open.
   When a popover closes while holding focus, focus returns to the previous
   element.
 
@@ -143,7 +146,10 @@ methods of its elements:
   press go on to what is under it: a popover closes so.
 - `OverlayShortcut(mods, key, fn)` takes a key wherever the focus is,
   the overlay on top first and before the window's shortcuts: Escape
-  closes the topmost overlay so.
+  closes the topmost overlay so. An inert overlay, which ignores input
+  and is hidden from screen readers (`IgnoreInput` and `AccessHidden`), as
+  a popover still drawn as it closes, takes none: the key goes to the one
+  under it. A tooltip, which ignores input alone, still closes on Escape.
 - `Modal()` makes the element a modal backdrop, as `DialogBase`'s: the
   focus moves into it, Tab goes round inside it, the window's shortcuts
   made outside it wait, the pointer reaches nothing below it, and

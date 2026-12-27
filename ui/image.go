@@ -45,11 +45,15 @@ type Bitmap struct {
 	chroma   []byte
 	// remake makes the pixels again after ReleasePixels: it decodes again
 	// the data DecodeBitmap decoded, or converts again the image a bitmap
-	// NewBitmap made was made of, once ReleasePixels took it (source). It
+	// NewBitmap made was made of, once ReleasePixels took it (source), or
+	// calls the restore of ReleasePixelsWith. It
 	// is nil for canvases' bitmaps and ones Update changed, which keep
 	// their pixels. A function, so that apps that decode no bitmap do not
 	// link decoding.
 	remake func() (*scene.Image, error)
+	// kept says Update or a frame of video gave the bitmap a picture of
+	// its own, whose pixels it keeps: ReleasePixelsWith leaves them.
+	kept bool
 	// source returns the image NewBitmap converted while the app keeps
 	// it, and nil once it no longer does: a weak reference, which keeps
 	// nothing, for ReleasePixels to convert it again from. nil for an
@@ -458,10 +462,8 @@ func (st *imageState) resize(src ImageSource) {
 // view has Bitmap.Update paint the image again, while it shows src.
 func (st *imageState) view(src ImageSource) {
 	if b, ok := src.(*Bitmap); ok && b != nil {
-		for _, v := range b.views {
-			if v == st.el {
-				return
-			}
+		if slices.Contains(b.views, st.el) {
+			return
 		}
 		b.views = append(b.views, st.el)
 	}
@@ -475,12 +477,23 @@ func (st *imageState) unview(src ImageSource) {
 	}
 }
 
+// displaySize fits video with non-square pixels without changing the
+// source rectangle in the decoded image.
+func (b *Bitmap) displaySize() [2]float32 {
+	if b.img != nil && b.img.Surface != nil {
+		if d := b.img.Surface.DisplaySize; d[0] > 0 && d[1] > 0 {
+			return d
+		}
+	}
+	return [2]float32{float32(b.w), float32(b.h)}
+}
+
 // sizeOf returns the size of src, none for nil.
 func sizeOf(src ImageSource) [2]float32 {
 	switch s := src.(type) {
 	case *Bitmap:
 		if s != nil {
-			return [2]float32{float32(s.w), float32(s.h)}
+			return s.displaySize()
 		}
 	case *SVG:
 		if s != nil {
@@ -703,12 +716,13 @@ func (p *Painter) Image(src ImageSource, box Rect, fit Fit) {
 			return
 		}
 		iw, ih := float32(s.w), float32(s.h)
-		dst := p.fitted(box, iw, ih, fit)
+		size := s.displaySize()
+		dst := p.fitted(box, size[0], size[1], fit)
 		img, pixelated := s.img, s.pixelated
 		if d := p.snap(dst); d.W > 0 && d.H > 0 {
 			// Far smaller than its pixels, a level of it, as smooth; any
 			// smaller than its pixels, smooth, not pixelated.
-			shrink := min(iw/d.W, ih/d.H)
+			shrink := p.shrink(iw, ih, dst)
 			if shrink > 1 {
 				pixelated = false
 			}
@@ -734,9 +748,16 @@ func (p *Painter) Image(src ImageSource, box Rect, fit Fit) {
 			c := p.e.theme.Resolve(p.imageCurrent)
 			current = color.NRGBA{c.R, c.G, c.B, c.A}
 		}
-		img := p.e.picture(s, pictureKey{doc: s.doc, w: w, h: h, dark: s.darkIn(p.e.theme.Dark), stretch: fit == FillBox}, current)
+		img := p.e.picture(s, pictureKey{doc: s.doc, w: w, h: h, dark: s.darkIn(p.e.theme.Dark), stretch: fit == FillBox, current: current}, p.at)
 		p.image(img, box, dst, float32(w), float32(h), false)
 	}
+}
+
+// shrink returns how many times smaller than its w×h pixels a picture shows
+// at dst: by dst's size alone, whose snapped one is a pixel more or less as
+// it moves, without what float32's rounding leaves 4 times short of 4.
+func (p *Painter) shrink(w, h float32, dst Rect) float32 {
+	return round(min(w/(dst.W*p.scale), h/(dst.H*p.scale))*1024) / 1024
 }
 
 // image paints img, iw×ih in its pixels, at dst, clipped to box.
@@ -751,51 +772,95 @@ func (p *Painter) image(img *scene.Image, box, dst Rect, iw, ih float32, pixelat
 	}
 	sx, sy := iw/d.W, ih/d.H
 	src := scene.Rect{X: (shown.X - d.X) * sx, Y: (shown.Y - d.Y) * sy, W: shown.W * sx, H: shown.H * sy}
-	op := scene.Op{Kind: scene.OpImage, Rect: shown, Image: img, Src: src, Pixelated: pixelated, Grayscale: p.imageGray}
+	op := scene.Op{Kind: scene.OpImage, Rect: shown, ImageIdx: p.s.AddImage(img), Src: src, Pixelated: pixelated, Grayscale: p.imageGray}
 	if p.imageRadii != [4]float32{} {
 		op.Radii, op.Continuous = p.pixelRadii(p.imageRadii), continuousCorners
 	}
 	p.add(op)
 }
 
-// pictureKey identifies the picture of an SVG drawn w×h pixels: of its
-// document, which the copies WithDark makes share, in a scheme.
+// pictureKey identifies the picture of an SVG drawn w×h pixels, with
+// current for its currentColor: of its document, which the copies
+// WithDark makes share, in a scheme.
 type pictureKey struct {
 	doc           *svg.Doc
 	w, h          int
 	dark, stretch bool
+	current       color.NRGBA
 }
 
-// picture is the picture of an SVG at a size, and the currentColor it
-// was drawn with.
+// picture is the picture of an SVG at a size in a color, the element
+// that drew it, and whether others show it too.
 type picture struct {
-	img     *scene.Image
-	current color.NRGBA
+	img    *scene.Image
+	by     nodeID
+	shared bool
+	// used is the frame that last painted it (sweepPictures).
+	used uint64
 }
 
-// picture returns the picture of SVG s at a size, with current for its
-// currentColor, drawing it once: again, in its texture, when current
-// changes.
-func (e *engine) picture(s *SVG, k pictureKey, current color.NRGBA) *scene.Image {
+// pictureOf is an element's picture of an SVG at a size, in whatever
+// color: its key's current is zero.
+type pictureOf struct {
+	k  pictureKey
+	by nodeID
+}
+
+// picture returns the picture of SVG s at a size in a color for element
+// by, drawing it once. By's own picture in another color, which no other
+// element shows, is drawn again in its texture; one others show stays as
+// it is, as frames may copy them without drawing them again.
+func (e *engine) picture(s *SVG, k pictureKey, by nodeID) *scene.Image {
 	if e.pictures == nil {
 		e.pictures = map[pictureKey]*picture{}
+		e.picturesBy = map[pictureOf]pictureKey{}
 	}
-	pic, ok := e.pictures[k]
-	if ok && pic.current == current {
+	now := uint64(e.stats.Frames)
+	if pic, ok := e.pictures[k]; ok {
+		if pic.by != by {
+			pic.shared = true
+		}
+		pic.used = now
 		return pic.img
 	}
-	if !ok {
-		pic = &picture{img: scene.NewImageRGBA(k.w, k.h, make([]byte, k.w*k.h*4))}
-		e.pictures[k] = pic
-	} else {
+	e.sweepPictures(now)
+	of := pictureOf{k, by}
+	of.k.current = color.NRGBA{}
+	pic := &picture{by: by, used: now}
+	if old, ok := e.picturesBy[of]; ok && e.pictures[old] != nil && e.pictures[old].by == by && !e.pictures[old].shared {
+		pic = e.pictures[old]
+		delete(e.pictures, old)
 		clear(pic.img.Pix)
+	} else {
+		pic.img = scene.NewImageRGBA(k.w, k.h, make([]byte, k.w*k.h*4))
 	}
-	pic.current = current
-	o := s.options(current, k.dark, e.text)
+	e.pictures[k], e.picturesBy[of] = pic, k
+	o := s.options(k.current, k.dark, e.text)
 	o.Stretch = k.stretch
 	k.doc.Draw(&image.RGBA{Pix: pic.img.Pix, Stride: k.w * 4, Rect: image.Rect(0, 0, k.w, k.h)}, o)
 	pic.img.Changed()
 	return pic.img
+}
+
+// sweepPictures forgets the pictures no frame painted lately, as the
+// colors a color's transition went through, once there are many: those
+// an element still shows stay in its scene, and are drawn again if it
+// paints again.
+func (e *engine) sweepPictures(now uint64) {
+	if len(e.pictures) < e.picturesMax {
+		return
+	}
+	for k, pic := range e.pictures {
+		if pic.used+2 < now {
+			delete(e.pictures, k)
+		}
+	}
+	for of, k := range e.picturesBy {
+		if pic := e.pictures[k]; pic == nil || pic.by != of.by {
+			delete(e.picturesBy, of)
+		}
+	}
+	e.picturesMax = max(2*len(e.pictures), 32)
 }
 
 var svgSeed = maphash.MakeSeed()
@@ -837,7 +902,7 @@ func (p *Painter) Icon(s *SVG, r Rect, c style.Color) {
 	}
 	start := int32(len(p.s.Glyphs))
 	c = c.Alpha(p.opacity)
-	p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{X: d.X, Y: d.Y, W: float32(gi.W), H: float32(gi.H), U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H, Color: sceneColor(c)})
+	p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{X: d.X, Y: d.Y, W: float32(gi.W), H: float32(gi.H), U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H, Color: sceneColor(c), Shape: true})
 	p.s.Ops = append(p.s.Ops, scene.Op{Kind: scene.OpGlyphs, Start: start, End: start + 1, Transform: p.xf})
 }
 
@@ -864,7 +929,7 @@ func (p *Painter) ImageRegion(b *Bitmap, src, dst Rect, opts ...ImageOptions) {
 	// Far smaller than its pixels, a level of the bitmap, as smooth.
 	img, pixelated := b.img, b.pixelated
 	sr := scene.Rect{X: src.X, Y: src.Y, W: src.W, H: src.H}
-	if shrink := min(src.W/d.W, src.H/d.H); shrink > 1 {
+	if shrink := p.shrink(src.W, src.H, dst); shrink > 1 {
 		pixelated = false
 		if shrink >= 2 {
 			img = b.smaller(shrink)
@@ -886,7 +951,7 @@ func (p *Painter) ImageRegion(b *Bitmap, src, dst Rect, opts ...ImageOptions) {
 			tint = sceneColor(p.e.theme.Resolve(o.Tint))
 		}
 	}
-	p.add(scene.Op{Kind: scene.OpImage, Rect: d, Image: img, Src: sr, Color: tint, Pixelated: pixelated})
+	p.add(scene.Op{Kind: scene.OpImage, Rect: d, ImageIdx: p.s.AddImage(img), Src: sr, Color: tint, Pixelated: pixelated})
 }
 
 // outOfView reports whether d, in device pixels before the painter's

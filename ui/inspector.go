@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/internal/gridlayout"
@@ -39,7 +40,15 @@ import (
 // window skips its own layers. Its own frames, which follow each frame of
 // the view, are not counted in the Performance tab.
 
-func init() { inspectorAttach = attachInspector }
+func init() {
+	inspectorAttach = attachInspector
+	inspRemakes = func(e *engine) *remakeLog {
+		if in, ok := e.insp.(*inspector); ok {
+			return in.remakes
+		}
+		return nil
+	}
+}
 
 // inspectorBuilt says the build has the inspector: without it
 // (inspector_off.go), the engine's calls of it are left out whole.
@@ -181,19 +190,23 @@ type inspector struct {
 
 	// issues are what the Issues tab lists; dupes the keys given twice
 	// that the last walk of the tree found; untrackedFrom the first of
-	// untrackedReads (a Tester's) that are this window's.
-	issues        *Signal[[]string]
-	dupes         []string
-	untrackedFrom int
+	// untrackedReads (a Tester's) that are this window's, and
+	// disposedFrom of disposedMemos.
+	issues                      *Signal[[]string]
+	dupes                       []string
+	untrackedFrom, disposedFrom int
 
 	// lit fingerprints what the overlay painted, which it paints again
 	// when it changed.
 	lit string
+
+	// remakes counts what the view's Dynamics make anew (remakes.go).
+	remakes *remakeLog
 }
 
 // attachInspector gives a window whose developer tools are on its
-// inspector, and reports signals read outside bindings and written in
-// owned scopes.
+// inspector, and reports signals read outside bindings, written in owned
+// scopes and used off the main thread.
 func attachInspector(h *windowHost) {
 	if !h.conn.DevTools {
 		return
@@ -208,6 +221,17 @@ func attachInspector(h *windowHost) {
 	}
 	if reactive.StoreWrittenOutside == nil {
 		reactive.StoreWrittenOutside = inspectStoreWrite
+	}
+	if reactive.DisposedRead == nil {
+		reactive.DisposedRead = inspectDisposedRead
+	}
+	if reactive.DisposedDepended == nil {
+		reactive.DisposedDepended = inspectDisposedDepended
+	}
+	if reactive.UsedOffMain == nil && runtime.GOOS != "js" {
+		// Not in browsers, whose one thread runs a goroutine only while
+		// the main one waits, never in the middle of the graph's work.
+		reactive.UsedOffMain = inspectOffMain
 	}
 	if reportStatic == nil {
 		reportStatic = inspectStatic
@@ -233,6 +257,13 @@ func newInspector(e *engine) *inspector {
 	in.sourceOf = in.source
 	in.find = inspFind{open: NewSignal(false), query: NewSignal(""), current: NewSignal(0), count: NewSignal(0)}
 	e.insp = in
+	// A Tester's counts what its Dynamics make anew; a window's logs and
+	// lists the places that remake too much.
+	if in.remakes = e.remakeLog(); in.remakes == nil {
+		in.remakes = newRemakeLog(e)
+		in.remakes.warn = logRemake
+	}
+	in.remakes.mine = in.mine
 	return in
 }
 
@@ -655,14 +686,14 @@ func (in *inspector) walk(rows []inspRow, id nodeID, depth int) []inspRow {
 	}
 	var keys map[any]bool
 	for c := n.first; c != 0; c = e.n(c).next {
-		if x := e.ext[c]; x != nil && x.key != nil && reflect.TypeOf(x.key).Comparable() {
+		if k := e.nodeKey(c); k != nil && reflect.TypeOf(k).Comparable() {
 			if keys == nil {
 				keys = map[any]bool{}
 			}
-			if keys[x.key] {
-				in.dupes = append(in.dupes, fmt.Sprintf("Two elements in <%s> have the key %v: one of them is not found by it", name, x.key))
+			if keys[k] {
+				in.dupes = append(in.dupes, fmt.Sprintf("Two elements in <%s> have the key %v: one of them is not found by it", name, k))
 			}
-			keys[x.key] = true
+			keys[k] = true
 		}
 		rows = in.walk(rows, c, depth+1)
 	}
@@ -698,10 +729,10 @@ func (in *inspector) flowKids(id nodeID) int {
 func (in *inspector) attrs(id nodeID) string {
 	e := in.e
 	var b strings.Builder
+	if k := e.namedKey(id); k != nil {
+		fmt.Fprintf(&b, " key=%q", fmt.Sprint(k))
+	}
 	if x := e.ext[id]; x != nil {
-		if x.key != nil {
-			fmt.Fprintf(&b, " key=%q", fmt.Sprint(x.key))
-		}
 		if x.label != "" && e.n(id).kind != kindText && !in.labelShown(id, x.label) {
 			fmt.Fprintf(&b, " label=%q", clip(x.label, 30))
 		}
@@ -875,13 +906,17 @@ func (in *inspector) styled(id nodeID, s uint32) uint32 {
 
 // keepStyles keeps the styles the edits hold: those under them, and
 // those they made.
-func (in *inspector) keepStyles(keep func(uint32)) {
+func (in *inspector) keepStyles(t *styleTable) {
 	for _, ed := range in.edits {
-		keep(ed.orig)
-		keep(ed.made)
-		keep(ed.madeOf)
+		t.keep(&ed.orig)
+		t.keep(&ed.made)
+		t.keep(&ed.madeOf)
 	}
 }
+
+// keepsStyles reports whether the inspector keeps ids of styles: those
+// of its edits.
+func (in *inspector) keepsStyles() bool { return len(in.edits) != 0 }
 
 // setEdits sets the changes of the Styles tab to id's style, and applies
 // them.
@@ -1010,6 +1045,24 @@ func inspectUntracked() {
 	u.seen[at]++
 }
 
+// inspStrayPlaces are the places that placed a scroll container's child
+// from outside it, each logged once.
+var inspStrayPlaces map[string]bool
+
+// inspectStrayPlace logs, once for each place, an Element.Place of a
+// scroll container's child by a Placer outside the container.
+func inspectStrayPlace() {
+	at := untrackedAt()
+	if at == "" || inspStrayPlaces[at] {
+		return
+	}
+	if inspStrayPlaces == nil {
+		inspStrayPlaces = map[string]bool{}
+	}
+	inspStrayPlaces[at] = true
+	log.Printf("mygo: %s places the child of a scroll container from a Placer outside it: the container does not scroll over it, and lays it out again as its style says (place the scroll container, and give its child a Placer of its own)", at)
+}
+
 // inspOwnedWrites are the places that wrote signals in owned scopes, in
 // windows: each once, in order, with how many times.
 var inspOwnedWrites struct {
@@ -1054,6 +1107,57 @@ func inspectOwnedWrite() {
 	u.seen[at]++
 }
 
+// inspOffMain are the places that used signals on goroutines of their own,
+// once windows showed: each once, in order. Those goroutines add to it.
+var inspOffMain struct {
+	sync.Mutex
+	seen  map[inspOffMainUse]bool
+	order []inspOffMainUse
+}
+
+type inspOffMainUse struct {
+	at    string
+	write bool
+}
+
+func (u inspOffMainUse) String() string {
+	if u.write {
+		return "A signal is written on a goroutine at " + u.at + ": signals belong to the main thread, and the app may panic later, anywhere in MyGo."
+	}
+	return "A signal is read on a goroutine at " + u.at + ": signals belong to the main thread, and the app may panic later, anywhere in MyGo."
+}
+
+// inspectOffMain reports whether a signal is used on another goroutine
+// than the main one, and notes, and logs once, where.
+func inspectOffMain(write bool) bool {
+	h := windowsMain.Load()
+	if h == nil || h.isMain() {
+		return false
+	}
+	at := untrackedAt()
+	if at == "" {
+		return true
+	}
+	x := inspOffMainUse{at, write}
+	u := &inspOffMain
+	u.Lock()
+	defer u.Unlock()
+	if u.seen[x] {
+		return true
+	}
+	if u.seen == nil {
+		u.seen = map[inspOffMainUse]bool{}
+	}
+	u.seen[x] = true
+	u.order = append(u.order, x)
+	if write {
+		log.Printf("mygo: %s writes a signal on a goroutine: signals belong to the main thread, and the app may panic later, anywhere in MyGo (write it in Context.Post, or in Window.Update outside a view)", at)
+	} else {
+		log.Printf("mygo: %s reads a signal on a goroutine: signals belong to the main thread, and the app may panic later, anywhere in MyGo (read it before the goroutine starts, or in Context.Post)", at)
+	}
+	return true
+}
+
 // inspStatic are the places that made a Watch or Effect reading no
 // signal, in windows: each once, in order.
 var inspStatic struct {
@@ -1079,6 +1183,47 @@ func inspectStatic(what string) {
 	}
 }
 
+// logRemake logs, once for each place, a Dynamic or DynamicOn made anew
+// for a key that prints the same, or over the budget time after time.
+func logRemake(_ *remakeSite, msg string) { log.Printf("mygo: %s", msg) }
+
+// inspDisposed are the uses of memos disposed with their owners, in
+// windows: each once, in order.
+var inspDisposed struct {
+	seen  map[string]bool
+	order []string
+}
+
+// inspectDisposedRead notes, and logs once, a read of a memo disposed
+// with its owner.
+func inspectDisposedRead(memo reactive.Node, peek bool) {
+	if at := untrackedAt(); at != "" {
+		noteInspDisposed(disposedReadText(memo, peek, at))
+	}
+}
+
+// inspectDisposedDepended notes, and logs once, a memo disposed with its
+// owner that dep still depends on.
+func inspectDisposedDepended(memo, dep reactive.Node) {
+	noteInspDisposed(disposedDependedText(memo, dep))
+}
+
+func noteInspDisposed(s string) {
+	u := &inspDisposed
+	if u.seen == nil {
+		u.seen = map[string]bool{}
+	}
+	if !u.seen[s] {
+		u.seen[s] = true
+		u.order = append(u.order, s)
+		log.Printf("mygo: %s: %s", s, disposedAdvice)
+	}
+}
+
+// disposedAdvice says what a use of a disposed memo means, and what to
+// do.
+const disposedAdvice = "it keeps its last value, and its changes never reach what reads it (make the memo in each view that shows it, or keep the state in signals of the model)"
+
 // listIssues returns what the Issues tab lists.
 func (in *inspector) listIssues() []string {
 	var out []string
@@ -1096,6 +1241,11 @@ func (in *inspector) listIssues() []string {
 			out = append(out, s)
 		}
 	}
+	inspOffMain.Lock()
+	for _, u := range inspOffMain.order {
+		out = append(out, u.String())
+	}
+	inspOffMain.Unlock()
 	for _, at := range inspStatic.order {
 		if s := "A Watch or Effect made at " + at + " read no signal in its first run: it depends on nothing, so it never runs again."; !slices.Contains(out, s) {
 			out = append(out, s)
@@ -1106,6 +1256,16 @@ func (in *inspector) listIssues() []string {
 			add(at)
 		}
 	}
+	disposed := inspDisposed.order
+	if in.disposedFrom <= len(disposedMemos) {
+		disposed = append(disposed[:len(disposed):len(disposed)], disposedMemos[in.disposedFrom:]...)
+	}
+	for _, d := range disposed {
+		if s := "A memo was used after the component that made it went: " + d + ". It keeps its last value, and its changes never reach what reads it."; !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	out = append(out, in.remakes.issues()...)
 	for _, d := range in.dupes {
 		if !slices.Contains(out, d) {
 			out = append(out, d)

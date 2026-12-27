@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"math"
 	"slices"
 	"testing"
 	"unsafe"
@@ -295,6 +296,90 @@ func BenchmarkUIATreeUpdate(b *testing.B) {
 				tree.update(frame)
 			}
 		})
+	}
+}
+
+// SetValue takes a double through the RangeValue vtable, even when the
+// slider also gives its value as text.
+func TestUIASetRangeValue(t *testing.T) {
+	tree := newTestTree(t, false)
+	sent := &sentEvents{}
+	tree.s = &surface{w: &window{h: sent}}
+	tree.update(&platform.AccessTree{Nodes: []platform.AccessNode{
+		{ID: 1, Parent: -1, Role: platform.RoleSlider, Max: 100, Now: 20, Value: "20 percent",
+			Actions: platform.ActionIncrement | platform.ActionDecrement | platform.ActionSetValue},
+	}})
+	e := tree.nodes[1]
+	set := func(v float64) uintptr { return comCallFloat(e.ptr(ifaceRangeValue), 3, v) }
+	readOnly := func(pattern int) bool {
+		var b int32
+		if hr := comCall(e.ptr(pattern), 5, uintptr(unsafe.Pointer(&b))); hr != sOK {
+			t.Fatalf("get_IsReadOnly: %#x", hr)
+		}
+		return b != 0
+	}
+	if readOnly(ifaceRangeValue) || !readOnly(ifaceValue) {
+		t.Fatal("only the numeric value should be writable")
+	}
+	for _, c := range []struct {
+		v    float64
+		text string
+	}{{80, "80"}, {10.25, "10.25"}, {0, "0"}, {100, "100"}} {
+		sent.events = nil
+		if hr := set(c.v); hr != sOK || len(sent.events) != 1 {
+			t.Fatalf("SetValue(%v): %#x, %d events", c.v, hr, len(sent.events))
+		}
+		ev := sent.events[0]
+		if ev.Kind != platform.AccessAction || ev.ID != 1 || ev.Action != platform.AccessSetValue || ev.Text != c.text {
+			t.Errorf("SetValue(%v): action %v, text %q", c.v, ev.Action, ev.Text)
+		}
+	}
+	sent.events = nil
+	for _, v := range []float64{-1, 150, math.NaN(), math.Inf(1)} {
+		if hr := set(v); hr != eInvalidArg {
+			t.Errorf("SetValue(%v): %#x, want E_INVALIDARG", v, hr)
+		}
+	}
+	if hr := set(20); hr != sOK {
+		t.Errorf("setting the current value: %#x", hr)
+	}
+	e.n.States = platform.AccessDisabled
+	if hr := set(80); hr != uiaElementNotEnabled {
+		t.Errorf("disabled: %#x", hr)
+	}
+	e.n.States = platform.AccessReadOnly
+	if hr := set(80); hr != uiaInvalidOperation {
+		t.Errorf("read only: %#x", hr)
+	}
+	e.n.States = 0
+	e.n.Actions &^= platform.ActionSetValue
+	if hr := set(80); hr != uiaInvalidOperation || !readOnly(ifaceRangeValue) {
+		t.Errorf("steps only: %#x", hr)
+	}
+	if len(sent.events) != 0 {
+		t.Errorf("got %d unexpected events", len(sent.events))
+	}
+}
+
+func TestUIATabSelection(t *testing.T) {
+	tree := newTestTree(t, false)
+	tabs := &platform.AccessTree{Nodes: []platform.AccessNode{
+		{ID: 1, Parent: -1, Role: platform.RoleTabList},
+		{ID: 2, Parent: 0, Role: platform.RoleTab, States: platform.AccessChecked},
+		{ID: 3, Parent: 0, Role: platform.RoleTab},
+	}}
+	tree.update(tabs)
+	list, tab := tree.nodes[1], tree.nodes[2]
+	if !list.supports(ifaceSelection) || !tab.supports(ifaceSelectionItem) || tab.container() != list {
+		t.Fatal("the tab list should be the tab's selection container")
+	}
+	if got := ids(list.chosen()); !slices.Equal(got, []uint64{2}) {
+		t.Errorf("selected tabs %v, want [2]", got)
+	}
+	tabs.Nodes[1].States, tabs.Nodes[2].States = 0, platform.AccessChecked
+	tree.update(tabs)
+	if got := ids(list.chosen()); !slices.Equal(got, []uint64{3}) {
+		t.Errorf("after switching tabs: %v, want [3]", got)
 	}
 }
 
@@ -601,5 +686,38 @@ func TestUIARelationsOrientationSearch(t *testing.T) {
 		if tree.nodes[id].property(uiaOrientationProperty, &v); v != want {
 			t.Errorf("node %d's orientation %+v, want %+v", id, v, want)
 		}
+	}
+}
+
+func TestChildChangesLarge(t *testing.T) {
+	old := make([]*uiaElement, 100)
+	for i := range old {
+		old[i] = new(uiaElement)
+	}
+	now := slices.Clone(old)
+	now[2] = new(uiaElement)
+	added, removed := childChanges(old, now, nil, nil)
+	if !slices.Equal(added, now[2:3]) || !slices.Equal(removed, old[2:3]) {
+		t.Fatal("single replacement")
+	}
+	slices.Reverse(now)
+	now[1] = new(uiaElement)
+	added, removed = childChanges(old, now, added, removed)
+	if !slices.Equal(added, []*uiaElement{now[1], now[97]}) || !slices.Equal(removed, []*uiaElement{old[2], old[98]}) {
+		t.Fatal("changes out of order")
+	}
+}
+
+func BenchmarkChildReplacement(b *testing.B) {
+	old := make([]*uiaElement, 10000)
+	for i := range old {
+		old[i] = new(uiaElement)
+	}
+	now := slices.Clone(old)
+	now[2] = new(uiaElement)
+	var added, removed []*uiaElement
+	b.ReportAllocs()
+	for b.Loop() {
+		added, removed = childChanges(old, now, added, removed)
 	}
 }

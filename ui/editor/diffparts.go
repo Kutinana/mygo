@@ -29,6 +29,10 @@ type DiffSeparator struct {
 	// Header is the header of a patch's hunk (SetPatch), as
 	// "@@ -12,7 +12,8 @@ func main", for a separator of no lines.
 	Header string
+	// Blank is set for the half over the new side of a separator of a
+	// split view with Connectors, where each side has its own: it shows
+	// the bar alone, the old side's half the text and the buttons.
+	Blank bool
 
 	d     *DiffState
 	a     int // the old line its gap starts at
@@ -63,9 +67,12 @@ func DefaultSeparator(sep ui.Element, s *DiffSeparator) {
 	sep.Style(style.Padding(pad))
 	bar := ui.Row().Style(
 		style.Grow(1), style.Height(style.Fill), style.Align(style.Center), style.Gap(4), style.Padding(0, 12), style.Radius(6),
-		style.Background(mixLab(ct.Background, ct.Text, 0.06)),
+		style.Background(ct.tint(mixLab(ct.baseBackground(), ct.Text, 0.06))),
 	)
 	bar.Children(func() {
+		if s.Blank {
+			return
+		}
 		if s.Lines == 0 {
 			st := style.Of(style.Font(s.Font().Family), style.FontSize(s.Font().Size-1), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
 			if s.oldWidth > 0 {
@@ -78,7 +85,8 @@ func DefaultSeparator(sep ui.Element, s *DiffSeparator) {
 		expand := func(fn func()) func() {
 			return func() {
 				if c.Modifiers()&ui.Shift != 0 {
-					fn = s.ExpandAll
+					s.ExpandAll()
+					return
 				}
 				fn()
 			}

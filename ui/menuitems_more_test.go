@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"fmt"
 	"image/color"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,6 +150,66 @@ func TestMenuItemMutedOnHighlight(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// rowFill is the color of the row behind the text s shows as.
+func rowFill(t *testing.T, tt *Tester, s string) style.Color {
+	t.Helper()
+	r := shownText(t, tt, s)
+	img := tt.Image()
+	sc := float32(img.Bounds().Dx()) / tt.e.n(tt.e.root).w
+	p := img.RGBAAt(int((r.X-3)*sc), int((r.Y+r.H/2)*sc))
+	return style.RGB(p.R, p.G, p.B)
+}
+
+// TestMenuHighlightOfTheTheme: a theme's MenuHighlight and
+// MenuHighlightText highlight the items of its drawn menus in place of
+// its accent, colors of the Palette among them, and the Danger color
+// and the muted text of the item highlighted are kept by whether they
+// are legible on them; left zero, the highlight is the accent.
+func TestMenuHighlightOfTheTheme(t *testing.T) {
+	build := func(m *Menu) {
+		m.Item("Back Up Now").Subtitle("Last run: 3 minutes ago")
+		m.Item("Delete…").Danger()
+	}
+	open := func(theme *Theme) *Tester {
+		tt := NewTester(itemsMenu(&theme, build), 400, 300)
+		tt.RightClickAt(Point{20, 20})
+		tt.Advance(time.Second)
+		return tt
+	}
+	for _, base := range []*Theme{LightTheme(), DarkTheme()} {
+		tt := open(base)
+		res := tt.e.theme.Resolve
+		tt.Hover("Back Up Now")
+		if c := rowFill(t, tt, "Back Up Now"); !sameRGB(c, res(style.Palette.Accent)) {
+			t.Errorf("dark %v: the highlight left zero is %v, not Accent %v", base.Dark, c, res(style.Palette.Accent))
+		}
+		th := *base
+		th.MenuHighlight, th.MenuHighlightText = style.Palette.SurfaceHover, style.Palette.Text
+		tt = open(&th)
+		res = tt.e.theme.Resolve
+		tt.Hover("Back Up Now")
+		if c := rowFill(t, tt, "Back Up Now"); !sameRGB(c, res(style.Palette.SurfaceHover)) {
+			t.Errorf("dark %v: the highlight is %v, not SurfaceHover %v", base.Dark, c, res(style.Palette.SurfaceHover))
+		}
+		if c := ink(t, tt, "Back Up Now"); !sameRGB(c, res(style.Palette.Text)) {
+			t.Errorf("dark %v: the label on the highlight in %v, not Text %v", base.Dark, c, res(style.Palette.Text))
+		}
+	}
+	// Red and muted text legible on a pale highlight keep their colors,
+	// though they would not be on the theme's blue accent.
+	pale := *LightTheme()
+	pale.MenuHighlight, pale.MenuHighlightText, pale.Danger = style.Hex("#e4e4e7"), style.Hex("#18181b"), style.Hex("#991b1b")
+	tt := open(&pale)
+	tt.Hover("Back Up Now")
+	if c := ink(t, tt, "Last run: 3 minutes ago"); !sameRGB(c, pale.TextMuted) {
+		t.Errorf("the subtitle on a pale highlight in %v, not TextMuted %v", c, pale.TextMuted)
+	}
+	tt.Hover("Delete…")
+	if c := ink(t, tt, "Delete…"); !sameRGB(c, pale.Danger) {
+		t.Errorf("Delete… on a pale highlight in %v, not Danger %v", c, pale.Danger)
 	}
 }
 
@@ -336,41 +398,141 @@ func TestMenuItemContentKeys(t *testing.T) {
 	}
 }
 
-// TestMenuItemContentWithAnInput: a field in an item's content takes the
-// focus and what is typed, Enter in it chooses nothing, and Down moves
-// the highlight back to the menu's items.
+// TestMenuItemContentWithAnInput: an input in an item's Content takes
+// the focus as it is clicked, and the text typed, Space too; the items
+// after it follow what is typed, as a filter, the field keeping its focus
+// and its text; and the menu keeps Up, Down, Enter and Escape. It holds
+// for every menu drawn in the window: a PopoverMenu, a
+// PopoverMenuButton's and a ContextMenu drawn as PopoverMenus says.
 func TestMenuItemContentWithAnInput(t *testing.T) {
-	var chose []string
-	filter := NewSignal("")
-	tt := NewTester(itemsMenu(nil, func(m *Menu) {
-		m.Item("Filter").Content(func(MenuItemContent) {
-			TextInput(filter).Label("Filter text")
+	for _, how := range []string{"PopoverMenu", "PopoverMenuButton", "PopoverMenus"} {
+		t.Run(how, func(t *testing.T) {
+			var chose []string
+			filter := NewSignal("")
+			builds := 0
+			build := func(m *Menu) {
+				builds++
+				m.Item("Filter").Content(func(MenuItemContent) {
+					TextInput(filter).Label("Filter text")
+				})
+				for _, f := range []string{"Alpha", "Beta", "Gamma ray"} {
+					if !strings.Contains(strings.ToLower(f), strings.ToLower(filter.Get())) {
+						continue
+					}
+					m.Item(f).OnClick(func() { chose = append(chose, f) })
+				}
+			}
+			view := itemsMenu(nil, build)
+			switch how {
+			case "PopoverMenuButton":
+				view = func() { PopoverMenuButton("File", build).Label("File") }
+			case "PopoverMenus":
+				view = func() {
+					Current().SetMenuPresentation(PopoverMenus)
+					Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Label("Area").ContextMenu(build)
+				}
+			}
+			tt := NewTester(view, 400, 300)
+			if how == "PopoverMenuButton" {
+				tt.Click("File")
+			} else {
+				tt.RightClickAt(Point{20, 20})
+			}
+			tt.Advance(time.Second)
+			if err := tt.Click("Filter text"); err != nil {
+				t.Fatal(err)
+			}
+			if !tt.HasText("Alpha") {
+				t.Fatalf("a click in the field closed the menu: %q", shownTexts(tt))
+			}
+			field := tt.e.focused
+			if field == 0 || tt.e.n(field).flags&flagTextInput == 0 {
+				t.Fatal("the field did not take the focus")
+			}
+			tt.Type("a r")
+			if filter.Peek() != "a r" {
+				t.Fatalf("typed %q into the field", filter.Peek())
+			}
+			if tt.HasText("Alpha") || tt.HasText("Beta") || !tt.HasText("Gamma ray") {
+				t.Errorf("the filter left %q", shownTexts(tt))
+			}
+			if tt.e.focused != field {
+				t.Error("the field lost the focus as the items after it changed")
+			}
+			tt.Key(0, KeyEnter)
+			if len(chose) != 0 || !tt.HasText("Gamma ray") {
+				t.Fatalf("Enter in the field: chose %q, menu shows %v", chose, tt.HasText("Gamma ray"))
+			}
+			tt.Key(0, KeyDown)
+			wantFocus(t, tt, "Gamma ray")
+			tt.Key(0, KeyEnter)
+			if !slices.Equal(chose, []string{"Gamma ray"}) || tt.HasText("Gamma ray") {
+				t.Errorf("Down, Enter from the field: chose %q, menu shows %v", chose, tt.HasText("Gamma ray"))
+			}
+			// Closed, it follows nothing: typing elsewhere builds no menu.
+			builds = 0
+			filter.Set("b")
+			tt.Frame()
+			if builds != 0 {
+				t.Errorf("the closed menu was built %d times", builds)
+			}
 		})
-		for _, f := range []string{"Alpha", "Beta"} {
-			m.Item(f).OnClick(func() { chose = append(chose, f) })
+	}
+}
+
+// TestMenuFollowsBuild: a menu drawn in the window shows its items anew
+// as what its build read changes. The highlight and the keys' focus stay
+// on an item that changed in place, as on one of the same ID; an open
+// submenu follows too; OnHighlight is not told again of an item that kept
+// the highlight; and a menu left with no items closes.
+func TestMenuFollowsBuild(t *testing.T) {
+	files := NewSignal(3)
+	moves := NewSignal(2)
+	var told []string
+	tt := NewTester(itemsMenu(nil, func(m *Menu) {
+		n := files.Get()
+		if n == 0 {
+			return
 		}
+		m.Item(fmt.Sprintf("Sync %d files", n)).ID("sync").
+			OnHighlight(func(on bool) { told = append(told, fmt.Sprint(on)) })
+		m.Item(fmt.Sprintf("Pending %d", n))
+		m.Submenu("Move to", func(m *Menu) {
+			for _, f := range []string{"Inbox", "Archive", "Spam"}[:moves.Get()] {
+				m.Item(f)
+			}
+		})
 	}), 400, 300)
 	tt.RightClickAt(Point{20, 20})
 	tt.Advance(time.Second)
-	if err := tt.Click("Filter text"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("Alpha") {
-		t.Fatalf("a click in the field closed the menu: %q", shownTexts(tt))
-	}
-	tt.Type("a r")
-	if filter.Peek() != "a r" {
-		t.Fatalf("typed %q into the field", filter.Peek())
-	}
-	tt.Key(0, KeyEnter)
-	if len(chose) != 0 || !tt.HasText("Alpha") {
-		t.Fatalf("Enter in the field: chose %q, menu shows %v", chose, tt.HasText("Alpha"))
-	}
 	tt.Key(0, KeyDown)
-	wantFocus(t, tt, "Alpha")
-	tt.Key(0, KeyEnter)
-	if !slices.Equal(chose, []string{"Alpha"}) || tt.HasText("Alpha") {
-		t.Errorf("Down, Enter from the field: chose %q, menu shows %v", chose, tt.HasText("Alpha"))
+	wantFocus(t, tt, "Sync 3 files")
+	told = nil
+	files.Set(4)
+	tt.Frame()
+	if !tt.HasText("Sync 4 files") || !tt.HasText("Pending 4") || tt.HasText("Pending 3") {
+		t.Fatalf("the menu shows %q", shownTexts(tt))
+	}
+	wantFocus(t, tt, "Sync 4 files")
+	if len(told) != 0 {
+		t.Errorf("OnHighlight told %q of the item keeping the highlight", told)
+	}
+	// The keys go on from it.
+	tt.Key(0, KeyDown)
+	wantFocus(t, tt, "Pending 4")
+	tt.Key(0, KeyDown)
+	tt.Key(0, KeyRight)
+	wantFocus(t, tt, "Inbox")
+	moves.Set(3)
+	tt.Frame()
+	if !tt.HasText("Spam") {
+		t.Fatalf("the open submenu did not follow: %q", shownTexts(tt))
+	}
+	wantFocus(t, tt, "Inbox")
+	files.Set(0)
+	tt.Frame()
+	if tt.HasText("Inbox") || tt.HasText("Move to") {
+		t.Errorf("a menu with no items stays: %q", shownTexts(tt))
 	}
 }
 
@@ -465,7 +627,7 @@ func TestMenuAimsAtSubmenuOnTheLeft(t *testing.T) {
 	}), 600, 400)
 	highlighted := func() []string {
 		var out []string
-		for _, n := range tt.Access().Nodes {
+		for _, n := range tt.accessTree().Nodes {
 			if n.Role == platform.RoleMenuItem && tt.e.ext[nodeID(n.ID)] != nil && tt.e.style(nodeID(n.ID)).Background.IsSet() {
 				out = append(out, n.Label)
 			}
@@ -619,8 +781,8 @@ func TestAccelerator(t *testing.T) {
 		key  Key
 		want string
 	}{
-		{Super, KeyC, "Super+c"},
-		{Ctrl | Shift, KeyZ, "Ctrl+Shift+z"},
+		{Super, KeyC, "Super+C"},
+		{Ctrl | Shift, KeyZ, "Ctrl+Shift+Z"},
 		{Alt, KeyF4, "Alt+F4"},
 		{0, KeyDelete, "Delete"},
 		{Ctrl, KeyComma, "Ctrl+,"},
@@ -696,7 +858,7 @@ func TestMenuButtonAccessibility(t *testing.T) {
 	tt := NewTester(func() {
 		MenuButton("Sort by", func(m *Menu) { m.Item("Name") })
 	}, 400, 300)
-	n := accessNode(t, tt.Access(), platform.RoleMenuButton, "Sort by")
+	n := accessNode(t, tt.accessTree(), platform.RoleMenuButton, "Sort by")
 	if n.Actions&platform.ActionPress == 0 || n.States&platform.AccessFocusable == 0 {
 		t.Errorf("the menu button: %+v", n)
 	}

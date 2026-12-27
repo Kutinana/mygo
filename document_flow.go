@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -539,8 +538,16 @@ func (b *docBase) rename(name string) error {
 			return fmt.Errorf("mygo: invalid file name %q", name)
 		}
 		target = filepath.Join(filepath.Dir(path), name)
-		if _, err := os.Lstat(target); err == nil {
-			return fmt.Errorf("mygo: %s already exists", target)
+		if target == path {
+			return nil
+		}
+		// A name that differs only in case finds the document's own file
+		// on a disk that ignores case (macOS's, Windows'): renaming to it
+		// changes the case.
+		if st, err := os.Lstat(target); err == nil {
+			if cur, err := os.Lstat(path); err != nil || !os.SameFile(st, cur) {
+				return fmt.Errorf("mygo: %s already exists", target)
+			}
 		}
 	}
 	return b.relocate(target)
@@ -584,9 +591,13 @@ func (b *docBase) relocate(target string) error {
 	path := b.Path()
 	before, _, _ := statStamp(path)
 	err := os.Rename(path, target)
-	if errors.Is(err, syscall.EXDEV) {
+	if acrossVolumes(err) {
 		err = copyFile(path, target)
 		if err == nil {
+			// The permissions a rename keeps, where the volume has them.
+			if info, serr := os.Stat(path); serr == nil {
+				_ = os.Chmod(target, info.Mode().Perm())
+			}
 			err = os.Remove(path)
 		}
 	}
@@ -648,8 +659,7 @@ func (b *docBase) revert() error {
 // showDocumentError tells the user what went wrong.
 func showDocumentError(parent *Window, message string, err error) {
 	detail := err.Error()
-	var pe *fs.PathError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*fs.PathError](err); ok {
 		detail = pe.Err.Error()
 	}
 	if _, derr := Dialog.Message(MessageOptions{Parent: parent, Type: MessageError, Message: message, Detail: detail}); derr != nil {

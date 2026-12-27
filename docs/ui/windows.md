@@ -48,7 +48,7 @@ ui.Row().DragWindow().Style(s.Dynamic(func() s.Attr {
 ```
 
 `b.Bottom` is where the controls end from the top edge: the bottom of the
-traffic lights on macOS (which `TrafficLightPosition` moves), and
+traffic lights on macOS (which `TitleBarHeight` centers and `TrafficLightPosition` moves), and
 `b.Height` on Linux and Windows. A sidebar running to the top edge starts
 its content below `b.Bottom`:
 
@@ -59,6 +59,13 @@ ui.Column().DragWindow().Style(s.Dynamic(func() s.Attr {
 	ui.Text("Inbox")
 })
 ```
+
+`b.ControlsLeft` is how far from the left edge the controls on the left
+start (the close button of the traffic lights on macOS), and
+`b.ControlsRight` how far from the right edge those on the right end (0 on
+Windows, where they reach it). On macOS, where `b.Left` ends at the zoom
+button, a sidebar under the traffic lights `b.Left + b.ControlsLeft` wide
+leaves as much room after them as before.
 
 In a `Frameless` window, `DragWindow` moves the window and double-clicking
 maximizes it. To handle double-clicks yourself while keeping window
@@ -219,6 +226,18 @@ size := c.Size()
 ui.Show(func() bool { return size.Get().Width >= 700 }, sidebar)
 ```
 
+`c.Scale()` returns a `ui.Reader[float32]` for the number of device pixels
+per window DIP. Moving to a display with a different scale updates it.
+`c.SetZoom` leaves it unchanged. To pick a bitmap for a 24 DIP icon,
+include the content zoom in the binding so it follows both changes:
+
+```go
+scale := c.Scale()
+ui.Image(func() ui.ImageSource {
+	return iconForPixels(24 * scale.Get() * c.Zoom())
+}).Style(style.Width(24), style.Height(24))
+```
+
 ## Closing
 
 A handler can close its own window directly. Because an app
@@ -237,17 +256,20 @@ are disposed and its nodes and GPU resources are released.
 
 ## No webview
 
-An app whose windows all use native UI needs no webview: on Linux it
-needs only GTK 4 (not WebKitGTK), and on Windows no WebView2 Runtime.
+An app whose windows all use native UI needs no webview: MyGo opens the
+web engine only when the first page or web view needs it, so on macOS
+MyGo never opens WebKit, on Linux the app needs only GTK 4 (not
+WebKitGTK), and on Windows no WebView2 Runtime.
 
-On Windows, the build tag `mygo_nowebview` omits WebView2 loader code and
-strings from the binary (~500 KB smaller):
+The build tag `mygo_nowebview` says so in the binary, on macOS, Linux
+and Windows: the code that loads the web engine is left out (on Windows,
+WebView2's loader code and strings, ~500 KB smaller):
 
 ```sh
-GOFLAGS=-tags=mygo_nowebview go tool mygo build -platform windows/amd64
+GOFLAGS=-tags=mygo_nowebview go tool mygo build
 GOOS=windows go build -tags mygo_nowebview .
 ```
 
 With `mygo_nowebview`, `NewWindow` panics for webview windows (without
 `Content`), `Window.NewWebView` returns an error, `WebViewAvailable`
-returns false, and cookie calls fail. Other platforms ignore the tag.
+returns false, and cookie and browsing-data calls fail.

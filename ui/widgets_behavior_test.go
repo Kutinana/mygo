@@ -166,7 +166,7 @@ func TestTextEditPlaceholderReadOnlyBlur(t *testing.T) {
 	ro.Set(false)
 	tt.Frame()
 	// A composition replacing the text, through the platform's client,
-	// left as the focus goes.
+	// committed as the focus goes.
 	text.Set("ab")
 	tt.Focus("New")
 	in.ed.setSelection(0, 2)
@@ -177,8 +177,12 @@ func TestTextEditPlaceholderReadOnlyBlur(t *testing.T) {
 	in.ed.ReplaceText(nil, "x")
 	tt.Frame()
 	tt.Command("undo")
-	if text.Peek() != "" {
+	if text.Peek() != "n" {
 		t.Errorf("undo left %q: what was typed after the composition joined its step", text.Peek())
+	}
+	tt.Command("undo")
+	if text.Peek() != "ab" {
+		t.Errorf("undo of the composition left %q, want the text it replaced", text.Peek())
 	}
 }
 
@@ -298,12 +302,12 @@ func TestDraggableEndOrderVelocityUnmount(t *testing.T) {
 	}
 	tt2.ReleaseButton(Point{120, 25}, 0)
 	card := tt2.find("card")
-	tr := tt2.e.ext[card].motion.tracks[propDrag]
+	tr := tt2.e.ext[card].more.motion.tracks[propDrag]
 	if tr == nil || tr.velocity[0] == 0 {
 		t.Fatal("no throw to follow")
 	}
 	offset2.Set(Point{200, 0})
-	if tr = tt2.e.ext[card].motion.tracks[propDrag]; tr == nil || tr.velocity[0] == 0 {
+	if tr = tt2.e.ext[card].more.motion.tracks[propDrag]; tr == nil || tr.velocity[0] == 0 {
 		t.Error("an offset set as it flies stopped it dead")
 	}
 

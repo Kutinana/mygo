@@ -31,7 +31,7 @@ func TestAccessStatesOfYourOwn(t *testing.T) {
 		})
 	}, 300, 300)
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
-	tree := tt.Access()
+	tree := tt.accessTree()
 	if h := accessNode(t, tree, RoleHeading, "Settings"); h.Level != 2 {
 		t.Errorf("heading level %d", h.Level)
 	}
@@ -77,7 +77,7 @@ func TestBusyAndCurrent(t *testing.T) {
 		})
 	}, 400, 300)
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
-	tree := tt.Access()
+	tree := tt.accessTree()
 	inbox := accessNode(t, tree, RoleText, "Inbox")
 	if inbox.Parent < 0 || tree.Nodes[inbox.Parent].Role != platform.RoleGroup || tree.Nodes[inbox.Parent].States&platform.AccessBusy == 0 {
 		t.Fatalf("the text is not in a busy group: %+v", inbox)
@@ -98,7 +98,7 @@ func TestBusyAndCurrent(t *testing.T) {
 	}
 	loading.Set(false)
 	tt.Frame()
-	tree = tt.Access()
+	tree = tt.accessTree()
 	for _, n := range tree.Nodes {
 		if n.ID == region || n.States&platform.AccessBusy != 0 {
 			t.Errorf("still busy: %+v", n)
@@ -134,7 +134,7 @@ func TestReadOnlyInput(t *testing.T) {
 		t.Errorf("copied %q", got)
 	}
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
-	field := accessNode(t, tt.Access(), RoleTextField, "name")
+	field := accessNode(t, tt.accessTree(), RoleTextField, "name")
 	if field.States&platform.AccessReadOnly == 0 || field.Actions&platform.ActionSetValue != 0 {
 		t.Errorf("assistive technology sees %+v", field)
 	}
@@ -288,7 +288,7 @@ func TestModalOverlayOfYourOwn(t *testing.T) {
 	if !tt.Focused("ok") {
 		t.Error("Tab left the dialog")
 	}
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Label == "outside" {
 			t.Error("assistive technology sees what is behind the dialog")
 		}
@@ -471,7 +471,7 @@ func TestSliderBaseSettings(t *testing.T) {
 	if h.Peek() != 100 {
 		t.Errorf("Right and Page Up by steps of 25 from 50: %v", h.Peek())
 	}
-	if n := accessNode(t, tt.Access(), platform.RoleSlider, "v"); n.States&platform.AccessVertical == 0 {
+	if n := accessNode(t, tt.accessTree(), platform.RoleSlider, "v"); n.States&platform.AccessVertical == 0 {
 		t.Error("the vertical slider is not vertical to assistive technology")
 	}
 	disabled.Set(true)
@@ -516,7 +516,7 @@ func TestRangeSteps(t *testing.T) {
 			ProgressBar(0.5).Label("progress")
 		})
 	}, 400, 400)
-	tree := tt.Access()
+	tree := tt.accessTree()
 	for _, c := range []struct {
 		role  platform.AccessRole
 		label string
@@ -533,6 +533,16 @@ func TestRangeSteps(t *testing.T) {
 		if n := accessNode(t, tree, c.role, c.label); n.Step != c.step {
 			t.Errorf("%s: step %v, want %v", c.label, n.Step, c.step)
 		}
+	}
+	for _, c := range []struct {
+		role         platform.AccessRole
+		label, value string
+	}{{RoleSlider, "plain", "32.75"}, {RoleStepper, "stepper", "8.4"}, {RoleSlider, "stars", "4.8"}} {
+		n := accessNode(t, tree, c.role, c.label)
+		tt.send(platform.SurfaceEvent{Kind: platform.AccessAction, ID: n.ID, Action: platform.AccessSetValue, Text: c.value})
+	}
+	if a.Peek() != 32.75 || s.Peek() != 8.5 || stars.Peek() != 5 {
+		t.Errorf("slider %v, stepper %v, stars %d", a.Peek(), s.Peek(), stars.Peek())
 	}
 }
 
@@ -847,6 +857,101 @@ func TestOnTextKeyTakesEnterByModifier(t *testing.T) {
 			}
 		} else if text.Peek() != "x" {
 			t.Fatalf("single-line after clear: text %q, want x", text.Peek())
+		}
+	}
+}
+
+// An inert popover, which ignores input and is hidden from assistive
+// technology, as one an app still draws as it closes, takes no Escape, nor
+// does an element inside an inert overlay: the overlay under them does.
+// One that only ignores input, as a tooltip, or is only hidden, still
+// takes it.
+func TestEscapePassesInertOverlays(t *testing.T) {
+	sheet, pop, boxed := NewSignal(true), NewSignal(true), NewSignal(false)
+	ignores, hidden := NewSignal(false), NewSignal(false)
+	inner := 0
+	tt := NewTester(func() {
+		Show(sheet.Get, func() {
+			Overlay(func() {
+				Box().Style(style.Of(style.Position(style.Absolute), style.Left(0), style.Top(100), style.Width(200), style.Height(100))).
+					OverlayShortcut(0, KeyEscape, func() { sheet.Set(false) })
+			})
+		})
+		b := ButtonBase().Style(style.Width(60), style.Height(20)).Label("status")
+		PopoverBase(b, pop, func(panel Element) {
+			panel.Style(style.Width(80), style.Height(40)).IgnoreInput(ignores).AccessHidden(hidden)
+		})
+		Show(boxed.Get, func() {
+			Overlay(func() {
+				Box().Style(style.Of(style.Position(style.Absolute), style.Left(100), style.Width(40), style.Height(40))).
+					IgnoreInput(true).AccessHidden(true).Children(func() {
+					Box().Style(style.Width(20), style.Height(20)).OverlayShortcut(0, KeyEscape, func() { inner++ })
+				})
+			})
+		})
+	}, 300, 300)
+	tt.Key(0, KeyEscape)
+	if pop.Peek() || !sheet.Peek() {
+		t.Fatalf("Escape over a popover taking input: the popover open %v, the sheet %v", pop.Peek(), sheet.Peek())
+	}
+	for _, alone := range []struct{ ignores, hidden bool }{{true, false}, {false, true}} {
+		pop.Set(true)
+		ignores.Set(alone.ignores)
+		hidden.Set(alone.hidden)
+		tt.Frame()
+		tt.Key(0, KeyEscape)
+		if pop.Peek() || !sheet.Peek() {
+			t.Fatalf("Escape over a popover ignoring input %v, hidden %v: the popover open %v, the sheet %v", alone.ignores, alone.hidden, pop.Peek(), sheet.Peek())
+		}
+	}
+	pop.Set(true)
+	ignores.Set(true)
+	hidden.Set(true)
+	tt.Frame()
+	tt.Key(0, KeyEscape)
+	if !pop.Peek() || sheet.Peek() {
+		t.Errorf("Escape over an inert popover: the popover open %v, the sheet %v", pop.Peek(), sheet.Peek())
+	}
+	pop.Set(false)
+	sheet.Set(true)
+	boxed.Set(true)
+	tt.Frame()
+	tt.Key(0, KeyEscape)
+	if sheet.Peek() || inner != 0 {
+		t.Errorf("Escape over an inert overlay: the sheet %v, the element inside it took %d", sheet.Peek(), inner)
+	}
+}
+
+// A closing overlay stays mounted, but its window shortcut yields to the
+// one underneath while the overlay is inert.
+func TestShortcutPassesInertOverlay(t *testing.T) {
+	ignores, hidden := NewSignal(false), NewSignal(false)
+	var got string
+	tt := NewTester(func() {
+		Shortcut(Cmd, KeyK, func() { got += "window" })
+		Overlay(func() {
+			Box().IgnoreInput(ignores).AccessHidden(hidden).Children(func() {
+				Shortcut(Cmd, KeyK, func() { got += "overlay" })
+			})
+		})
+	}, 300, 200)
+	defer tt.Close()
+	for _, tc := range []struct {
+		ignore, hide bool
+		want         string
+	}{
+		{false, false, "overlay"},
+		{true, false, "overlay"},
+		{true, true, "window"},
+		{false, true, "overlay"},
+	} {
+		ignores.Set(tc.ignore)
+		hidden.Set(tc.hide)
+		tt.Frame()
+		got = ""
+		tt.Key(Cmd, KeyK)
+		if got != tc.want {
+			t.Errorf("IgnoreInput(%v) AccessHidden(%v): got %q, want %q", tc.ignore, tc.hide, got, tc.want)
 		}
 	}
 }

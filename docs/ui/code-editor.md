@@ -32,10 +32,11 @@ scroll position). Zero values of option fields are the defaults, those of Zed.
 `Focus()` to type in it immediately.
 
 Because `View` is retained, changing option fields on `st` after it is mounted
-takes effect when you call `st.Refresh()` (methods on `State` refresh
-automatically). Bindings that read `st.Version()`, `st.Selections()`,
-`st.Selection()`, `st.Cursor()`, `st.CursorPos()`, or `st.SelectedText()`
-follow edits and cursor moves automatically, as in a status bar:
+takes effect when you call `st.Refresh()` (methods that change the `State`
+refresh automatically, those that only read it don't). Bindings that read
+`st.Version()`, `st.Selections()`, `st.Selection()`, `st.Cursor()`,
+`st.CursorPos()`, or `st.SelectedText()` follow edits and cursor moves
+automatically, as in a status bar:
 
 ```go
 ui.Text(func() string {
@@ -73,6 +74,58 @@ Offsets count bytes of UTF-8, and a `Pos` is a 0-based line and byte column:
 read the text. `Set` replaces the text as an undoable edit, and `Reset`
 replaces it without history.
 
+Typing in a row is one step of undo, until the caret moves or a pause of
+300 ms; `EndGroup` ends the step where the app ends a burst of typing
+itself, as when it saves. `EditJoined` makes edits part of the step the
+last edit went into, which undo takes back with it, as a closing tag
+renamed with the opening one typed in; once undo, redo, `EndGroup`,
+`Reset` or a caret moved by the user has closed that step, they make one
+of their own. A save that writes a `Snapshot` while typing goes on passes
+it to `MarkSavedAt`, so that the text typed since leaves the buffer
+modified:
+
+```go
+s := buf.Snapshot()
+go func() {
+	if err := save(s); err == nil {
+		win.Update(func() { buf.MarkSavedAt(s) })
+	}
+}()
+```
+
+`OnEdit` tells a function of each version of the text, in order, as a
+language server kept in step needs: the text before and after it, and the
+ranges it replaced, whatever made it (an editor, undo, `Reset` or
+`EditRemote`). It is told after the edit, one call at a time, by the
+goroutine that made it, an editor's once the command or the typing that
+made it is done, before the edit's method returns. When another goroutine
+is telling the buffer's functions already, that one tells it as soon as
+it is made: before or after the edit's method returns, and between two
+edits of an editor's command. It may edit the buffer, which it hears of
+once it returns:
+
+```go
+off := buf.OnEdit(func(old, new editor.Snapshot, changes []editor.Change) {
+	server.DidChange(new.Version(), changes, new)
+})
+defer off()
+```
+
+Each step of undo has a name for an Edit menu's "Undo Typing", as
+NSUndoManager's action names: `UndoName` and `RedoName` return it, and ""
+for a step without one. The editor names the steps it makes in the
+window's language (Typing, Paste, Cut, Move Lines, Indent, Replace,
+Completion, …). An app names its own with `NameStep`, in `Transact` or
+after an `Edit`:
+
+```go
+buf.Transact(func() {
+	buf.NameStep("Rename Symbol")
+	buf.Edit(edits...)
+})
+undo.SetLabel("Undo " + buf.UndoName())
+```
+
 `EditRemote` applies edits made elsewhere (such as from another device or a
 merge) outside the undo history. Undo and redo keep working on the buffer's
 own steps on top of those edits:
@@ -99,6 +152,27 @@ if buf.MixedLineEndings() {
 	ending = "Mixed"
 }
 ```
+
+For tools that reorder complete lines, `Snapshot.LineEndingAt(i)` gives
+each line's terminator, with an empty string for a line without one.
+`EditWithLineEndings` takes the endings in each replacement's `Text`.
+Use the same LF-normalized byte offsets as for `Edit`. Here, two
+replacements swap the first two terminated lines and keep their breaks
+distinct, even next to an empty line.
+
+```go
+s := buf.Snapshot()
+if s.LineEndingAt(1) != "" {
+	buf.EditWithLineEndings(
+		editor.Edit{Start: 0, End: s.LineStart(1), Text: s.Line(1) + s.LineEndingAt(1)},
+		editor.Edit{Start: s.LineStart(1), End: s.LineStart(2), Text: s.Line(0) + s.LineEndingAt(0)},
+	)
+}
+```
+
+The explicit endings are saved and undoable, including edits that only
+change line endings. `Edit` and `Set` use the replaced breaks' endings
+in order, then the local line's ending, as pasting does.
 
 The buffer uses a persistent rope of chunks; a `Snapshot` is an immutable
 version safe to read from any goroutine without locks. Call `c.Post` (or
@@ -154,9 +228,13 @@ Programmatic control on `State`:
   `SelectedText`, `Insert`, `GoTo`, and `ScrollTo`;
 - `Find`, `FindMatches`, `FindQuery`, and `SetFindQuery`;
 - `Fold`, `Unfold`, `Folded`, and `FoldImports`;
-- `Focused`, `VisibleLines`, `ScrollY`, `SetScrollY`, `ScrollX`, `SetScrollX`,
-  `ViewportHeight`, and `LineTop` (`LineTop(buf.LineCount())` is the total
-  content height).
+- `Composing` and `MarkedRange`: whether an input method is composing text,
+  and the bytes it composes at the newest selection. Bindings reading them
+  follow the composition, so a live preview built with `SetReplacements` can
+  keep its markers as they are until it commits or cancels;
+- `Focused`, `VisibleLines`, `ScrollY`, `SetScrollY`, `ScrollX`, `MaxScrollX`,
+  `SetScrollX`, `ViewportHeight`, and `LineTop` (`LineTop(buf.LineCount())`
+  is the total content height).
 
 `OnInput` intercepts `editor.InputEvent` values (keys, `editor.InputText`,
 `editor.InputCommand`, pointer, scroll) before the editor handles them;
@@ -178,19 +256,79 @@ st.OnInput = func(ev editor.InputEvent) bool {
 ## Options
 
 - `SoftWrap` wraps lines at the editor's width or `WrapColumn`; CJK wrapping
-  respects opening and closing punctuation.
+  respects opening and closing punctuation. `WrapIndent` is where the rows
+  after a line's first start: as far in as the line (`WrapIndentSame`, the
+  default), at the left edge (`WrapIndentNone`), or a level deeper
+  (`WrapIndentDeeper`).
+- `TextAlign` places the rows of lines in that width: `style.Start` (the
+  default), `style.Center` or `style.End`, as a word processor aligns
+  paragraphs; `style.SpaceBetween` justifies them, widening the spaces
+  between the words of each row of a wrapped line but its last, and not of
+  a row with right-to-left text. The spaces a row ends with do not count, a row wider than the room stays at the
+  start, and indent guides show only at the start.
 - `LineNumbers` (`LineNumbersOn`, `LineNumbersRelative`, `LineNumbersOff`),
-  `GutterDigits` (3 when zero), `GutterMarks`, and `OnGutterClick`.
+  `GutterDigits` (3 when zero), `GutterPadding` (the space between the
+  gutter and the text: 4 DIPs with a gutter and 8 without when zero, none
+  when negative), `GutterMarks`, and `OnGutterClick`. A `GutterMark` is a
+  dot in its `Color`, or with `Icon` set to `GutterError`, `GutterWarning`,
+  `GutterInfo` or `GutterBookmark` that icon, for which the gutter widens
+  (a bookmark beside another icon on its line is a small dot); its
+  `Tooltip` shows as an element's tooltip does while the pointer rests on
+  the mark. `GutterMarkColumn` keeps the icons' column from the start, so
+  the text does not move as the first is set; `GutterMarkHint` shows a
+  mark faintly on the line under the pointer that has none, offering one,
+  with its `Tooltip`; and `OnGutterMarkClick` gets a click in the icons'
+  column, which then does not reach `OnGutterClick`.
+- In `View`, `Theme.ActiveLineGutter` fills the gutter on lines with a caret,
+  including wrapped rows. `DiffView` uses its diff gutter styling even when
+  `DiffState.Editable` is enabled. `Theme.GutterBorder` draws a separator
+  inside the gutter's right edge in place of the outermost indent guide. Both
+  colors default to transparent.
+- `Theme.Transparent` leaves `Theme.Background` unpainted in `View` and
+  `DiffView`, so what the app draws behind them shows through. Keep
+  `Background` the color to expect there: the tints of changed lines are made
+  for it, and the pinned scope headers stay filled with it.
 - `LineBackgrounds` and `TextBackgrounds` fill lines or byte ranges under the
   text and selections; recompute them when `st.Version()` changes.
 - `TabSize` and `Indent` (`IndentAuto`, `IndentSpaces`, `IndentTabs`,
   `IndentDetect`, plus standalone `DetectIndent`).
 - `Whitespace` (`WhitespaceSelection`, `WhitespaceNone`, `WhitespaceAll`,
   `WhitespaceTrailing`, `WhitespaceBoundary`).
+- Invisible characters show as a space in a box of the theme's `Warning`
+  color, as VS Code's `editor.unicodeHighlight.invisibleCharacters` does:
+  controls but tab, format characters such as zero-width spaces and the
+  controls of bidirectional text, line and paragraph separators, and the
+  blanks VS Code lists. A right-to-left override then reorders nothing,
+  so code reads in the order a compiler reads it, which Trojan Source
+  (CVE-2021-42574) hides code from reviewers with. Spaces other than
+  U+0020 (the no-break space, U+2000 to U+200A, U+202F, U+205F) are
+  outlined where they are; the ideographic space U+3000 is not. What shapes
+  text shows as it is: joiners and non-joiners in Indic conjuncts and
+  joining scripts (RFC 5892's CONTEXTJ), emoji ZWJ sequences, variation
+  selectors after what they vary, a flag's tags, and a byte order mark
+  opening the text. Diffs box them on both sides, unified diffs in deleted
+  lines too. `NoInvisibleCharacters` (of `State` and `DiffState`) leaves
+  them all to the font.
 - `WrapGuides` (e.g. `[]int{80, 100}`) and `NoIndentGuides`.
-- `ReadOnly`, `Placeholder`, `Label`, `NoAutoClose`, `NoFolding`,
-  `NoActiveLine`, `NoScrollPastEnd`, `ScrollMargin` (3 when zero; negative
-  removes margin).
+- `NoStickyScroll`: by default the header lines of the scopes around the
+  view's top, five at most, stay there as it scrolls, as VS Code's sticky
+  scroll; clicking one brings its line into the text. Brackets make the
+  scopes, or indentation in a language of `IndentScopes`, as Python and
+  YAML.
+- `BracketColors` colors the brackets of nested pairs by their depth, as VS
+  Code's bracket pair colorization: the two of a pair share a color, and the
+  four colors (`Theme.Brackets`) start over past the fourth. Brackets in
+  strings and comments are left alone.
+- `KeepFoldMarkers` keeps fold markers visible when the pointer leaves the
+  gutter. By default only folded lines keep their markers. `NoFolding`
+  turns folding off and hides them all.
+- `ReadOnly`, `Placeholder`, `Label`, `NoAutoClose`, `NoActiveLine`,
+  `NoScrollPastEnd`, `ScrollMargin` (3 when zero; negative removes
+  margin).
+- `NoExtendCommentsAtEnd` leaves a line comment when Enter is pressed at
+  its end: the new line keeps the indentation, without the comment's
+  marker. Enter before the rest of a comment still keeps that rest
+  commented.
 - `FitContent` sizes the editor to the height of its lines for embedding
   inside a scroll view; find and go-to-line bars stick to the visible top.
 - `KeepScrollbars`, `NoScrollbars`, and `Scrollbar` (`editor.ScrollbarStyle`):
@@ -204,11 +342,47 @@ st.OnInput = func(ev editor.InputEvent) bool {
   }
   ```
 
+- `ScrollMarks` adds bookmarks or other app marks to the vertical scroll bar.
+  Each `editor.ScrollMark` colors a zero-based, end-exclusive range of lines
+  `[Start, End)` (up to the first 2,000 marks). Update the ranges and call
+  `st.Refresh()` when editing moves the lines they refer to. Marks share a
+  lane with diagnostics, which draw over them:
+
+  ```go
+  st.ScrollMarks = []editor.ScrollMark{
+  	{Start: 24, End: 25, Color: bookmarkColor},
+  }
+  st.Refresh()
+  ```
+
+- `NoScrollbarCarets` hides the caret marks on the vertical scroll bar while
+  keeping its thumb and the marks of changes, matches, and diagnostics.
 - `Font` (`editor.Font`) and `LineHeight` (13 DIP monospace, 1.5× by default).
 - `CursorShape` (`CursorBar`, `CursorBlock`, `CursorUnderline`, `CursorNone`).
+- `SmoothCaret` glides focused carets to nearby positions reached with the
+  keys. Edits, selection drags, scrolling jumps, and reduced motion place
+  the caret immediately.
 - `DiffBase` (`*editor.Buffer`) shows added/changed/deleted markers in the
   gutter (Cmd+F8 next change, Cmd+Alt+Z revert change).
+- `ChangeColumn` keeps room for those markers while `DiffBase` is not set, so
+  the text stays put when a base read after the file arrives.
 - `ContextMenu func(m *ui.Menu)` appends custom items to the context menu.
+
+## Minimap
+
+`editor.Minimap(st)` shows the text of an editor's `State` small beside it,
+in the colors of its syntax, with the rows in view lit. It has a row for
+each row of the editor, so wrapped lines and folds match. A text taller
+than it scrolls in it with the editor. A click brings the row clicked to
+the top of the view; a drag or the wheel scrolls. Assistive technology
+reads the editor and leaves the minimap out, as VS Code does.
+
+```go
+ui.Row().Children(func() {
+	editor.View(st).Style(s.Grow(1), s.Height(s.Fill))
+	editor.Minimap(st).Style(s.Width(86), s.Height(s.Fill))
+})
+```
 
 ## Languages and highlighting
 
@@ -219,7 +393,55 @@ Rust, C, C++, Java, Kotlin, Scala, Swift, Dart, C#, shell, YAML, TOML, SQL, R,
 Ruby, Lua, PHP, CSS, HTML, ERB, Svelte, XML, Markdown, diff, Dockerfile,
 Makefile, Protobuf, GraphQL, Zig, Nix, Jinja, and HCL.
 
-Define a custom language with `editor.TokenizerFunc`:
+### Custom languages
+
+Describe a language of your own by its comments, strings, words, and operators,
+and `editor.NewLexer` makes its tokenizer, the same one most built-in languages
+use:
+
+```go
+tokenizer, err := editor.NewLexer(editor.LexerRules{
+	LineComments:  []string{"--"},
+	BlockComments: [][2]string{{"--[[", "]]"}},
+	Strings: []editor.StringRule{
+		{Open: "[[", Close: "]]", Multiline: true},
+		{Open: `"`, Close: `"`, Escape: '\\'},
+		{Open: "'", Close: "'", Escape: '\\'},
+	},
+	Words: map[string]editor.TokenKind{
+		"function": editor.TokenKeyword,
+		"local":    editor.TokenKeyword,
+		"end":      editor.TokenKeyword,
+		"nil":      editor.TokenConstant,
+	},
+	Calls:     true, // name( is a function
+	Operators: "+-*/%^#=<>~:",
+})
+if err != nil {
+	return err
+}
+lang := &editor.Language{
+	Name:           "Lua",
+	Extensions:     []string{".lua"},
+	LineComment:    "--",
+	Brackets:       []editor.BracketPair{{Open: "(", Close: ")"}, {Open: "{", Close: "}"}},
+	IncreaseIndent: regexp.MustCompile(`\b(then|do|else|function\b.*\))\s*$`),
+	DecreaseIndent: regexp.MustCompile(`^\s*(end|else|elseif|until)\b`),
+	Tokenizer:      tokenizer,
+}
+st.Buffer.SetLanguage(lang)
+```
+
+`LexerRules` also covers interpolations, string prefixes, nested comments,
+annotations, and case-insensitive keywords. The rules are plain data, so an app
+can read them from files its users add, in a format of its own: `NewLexer`
+returns an error for rules it can't follow. `LanguageFor` and `Languages` know
+the built-in languages only, so match files with your own languages first. The
+built-in languages are linked into an app only when it looks one up, or shows
+patches or Markdown.
+
+For a language rules can't describe, write the tokenizer with
+`editor.TokenizerFunc`:
 
 ```go
 lang := &editor.Language{
@@ -256,6 +478,22 @@ A `Highlighter` implements `Edit(old, new Snapshot, changes []Change)`,
 the background on immutable snapshots and call `invalidate()` when ready. A
 highlighter may also implement `SyntaxSelector`, `Folder`, `BracketMatcher`,
 and `Indenter`.
+
+### Semantic highlighting
+
+What a language server or a parser knows beyond the tokenizer goes in
+`State.SemanticTokens`: byte ranges of the text, each with a `TokenKind`
+whose color in the theme shows over the tokenizer's. Where they overlap,
+the one starting later shows.
+
+```go
+st.SemanticTokens = []editor.SemanticToken{
+	{Start: 4, End: 9, Kind: editor.TokenFunction},
+}
+```
+
+Set another slice to change them, as when the server answers for a new
+`st.Version()`; a slice changed in place is not read again.
 
 ## Completions, hovers, and diagnostics
 
@@ -294,7 +532,12 @@ st.SetDiagnostics(buf.Version(), lsp.Diagnostics())
   `offset` (handle keys on `panel.OnKey`); Escape, an outside press, an edit,
   or `ClosePopup` closes it and returns focus to the editor.
 - `Rect(offset)`, `TextX()`, and `OffsetAt(p)` convert between byte offsets
-  and coordinates in the editor's box.
+  and coordinates in the editor's content box.
+- For overlays, measure x in DIPs from the left edge of the editor's content
+  box, inside its border and padding.
+  `GutterWidth()` gives the gutter's right edge, fixed during horizontal
+  scrolling. `ColumnX(col)` gives the scrolled x of a zero-based guide column
+  before pixel rounding.
 
 ## Replacing ranges
 
@@ -354,7 +597,20 @@ st.SetBlocks(blocks)
 ```
 
 Only blocks in view are built; `Height` estimates off-screen height until
-measured. Pairing a `Block` with an empty `Replacement` spanning full lines
+measured. Setting blocks again rebuilds their elements with `Content`,
+unless a block has a `Key`: a block set again with the same `Key`, even on
+another line, keeps its element and what it holds, such as an input's
+focus and caret, and `Content` doesn't run again:
+
+```go
+st.SetBlocks([]editor.Block{{
+	Line: cell.Line, Key: cell.ID, Interactive: true,
+	Content: func(e ui.Element, b editor.Block) {
+		e.Children(func() { ui.TextInput(cell.Draft) })
+	},
+}})
+```
+ Pairing a `Block` with an empty `Replacement` spanning full lines
 shows the block in place of those lines (as in
 [`examples/code-editor/preview.go`](../../examples/code-editor/preview.go)).
 
@@ -411,6 +667,20 @@ th.Tokens[editor.TokenKeyword] = editor.TokenStyle{Color: s.RGB(0xc6, 0x78, 0xdd
 st.Theme = th
 ```
 
+Besides `Color`, `Bold` and `Italic`, a `TokenStyle` can draw a token
+`Underline`d or with a `Strikethrough`, in another `Font` family (inline
+code in prose), at a `SizeScale` of the line's font size, and raised or
+lowered by `BaselineShift` (superscripts and subscripts):
+
+```go
+th.Tokens[editor.TokenCode].Font = "monospace"
+th.Tokens[editor.TokenDeleted].Strikethrough = true
+```
+
+Decorations are painted over the shaped text, so changing only them (or
+`Color`) lays nothing out again. Rows keep the line's height: use
+`SetLineStyles` for larger lines, as headings.
+
 ### Bars and popups
 
 `RenderFindBar`, `RenderGoToLine`, `RenderCompletions`, and `RenderHover`
@@ -452,6 +722,9 @@ st.RenderHover = func(panel ui.Element, h *editor.HoverCard) {
   `Font()`, `LineHeight()`, `Theme()`.
 - `HoverCard`: `Diagnostics()`, `Text()`, `Content()`, `Range()`, `Font()`,
   `Theme()`.
+
+The completions and the hover are built again as the theme changes, so colors
+read from `Theme()` stay the editor's.
 
 ## Accessibility
 

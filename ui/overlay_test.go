@@ -142,6 +142,69 @@ func TestPopoverTabAndFocusReturn(t *testing.T) {
 	}
 }
 
+// TestPopoverOnARichTextLinkTab: Tab reaches a popover anchored on a link
+// of a RichText, after the paragraph's links, as one anchored on a button
+// after the button, and goes on inside it, though every run is a hidden
+// node.
+func TestPopoverOnARichTextLinkTab(t *testing.T) {
+	labels := []string{"Before", "the guide", "undo", "Rename", "Duplicate", "After"}
+	tt := NewTester(func() {
+		Column().Children(func() {
+			Button("Before")
+			var guide Element
+			RichText(func() {
+				Text("Read ")
+				guide = Link("the guide", "https://example.com/guide")
+				Text(" or ")
+				Text("undo").OnClick(func() {})
+			})
+			Popover(guide, NewSignal(true), func(panel Element) {
+				Button("Rename")
+				Button("Duplicate")
+			})
+			Button("After")
+		})
+	}, 400, 300)
+	tt.Focus("Before")
+	if got := tabs(tt, 0, 5, labels...); !slices.Equal(got, labels[1:]) {
+		t.Fatalf("Tab went %q", got)
+	}
+	if got := tabs(tt, Shift, 5, labels...); !slices.Equal(got, []string{"Duplicate", "Rename", "undo", "the guide", "Before"}) {
+		t.Errorf("Shift+Tab went %q", got)
+	}
+}
+
+// TestPopoverOnANestedRichTextLinkTab: Tab reaches a popover anchored on a
+// link of a RichText inside another too, and an element in that one, which
+// takes no focus as it is in a run, does not hold Tab where it is.
+func TestPopoverOnANestedRichTextLinkTab(t *testing.T) {
+	labels := []string{"Before", "Inline", "the notes", "Copy", "After"}
+	tt := NewTester(func() {
+		Column().Children(func() {
+			Button("Before")
+			var notes Element
+			RichText(func() {
+				Text("See ")
+				RichText(func() {
+					Button("Inline")
+					notes = Link("the notes", "https://example.com/notes")
+				})
+			})
+			Popover(notes, NewSignal(true), func(panel Element) {
+				Button("Copy")
+			})
+			Button("After")
+		})
+	}, 400, 300)
+	tt.Focus("Before")
+	if got := tabs(tt, 0, 3, labels...); !slices.Equal(got, []string{"the notes", "Copy", "After"}) {
+		t.Fatalf("Tab went %q", got)
+	}
+	if got := tabs(tt, Shift, 3, labels...); !slices.Equal(got, []string{"Copy", "the notes", "Before"}) {
+		t.Errorf("Shift+Tab went %q", got)
+	}
+}
+
 func TestDialog(t *testing.T) {
 	open := NewSignal(false)
 	var got []string
@@ -168,7 +231,7 @@ func TestDialog(t *testing.T) {
 		t.Error("Tab left the dialog")
 	}
 	tt.Key(0, KeyN)
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Label == "Behind" {
 			t.Error("assistive technology sees behind the dialog")
 		}
@@ -193,6 +256,86 @@ func TestDialog(t *testing.T) {
 	tt.Key(0, KeyN)
 	if !slices.Equal(got, []string{"n"}) {
 		t.Errorf("got %q after the dialog closed", got)
+	}
+}
+
+// A Dialog's panel is at most 560 DIPs wide, but for a width the app
+// gives it that is not one of its content, and a maximum the app gives
+// it holds over that width.
+func TestDialogPanelTakesTheAppsWidth(t *testing.T) {
+	long := "A long line of text that would take the whole window, were the panel not bounded by its maximum width."
+	for _, c := range []struct {
+		name  string
+		attrs []style.Attr
+		want  float32
+	}{
+		{"default", nil, 560},
+		{"wider", []style.Attr{style.Width(960), style.Height(600)}, 960},
+		{"narrower", []style.Attr{style.Width(400)}, 400},
+		{"auto", []style.Attr{style.Width(style.Auto)}, 560},
+		{"max-content", []style.Attr{style.Width(style.MaxContent)}, 560},
+		{"app's maximum", []style.Attr{style.Width(960), style.MaxWidth(700)}, 700},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			open := NewSignal(true)
+			tt := NewTester(func() {
+				Dialog(open, func(panel Element) {
+					panel.Label("panel").Style(c.attrs...)
+					Text(long)
+				})
+			}, 1120, 760)
+			if w := box(t, tt, "panel").W; w != c.want {
+				t.Errorf("the panel is %v wide, want %v", w, c.want)
+			}
+		})
+	}
+}
+
+// A Dialog's panel stays inside a narrow window, whatever the theme's
+// Spacing, which scales its least width, and follows both as they change;
+// a MinWidth the app gives it holds.
+func TestDialogPanelFitsNarrowWindow(t *testing.T) {
+	var c *Context
+	open, least := NewSignal(true), NewSignal(false)
+	tt := NewTester(func() {
+		c = Current()
+		Dialog(open, func(panel Element) {
+			panel.Label("panel").Style(style.When(least.Get, style.MinWidth(120)))
+			Text("Hello")
+		})
+	}, 1000, 600)
+	defer tt.Close()
+	for _, tc := range []struct{ spacing, window, want float32 }{
+		{4, 1000, 280}, {4, 328, 280}, {4, 300, 252},
+		{5, 1000, 350}, {5, 320, 260},
+		{8, 1000, 560}, {8, 400, 304}, {4, 400, 280},
+	} {
+		theme := *LightTheme()
+		theme.Spacing = tc.spacing
+		c.SetTheme(&theme)
+		tt.Resize(tc.window, 600)
+		tt.Frame()
+		if b := box(t, tt, "panel"); b.W != tc.want || b.X != (tc.window-tc.want)/2 {
+			t.Errorf("Spacing %v, a window %v wide: the panel is %v wide at %v, want %v, centered", tc.spacing, tc.window, b.W, b.X, tc.want)
+		}
+	}
+	least.Set(true)
+	tt.Frame()
+	if b := box(t, tt, "panel"); b.W != 120 {
+		t.Errorf("the panel is %v wide, want the app's least width, 120", b.W)
+	}
+}
+
+// A widget's own MaxHeight gives way to a height the app sets, as its
+// MaxWidth does to a width.
+func TestWidgetMaxHeightGivesWayToTheAppsHeight(t *testing.T) {
+	tt := NewTester(func() {
+		Column().Style(style.Align(style.Start)).Children(func() {
+			Box().Label("bounded").BaseStyle(style.MaxHeight(100)).Style(style.Width(50), style.Height(200))
+		})
+	}, 400, 400)
+	if h := box(t, tt, "bounded").H; h != 200 {
+		t.Errorf("the box is %v high, want the app's 200 over its own MaxHeight(100)", h)
 	}
 }
 
@@ -313,7 +456,7 @@ func TestTooltipInnermostAndDisabled(t *testing.T) {
 	if tt.HasText("Stage changes to commit them") {
 		t.Error("a press left the tip")
 	}
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Label == "Commit" && n.Role == RoleButton && n.Description != "Stage changes to commit them" {
 			t.Errorf("Commit's description is %q", n.Description)
 		}

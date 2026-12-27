@@ -354,3 +354,192 @@ func TestPointerRestingOverScrollAsksNoFrames(t *testing.T) {
 		t.Error("the pointer resting over it asks for frames")
 	}
 }
+
+// Pressing a scrollbar's thumb or track takes over from an active wheel glide
+// on both ScrollView and virtual List instead of letting the wheel keep moving
+// the scroll offset while the thumb is held.
+func TestScrollbarPressStopsWheelGlide(t *testing.T) {
+	t.Run("scrollview thumb", func(t *testing.T) {
+		s := NewScrollState()
+		var sv Element
+		tt := NewTester(func() {
+			sv = ScrollView().TrackScroll(s).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				Box().Style(style.Height(1000), style.NoShrink(true))
+			})
+		}, 200, 200)
+		p := Point{100, 100}
+		tt.MoveTo(p)
+		wheelNotch(tt, p, 200)
+		tt.Advance(32 * time.Millisecond)
+		if s.Y() <= 0 || s.Y() >= 200 {
+			t.Fatalf("mid-glide offset = %v, want between 0 and 200", s.Y())
+		}
+		g := tt.e.barGeometry(sv.id, tt.e.absRect(sv.id))
+		thumb := Point{g.v.X + g.v.W/2, g.v.Y + g.v.H/2}
+		tt.MoveTo(thumb)
+		tt.Press(thumb, 0)
+		held := s.Y()
+		tt.Advance(500 * time.Millisecond)
+		if math.Abs(float64(s.Y()-held)) > 0.01 {
+			t.Fatalf("holding thumb let wheel glide move offset from %v to %v", held, s.Y())
+		}
+		tt.Release(thumb)
+	})
+	t.Run("scrollview track", func(t *testing.T) {
+		s := NewScrollState()
+		var sv Element
+		tt := NewTester(func() {
+			sv = ScrollView().TrackScroll(s).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				Box().Style(style.Height(1000), style.NoShrink(true))
+			})
+		}, 200, 200)
+		p := Point{100, 100}
+		tt.MoveTo(p)
+		wheelNotch(tt, p, 200)
+		tt.Advance(32 * time.Millisecond)
+		g := tt.e.barGeometry(sv.id, tt.e.absRect(sv.id))
+		track := Point{g.vTrack.X + g.vTrack.W/2, g.vTrack.Y + g.vTrack.H - 10}
+		tt.MoveTo(track)
+		tt.Press(track, 0)
+		tt.Release(track)
+		paged := s.Y()
+		tt.Advance(500 * time.Millisecond)
+		if math.Abs(float64(s.Y()-paged)) > 0.01 {
+			t.Fatalf("paging on track let wheel glide move offset from %v to %v", paged, s.Y())
+		}
+	})
+	t.Run("virtual list thumb", func(t *testing.T) {
+		items := make([]int, 100)
+		for i := range items {
+			items[i] = i
+		}
+		s := NewScrollState()
+		var list Element
+		tt := NewTester(func() {
+			list = List(func() []int { return items }, func(i int) int { return i }, func(i int, _ ListRow) {
+				Box().Style(style.Height(30))
+			}).TrackScroll(s).Style(style.Width(style.Fill), style.Height(style.Fill))
+		}, 200, 200)
+		p := Point{100, 100}
+		tt.MoveTo(p)
+		wheelNotch(tt, p, 200)
+		tt.Advance(32 * time.Millisecond)
+		if s.Y() <= 0 || s.Y() >= 200 {
+			t.Fatalf("mid-glide list offset = %v, want between 0 and 200", s.Y())
+		}
+		g := tt.e.barGeometry(list.id, tt.e.absRect(list.id))
+		thumb := Point{g.v.X + g.v.W/2, g.v.Y + g.v.H/2}
+		tt.MoveTo(thumb)
+		tt.Press(thumb, 0)
+		held := s.Y()
+		tt.Advance(500 * time.Millisecond)
+		if math.Abs(float64(s.Y()-held)) > 0.01 {
+			t.Fatalf("holding virtual list thumb let wheel glide move offset from %v to %v", held, s.Y())
+		}
+		tt.Release(thumb)
+	})
+}
+
+// Turned back at the end before the first notch's frame, the wheel's
+// notches the other way take the glide back there: they are not left to
+// an ancestor because the content has not moved yet (#3619).
+func TestWheelReversedAtEnd(t *testing.T) {
+	s := NewScrollState()
+	tt := wheelView(s)
+	tt.SetReduceMotion(false)
+	p := Point{100, 100}
+	tt.Scroll(p, 0, 800)
+	if s.Y() != 800 {
+		t.Fatalf("scrolled to %v, want 800", s.Y())
+	}
+	wheelNotch(tt, p, -99)
+	if !wheelNotch(tt, p, 99) {
+		t.Error("the notch back down was not taken")
+	}
+	for range 5 {
+		wheelNotch(tt, p, 99)
+	}
+	tt.Advance(time.Second)
+	if s.Y() != s.MaxY() {
+		t.Errorf("rests at %v, want %v", s.Y(), s.MaxY())
+	}
+
+	// Same after a slow frame where wheelDuration elapsed before the first
+	// glide frame ran: reversing still cancels the glide instead of jumping
+	// to its target.
+	wheelNotch(tt, p, -99)
+	tt.h.clock = tt.h.clock.Add(wheelDuration + time.Millisecond)
+	if !wheelNotch(tt, p, 30) {
+		t.Error("delayed reversal notch was not taken")
+	}
+	tt.Frame()
+	if s.Y() != s.MaxY() {
+		t.Errorf("first frame after delayed reversal at %v, want %v", s.Y(), s.MaxY())
+	}
+	tt.Advance(time.Second)
+	if s.Y() != s.MaxY() {
+		t.Errorf("after delayed reversal rests at %v, want %v", s.Y(), s.MaxY())
+	}
+
+	// Nested scroll views: the first opposing notch cancels the inner
+	// glide, and the next notch past the end still passes on to the outer.
+	outer, inner := NewScrollState(), NewScrollState()
+	nt := NewTester(func() {
+		ScrollView().TrackScroll(outer).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			ScrollView().TrackScroll(inner).Style(style.Height(100), style.NoShrink(true)).Children(func() {
+				Box().Style(style.Height(150), style.NoShrink(true))
+			})
+			Box().Style(style.Height(1000), style.NoShrink(true))
+		})
+	}, 200, 200)
+	nt.SetReduceMotion(false)
+	np := Point{100, 50}
+	nt.MoveTo(np)
+	nt.Scroll(np, 0, 50)
+	if inner.Y() != 50 || outer.Y() != 0 {
+		t.Fatalf("nested start: inner=%v outer=%v", inner.Y(), outer.Y())
+	}
+	wheelNotch(nt, np, -40)
+	wheelNotch(nt, np, 40)
+	wheelNotch(nt, np, 40)
+	nt.Advance(time.Second)
+	if inner.Y() != 50 || outer.Y() != 40 {
+		t.Errorf("nested reversal: inner=%v outer=%v, want 50 and 40", inner.Y(), outer.Y())
+	}
+}
+
+// Notches going past an end of the content slow down into it, as
+// browsers scroll them, rather than stopping dead there at full speed:
+// the ease ends at the end (#4050).
+func TestWheelGlidesIntoTheEnd(t *testing.T) {
+	s := NewScrollState()
+	tt := wheelView(s)
+	p := Point{100, 100}
+	tt.MoveTo(p)
+	s.ScrollTo(0, 600)
+	tt.Frame()
+	for range 3 {
+		wheelNotch(tt, p, 100)
+	}
+	tt.Advance(wheelDuration * 2 / 3)
+	if y := s.Y(); y <= 600 || y >= 800 {
+		t.Errorf("two thirds through the ease into the end: at %v, want still on the way to 800", y)
+	}
+	tt.Advance(wheelDuration)
+	if s.Y() != 800 || tt.FrameRequested() {
+		t.Errorf("after the ease: at %v, frames asked for %v; want 800 and none", s.Y(), tt.FrameRequested())
+	}
+	s.ScrollTo(0, 200)
+	tt.Frame()
+	for range 3 {
+		wheelNotch(tt, p, -100)
+	}
+	tt.Advance(wheelDuration * 2 / 3)
+	if y := s.Y(); y <= 0 || y >= 200 {
+		t.Errorf("two thirds through the ease into the top: at %v, want still on the way to 0", y)
+	}
+	tt.Advance(wheelDuration)
+	if s.Y() != 0 {
+		t.Errorf("after the ease up: at %v, want 0", s.Y())
+	}
+}

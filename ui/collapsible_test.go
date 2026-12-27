@@ -23,14 +23,14 @@ func TestCollapsible(t *testing.T) {
 	if tt.HasText("Inside") {
 		t.Fatal("closed, it shows its content")
 	}
-	if n := accessNode(t, tt.Access(), platform.RoleDisclosure, "Advanced"); n.States&platform.AccessExpanded != 0 {
+	if n := accessNode(t, tt.accessTree(), platform.RoleDisclosure, "Advanced"); n.States&platform.AccessExpanded != 0 {
 		t.Errorf("closed, the disclosure: %+v", n)
 	}
 	tt.Click("Advanced")
 	if !open.Peek() || !tt.HasText("Inside") {
 		t.Fatalf("a click: open %v, shows %q", open.Peek(), tt.Texts())
 	}
-	if n := accessNode(t, tt.Access(), platform.RoleDisclosure, "Advanced"); n.States&platform.AccessExpanded == 0 {
+	if n := accessNode(t, tt.accessTree(), platform.RoleDisclosure, "Advanced"); n.States&platform.AccessExpanded == 0 {
 		t.Errorf("open, the disclosure: %+v", n)
 	}
 	// Tab goes into the content; Space and Enter close and open.
@@ -114,6 +114,62 @@ func TestDynamicKeepsFocusThroughExit(t *testing.T) {
 	}
 }
 
+// A text input made anew in the focus's place goes on where the one
+// before left it, when it edits the same value: its caret, its selection
+// and its history of edits (#3466).
+func TestDynamicKeepsTextInputState(t *testing.T) {
+	for _, exit := range []bool{false, true} {
+		key := NewSignal(0)
+		q, other := NewSignal(""), NewSignal("hello world")
+		var in *TextInputElement
+		leaving := style.Of()
+		if exit {
+			leaving = style.Of(Animate(linear), style.Exit(style.Opacity(0)))
+		}
+		tt := NewTester(func() {
+			DynamicOn(key.Get, func(k int) {
+				Column().Style(leaving).Children(func() {
+					v := q
+					if k == 2 {
+						v = other
+					}
+					in = TextInput(v)
+					in.Label("Search")
+				})
+			})
+		}, 300, 200)
+		tt.Focus("Search")
+		tt.Type("hello world")
+		for range 3 {
+			tt.Key(0, KeyLeft)
+		}
+		tt.Key(Shift, KeyLeft)
+		key.Set(1)
+		tt.Frame()
+		if a, b := in.TextSelection(); !tt.Focused("Search") || a != 7 || b != 8 {
+			t.Fatalf("exit %v: remade, focused %v, selection %d..%d, want 7..8", exit, tt.Focused("Search"), a, b)
+		}
+		tt.Type("X")
+		if q.Peek() != "hello wXrld" {
+			t.Fatalf("exit %v: typed over the selection: %q", exit, q.Peek())
+		}
+		tt.Key(Cmd, KeyZ)
+		tt.Key(Cmd, KeyZ)
+		if q.Peek() != "" {
+			t.Fatalf("exit %v: undo took back the typing before the remake to %q", exit, q.Peek())
+		}
+		// An input of another value starts anew, its caret at the end.
+		tt.Type("hello world")
+		tt.Key(0, KeyLeft)
+		key.Set(2)
+		tt.Advance(time.Second)
+		if a, b := in.TextSelection(); a != 11 || b != 11 {
+			t.Errorf("exit %v: another value took the selection %d..%d", exit, a, b)
+		}
+		tt.Close()
+	}
+}
+
 func TestAccordion(t *testing.T) {
 	general, privacy, advanced := NewSignal(true), NewSignal(false), NewSignal(false)
 	tt := NewTester(func() {
@@ -158,7 +214,7 @@ func TestAccordion(t *testing.T) {
 		name string
 		open bool
 	}{{"General", true}, {"Privacy", true}, {"Advanced", false}} {
-		if n := accessNode(t, tt.Access(), platform.RoleDisclosure, s.name); (n.States&platform.AccessExpanded != 0) != s.open {
+		if n := accessNode(t, tt.accessTree(), platform.RoleDisclosure, s.name); (n.States&platform.AccessExpanded != 0) != s.open {
 			t.Errorf("%s: %+v", s.name, n)
 		}
 	}
@@ -198,12 +254,12 @@ func TestAccordionDisabledAndScroll(t *testing.T) {
 	}, 200, 200)
 	tt.Click("Section A")
 	tt.Key(0, KeyEnd)
-	if !focused(tt, "Section T") || tt.e.x(sc.id).scrollY == 0 {
-		t.Errorf("End: scrolled to %v", tt.e.x(sc.id).scrollY)
+	if !focused(tt, "Section T") || tt.e.x(sc.id).scroll.scrollY == 0 {
+		t.Errorf("End: scrolled to %v", tt.e.x(sc.id).scroll.scrollY)
 	}
 	tt.Key(0, KeyHome)
-	if !focused(tt, "Section A") || tt.e.x(sc.id).scrollY > 1 {
-		t.Errorf("Home: scrolled to %v", tt.e.x(sc.id).scrollY)
+	if !focused(tt, "Section A") || tt.e.x(sc.id).scroll.scrollY > 1 {
+		t.Errorf("Home: scrolled to %v", tt.e.x(sc.id).scroll.scrollY)
 	}
 }
 
@@ -247,7 +303,7 @@ func TestToolbar(t *testing.T) {
 	if tt.e.style(tt.find("Share")).Background != style.Palette.Accent {
 		t.Error("the app's style of a button was lost")
 	}
-	accessNode(t, tt.Access(), platform.RoleToolbar, "Format")
+	accessNode(t, tt.accessTree(), platform.RoleToolbar, "Format")
 }
 
 // TestCollapsibleMoves opens and closes the panel over 200 ms, what is

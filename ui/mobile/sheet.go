@@ -3,6 +3,7 @@ package mobile
 import (
 	"time"
 
+	"github.com/egoist/mygo/internal/l10n"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -13,6 +14,10 @@ type SheetOptions struct {
 	// in any order: UISheetPresentationController's medium and large are
 	// {0.5, 0.92}. It opens at the first, and at 0.5 when there is none.
 	Detents []float32
+	// DetentsFunc returns the detents in place of Detents, which the sheet
+	// follows while it shows, as one fitting a list that grows: a change
+	// moves it, in the same order, to the detent it rests at, or the last.
+	DetentsFunc func() []float32
 	// NoGrabber hides the grabber at its top.
 	NoGrabber bool
 	// NoDismiss keeps it from going away by a drag, a tap outside or back.
@@ -38,36 +43,53 @@ const closing = 400 * time.Millisecond
 //	})
 func Sheet(open *ui.Signal[bool], o SheetOptions, content func()) {
 	c := ui.Current()
-	detents := o.Detents
-	if len(detents) == 0 {
-		detents = []float32{0.5}
+	// detents are the heights it rests at now, and tall the tallest.
+	detents := func() []float32 {
+		ds := o.Detents
+		if o.DetentsFunc != nil {
+			ds = o.DetentsFunc()
+		}
+		if len(ds) == 0 {
+			ds = []float32{0.5}
+		}
+		return ds
 	}
-	tall := float32(0)
-	for _, d := range detents {
-		tall = max(tall, d)
+	tall := func() float32 {
+		t := float32(0)
+		for _, d := range detents() {
+			t = max(t, d)
+		}
+		return t
 	}
 	bg := o.Background
 	if !bg.IsSet() {
 		bg = style.Palette.Background
 	}
-	// detent is the detent it rests at, len(detents) for closed; shown
+	// A clear panel, as iOS's action sheet's, casts no shadow.
+	var shadow style.Attr
+	if bg != style.Transparent {
+		shadow = style.Shadow(style.BoxShadow{Y: -2, Blur: 16, Color: style.RGBA(0, 0, 0, 0.18)})
+	}
+	// detent is the detent it rests at, closed for none; shown
 	// says it is in the window, which it stays in as it goes down.
-	detent := ui.NewSignal(len(detents))
+	const closed = -1
+	detent := ui.NewSignal(closed)
 	shown := ui.NewSignal(false)
+	d := newDrag(c, style.Vertical)
 	stop := func() {} // cancels the timer set, as the sheet goes
 	ui.OnCleanup(func() { stop() })
 	ui.Watch(open.Get, func(o, _ bool) {
 		if o {
-			shown.Set(true)
-			// From below the window, up to the first detent.
 			stop()
-			stop = c.After(time.Millisecond, func() {
-				if open.Peek() {
-					detent.Set(0)
-				}
-			})
+			// Shown, it goes back up from where it is; otherwise it comes
+			// up once laid out below the window (AfterFrame below).
+			if shown.Peek() {
+				detent.Set(0)
+			}
+			shown.Set(true)
 		} else if shown.Peek() {
-			detent.Set(len(detents))
+			detent.Set(closed)
+			d.stop()
 			stop()
 			stop = c.After(closing, func() {
 				if !open.Peek() {
@@ -79,19 +101,26 @@ func Sheet(open *ui.Signal[bool], o SheetOptions, content func()) {
 	// rest is how far down the panel rests at detent i, in percent of its
 	// height (tall of the window's).
 	rest := func(i int) float32 {
-		if i >= len(detents) {
+		if i == closed {
 			return 100
 		}
-		return (tall - detents[i]) / tall * 100
+		ds, t := detents(), tall()
+		return (t - ds[min(i, len(ds)-1)]) / t * 100
 	}
 	dismiss := func() {
 		if !o.NoDismiss {
 			open.Set(false)
 		}
 	}
-	d := newDrag(c, style.Vertical)
 	safe := c.SafeArea()
 	ui.Show(shown, func() {
+		// Laid out below the window, it comes up from there: set before
+		// then, it would show at its detent at once.
+		ui.AfterFrame(func() {
+			if open.Peek() && detent.Peek() == closed {
+				detent.Set(0)
+			}
+		})
 		ui.Overlay(func() {
 			var panel ui.Element
 			back := ui.Box().Style(style.Dynamic(func() style.Attr {
@@ -104,8 +133,8 @@ func Sheet(open *ui.Signal[bool], o SheetOptions, content func()) {
 			})).Modal().OverlayShortcut(0, ui.KeyEscape, dismiss).OnClick(dismiss)
 			back.Children(func() {
 				panel = ui.Column().Style(style.Dynamic(func() style.Attr {
-					return style.Of(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Bottom(0), style.Height(style.Percent(tall*100)),
-						style.Background(bg), style.Radius(overlayRadius()), style.Shadow(style.BoxShadow{Y: -2, Blur: 16, Color: style.RGBA(0, 0, 0, 0.18)}),
+					return style.Of(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Bottom(0), style.Height(style.Percent(tall()*100)),
+						style.Background(bg), style.Radius(overlayRadius()), shadow,
 						style.Y(d.at.Get()), style.TranslatePercent(0, rest(detent.Get())), style.Scale(1), ui.Animate(d.transition()))
 				})).Role(ui.RoleDialog).Label(o.Label).OnClick(func() {}) // clicks in it stay in it
 				d.on(panel)
@@ -114,8 +143,9 @@ func Sheet(open *ui.Signal[bool], o SheetOptions, content func()) {
 					at := rest(detent.Peek()) / 100 * h
 					lo, hi := -at, h-at
 					if o.NoDismiss {
-						hi = (rest(len(detents)-1)/100)*h - at
-						for i := range detents {
+						n := len(detents())
+						hi = (rest(n-1)/100)*h - at
+						for i := range n {
 							hi = max(hi, rest(i)/100*h-at)
 						}
 					}
@@ -127,16 +157,18 @@ func Sheet(open *ui.Signal[bool], o SheetOptions, content func()) {
 						return
 					}
 					to := rest(detent.Peek())/100*h + pos + throw(velocity)
+					n := len(detents())
 					var points []float32
-					for i := range detents {
+					for i := range n {
 						points = append(points, rest(i)/100*h)
 					}
 					if !o.NoDismiss {
 						points = append(points, h)
 					}
-					i := nearest(to, points)
-					detent.Set(i)
-					if i >= len(detents) {
+					if i := nearest(to, points); i < n {
+						detent.Set(i)
+					} else {
+						detent.Set(closed)
 						open.Set(false)
 					}
 				}
@@ -146,7 +178,7 @@ func Sheet(open *ui.Signal[bool], o SheetOptions, content func()) {
 					// as far as band lets it, it leaves no gap at the
 					// window's bottom.
 					ui.Box().Style(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Top(style.Percent(50)),
-						style.Height(style.Percent(50+100/tall)), style.Background(bg))
+						style.Background(bg), style.Dynamic(func() style.Attr { return style.Height(style.Percent(50 + 100/tall())) }))
 					if !o.NoGrabber {
 						ui.Box().Style(style.Width(36), style.Height(5), style.Radius(2.5), style.Background(style.Palette.TextMuted.Alpha(0.35)),
 							style.AlignSelf(style.Center), style.NoShrink(true), style.Top(8))
@@ -176,24 +208,31 @@ type Action struct {
 // ActionSheetOptions are what an ActionSheet says.
 type ActionSheetOptions struct {
 	Title, Message string
-	// Cancel is what its button of going back says, "Cancel" by default.
+	// Cancel is what its button of going back says, localized "Cancel" by default.
 	Cancel string
 }
 
 // ActionSheet shows a list of choices coming up from the bottom of the
 // window while open is true: iOS's action sheet on Cupertino, a bottom
-// sheet's list on Material. Choosing one, or going back, sets open to
-// false.
+// sheet's list on Material, which scrolls where there are more than it has
+// the room for. Choosing one, or going back, sets open to false.
 func ActionSheet(open *ui.Signal[bool], o ActionSheetOptions, actions ...Action) {
-	if o.Cancel == "" {
-		o.Cancel = "Cancel"
+	c := ui.Current()
+	cancelLabel := func() string {
+		if o.Cancel != "" {
+			return o.Cancel
+		}
+		return l10n.In(c.Locale()).Cancel()
 	}
 	if Current() == Cupertino {
 		Sheet(open, SheetOptions{Detents: []float32{0.6}, NoGrabber: true, Background: style.Transparent, Label: o.Title}, func() {
-			ui.Column().Style(style.Padding(0, 8, 8, 8), style.Gap(8), style.Grow(1), style.Justify(style.End)).Children(func() {
-				ui.Column().Style(style.Background(style.Palette.Surface), style.Radius(14), style.Overflow(style.Clip)).Children(func() {
+			// Around its groups the sheet is clear: a tap there is outside it.
+			ui.Column().Style(style.Padding(0, 8, 8, 8), style.Gap(8), style.Grow(1), style.Justify(style.End)).
+				Role(ui.RoleNone).OnClick(func() { open.Set(false) }).Children(func() {
+				ui.Column().Style(style.Background(style.Palette.Surface), style.Radius(14), style.Overflow(style.Clip)).
+					Role(ui.RoleNone).OnClick(func() {}).Children(func() {
 					if o.Title != "" || o.Message != "" {
-						ui.Column().Style(style.Padding(14, 16), style.Align(style.Center), style.Gap(2)).Children(func() {
+						ui.Column().Style(style.Padding(14, 16), style.Align(style.Center), style.Gap(2), style.NoShrink(true)).Children(func() {
 							if o.Title != "" {
 								ui.Text(o.Title).Style(style.FontSize(13), style.FontWeight(style.Bold), style.TextColor(style.Palette.TextMuted))
 							}
@@ -203,18 +242,20 @@ func ActionSheet(open *ui.Signal[bool], o ActionSheetOptions, actions ...Action)
 						})
 						ui.Divider()
 					}
-					for i, a := range actions {
-						if i > 0 {
-							ui.Divider()
+					ui.ScrollView().Children(func() {
+						for i, a := range actions {
+							if i > 0 {
+								ui.Divider()
+							}
+							actionRow(a, open, 57, true)
 						}
-						actionRow(a, open, 57, true)
-					}
+					})
 				})
-				cancel := ui.Row().BaseStyle(style.Direction(style.Horizontal), style.Height(57), style.Align(style.Center), style.Justify(style.Center),
-					style.Background(style.Palette.Surface), style.Radius(14), pressStyle()).Role(ui.RoleButton).Label(o.Cancel).
-					OnClick(func() { open.Set(false) })
+				cancel := ui.Row().BaseStyle(style.Direction(style.Horizontal), style.Height(57), style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center),
+					style.Background(style.Palette.Surface), style.Radius(14), pressStyle()).Role(ui.RoleButton).Label(cancelLabel).
+					Focusable().OnClick(func() { open.Set(false) })
 				cancel.Children(func() {
-					ui.Text(o.Cancel).Style(style.FontWeight(style.Bold), style.TextColor(style.Palette.Accent), style.FontSize(20))
+					ui.Text(cancelLabel).Style(style.FontWeight(style.Bold), style.TextColor(style.Palette.Accent), style.FontSize(20))
 				})
 			})
 		})
@@ -222,12 +263,21 @@ func ActionSheet(open *ui.Signal[bool], o ActionSheetOptions, actions ...Action)
 	}
 	Sheet(open, SheetOptions{Detents: []float32{0.5}, Label: o.Title}, func() {
 		ui.Column().Style(style.Grow(1)).Children(func() {
-			if o.Title != "" {
-				ui.Text(o.Title).Style(style.TextColor(style.Palette.TextMuted), style.Padding(12, 24))
+			if o.Title != "" || o.Message != "" {
+				ui.Column().Style(style.Padding(12, 24), style.Gap(4), style.NoShrink(true)).Children(func() {
+					if o.Title != "" {
+						ui.Text(o.Title).Style(style.TextColor(style.Palette.TextMuted))
+					}
+					if o.Message != "" {
+						ui.Text(o.Message).Style(style.FontSize(14), style.TextColor(style.Palette.TextMuted))
+					}
+				})
 			}
-			for _, a := range actions {
-				actionRow(a, open, 52, false)
-			}
+			ui.ScrollView().Style(style.Grow(1)).Children(func() {
+				for _, a := range actions {
+					actionRow(a, open, 52, false)
+				}
+			})
 		})
 	})
 }
@@ -244,7 +294,7 @@ func actionRow(a Action, open *ui.Signal[bool], height float32, centered bool) {
 	}
 	row := ui.Row().BaseStyle(style.Direction(style.Horizontal), style.Height(height), style.Align(style.Center), style.Justify(justify),
 		style.Padding(0, 24), pressStyle(), style.Disabled(style.Opacity(0.4))).
-		Role(ui.RoleButton).Label(a.Label).Disabled(a.Disabled).OnClick(func() {
+		Role(ui.RoleButton).Label(a.Label).Disabled(a.Disabled).Focusable().FocusRingOffset(insideRing).OnClick(func() {
 		open.Set(false)
 		if a.OnTap != nil {
 			a.OnTap()

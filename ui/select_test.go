@@ -50,7 +50,7 @@ func TestSelect(t *testing.T) {
 	if other != 0 || tt.HasText("Team") {
 		t.Errorf("a press outside: other %d, texts %q", other, tt.Texts())
 	}
-	for _, n := range tt.Access().Nodes {
+	for _, n := range tt.accessTree().Nodes {
 		if n.Label == "Plan" && (n.Role != RolePopUpButton || n.Value != "Pro") {
 			t.Errorf("Plan is %v %q, plan %q", n.Role, n.Value, plan.Peek())
 		}
@@ -149,7 +149,7 @@ func TestComboboxAccessibility(t *testing.T) {
 	tt.Focus("Font")
 	tt.Key(0, KeyDown) // the options, on Arial
 	tt.Key(0, KeyDown)
-	tree := tt.Access()
+	tree := tt.accessTree()
 	var cb, list, focus platform.AccessNode
 	for _, n := range tree.Nodes {
 		switch {
@@ -177,7 +177,7 @@ func TestComboboxAccessibility(t *testing.T) {
 	tt.Type("co")
 	tt.Key(0, KeyDown)
 	tt.Key(0, KeyDown)
-	tree = tt.Access()
+	tree = tt.accessTree()
 	for _, n := range tree.Nodes {
 		if n.ID == tree.Focus && (n.Label != "Comic Sans" || n.PosInSet != 2 || n.SetSize != 2) {
 			t.Errorf("with co typed, the focus is on %+v", n)
@@ -213,5 +213,56 @@ func TestPositionsInSets(t *testing.T) {
 		if n, _ := accessNodeOf(tt, w.label); n.PosInSet != w.pos || n.SetSize != w.size {
 			t.Errorf("%s is %d of %d, not %d of %d", w.label, n.PosInSet, n.SetSize, w.pos, w.size)
 		}
+	}
+}
+
+// A select of values of its own shows their names, and chooses the
+// values.
+func TestSelectNamed(t *testing.T) {
+	unit := NewSignal("km")
+	names := map[string]string{"km": "Kilometers", "mi": "Miles"}
+	tt := NewTester(func() {
+		Row().Style(style.Padding(20)).Children(func() {
+			SelectNamed(unit, []string{"km", "mi"}, func(v string) string { return names[v] }).Label("Unit")
+		})
+	}, 400, 300)
+	if !tt.HasText("Kilometers") || tt.HasText("km") {
+		t.Fatalf("the select shows %q", tt.Texts())
+	}
+	tt.Click("Unit")
+	wantFocus(t, tt, "Kilometers")
+	tt.Click("Miles")
+	if unit.Peek() != "mi" || !tt.HasText("Miles") {
+		t.Errorf("unit %q, texts %q", unit.Peek(), tt.Texts())
+	}
+	for _, n := range tt.accessTree().Nodes {
+		if n.Label == "Unit" && n.Value != "Miles" {
+			t.Errorf("assistive technology hears %q", n.Value)
+		}
+	}
+	// Typing a name's first letter goes to it.
+	tt.Click("Unit")
+	tt.Key(0, KeyK)
+	wantFocus(t, tt, "Kilometers")
+}
+
+// The names of a select of values said by a catalog are said again in
+// place as the language changes: the view is not made anew, and the
+// select keeps its value.
+func TestSelectNamedLanguage(t *testing.T) {
+	say, _, setLang := translatedApp(t)
+	made := 0
+	choice := NewSignal("open")
+	tt := NewTester(func() {
+		made++
+		SelectNamed(choice, []string{"open", "more"}, func(v string) string { return say(v) }).Label("Choice")
+	}, 300, 200)
+	if !tt.HasText("Open") {
+		t.Fatalf("texts %q", tt.Texts())
+	}
+	setLang(tt, "de")
+	tt.Frame()
+	if made != 1 || !tt.HasText("Öffnen") || choice.Peek() != "open" {
+		t.Errorf("made %d times, texts %q, choice %q", made, tt.Texts(), choice.Peek())
 	}
 }

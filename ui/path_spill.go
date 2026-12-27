@@ -53,6 +53,10 @@ type pathSpills struct {
 	// once, without asking for room.
 	last  bool
 	until uint64
+	// yield is the last paint in which paths larger than a tile spill at
+	// once, without trying the atlas, which glyphs found no room in
+	// (pathState.lastRoom).
+	yield uint64
 	// drawn counts the paths drawn into layers, by which a node tells
 	// that it spilled (node.fleeting).
 	drawn uint64
@@ -88,6 +92,7 @@ type pathSpill struct {
 // start of its masks there, which the path draws into whole if into, in
 // the paint of op and with the color of tint.
 type spillPath struct {
+	_     [0]func()
 	layer *pathSpill
 	into  bool
 	start int32
@@ -125,7 +130,7 @@ func (p *Painter) spillOnTop() *pathSpill {
 		return nil
 	}
 	for _, l := range sp.layers {
-		if l.open && l.s == p.s && l.op == n-1 && p.s.Ops[n-1].Image == l.img {
+		if l.open && l.s == p.s && l.op == n-1 && p.s.ImageOf(&p.s.Ops[n-1]) == l.img {
 			return l
 		}
 	}
@@ -185,7 +190,7 @@ func (p *Painter) openSpill() *pathSpill {
 
 // shown reports whether the layer's scene still shows it.
 func (l *pathSpill) shown() bool {
-	return l.s != nil && l.op >= 0 && l.op < len(l.s.Ops) && l.s.Ops[l.op].Image == l.img
+	return l.s != nil && l.op >= 0 && l.op < len(l.s.Ops) && l.s.ImageOf(&l.s.Ops[l.op]) == l.img
 }
 
 // reset empties the layer, for scene s.
@@ -361,7 +366,7 @@ func (p *Painter) endSpill() {
 		p.closeSpillOp()
 		if l.op < 0 {
 			l.op = len(p.s.Ops)
-			p.s.Ops = append(p.s.Ops, scene.Op{Kind: scene.OpImage, Image: l.img})
+			p.s.Ops = append(p.s.Ops, scene.Op{Kind: scene.OpImage, ImageIdx: p.s.AddImage(l.img)})
 		}
 	}
 	*cur = spillPath{}
@@ -400,7 +405,7 @@ func (l *pathSpill) show() {
 	if !l.shown() {
 		i = -1
 		for k := range l.s.Ops {
-			if l.s.Ops[k].Kind == scene.OpImage && l.s.Ops[k].Image == l.img {
+			if l.s.Ops[k].Kind == scene.OpImage && l.s.ImageOf(&l.s.Ops[k]) == l.img {
 				i = k
 				break
 			}

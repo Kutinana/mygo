@@ -60,11 +60,16 @@ type dragDataObject struct {
 	clipboard bool
 	concealed bool
 	onRelease func()
+	// Promised files set fileData, which renders the contents format. A
+	// nil medium only asks whether it could, for QueryGetData.
+	contents formatEtc
+	fileData func(formatEtc, *stgMedium) uintptr
 }
 type oleDragSource struct {
 	vtbl     *[5]uintptr
 	refs     int32
 	canceled bool
+	dropped  bool // QueryContinueDrag accepted the button release
 	escaped  bool // Escape or CancelDataDrag ended the drag
 }
 type formatEnum struct {
@@ -108,6 +113,9 @@ func initDataSource() {
 			d := dragObjects[this]
 			f := *(*formatEtc)(native(format))
 			*(*stgMedium)(native(medium)) = stgMedium{}
+			if d.fileData != nil && f.Format == d.contents.Format {
+				return d.fileData(f, (*stgMedium)(native(medium)))
+			}
 			if f.Format == cfBitmap && d.providers[cfBitmap] != nil {
 				return d.renderBitmap(f, (*stgMedium)(native(medium)))
 			}
@@ -160,6 +168,9 @@ func initDataSource() {
 		syscall.NewCallback(func(this, format uintptr) uintptr {
 			d := dragObjects[this]
 			f := *(*formatEtc)(native(format))
+			if d.fileData != nil && f.Format == d.contents.Format {
+				return d.fileData(f, nil)
+			}
 			if f.Format == cfBitmap && d.providers[cfBitmap] != nil {
 				if bitmapFormat(f) {
 					return sOK
@@ -213,6 +224,9 @@ func initDataSource() {
 				}
 				formats = append(formats, format)
 			}
+			if d := dragObjects[this]; d.fileData != nil {
+				formats = append(formats, d.contents)
+			}
 			*(*uintptr)(native(out)) = newFormatEnum(formats, 0)
 			return sOK
 		}),
@@ -236,6 +250,7 @@ func initDataSource() {
 				return dragDropCancel
 			}
 			if keys&1 == 0 {
+				dragSources[this].dropped = true
 				return dragDropDrop
 			}
 			return sOK
@@ -367,7 +382,6 @@ func setTransferProviders(d *dragDataObject, data transfer.Data, session string)
 		d.providers[f] = provider
 	}
 	for _, f := range data.Formats() {
-		f := f
 		add(uint16(registerClipboardFormat(string(f))), func() ([]byte, error) { return data.Read(f) })
 		if d.clipboard {
 			// HGLOBAL allocations can include padding after OleFlushClipboard.
@@ -450,12 +464,14 @@ func setTransferProviders(d *dragDataObject, data transfer.Data, session string)
 func (s *surface) SetDropFormats([]transfer.Format) {} // OLE enumerates the offered IDataObject.
 func (s *surface) StartDataDrag(r platform.DragRequest) {
 	dropOnce.Do(initDropTarget)
-	data := newDragData(r)
-	source := &oleDragSource{vtbl: &dragSourceVtbl, refs: 1}
+	s.runDataDrag(r, newDragData(r), &oleDragSource{})
+}
+
+func (s *surface) runDataDrag(r platform.DragRequest, data uintptr, source *oleDragSource) {
+	source.vtbl, source.refs = &dragSourceVtbl, 1
 	p := uintptr(unsafe.Pointer(source))
 	dragSources[p] = source
 	s.dragSource = source
-	defer func() { s.dragSource = nil; release(p); release(data) }()
 	if len(r.Preview) > 0 {
 		s.dragImage(r, data)
 	}
@@ -466,6 +482,7 @@ func (s *surface) StartDataDrag(r platform.DragRequest) {
 	end := screen{}.CursorPoint()
 	result := transfer.Result{Operation: transfer.Operation(effect) & (transfer.Copy | transfer.Move), Point: image.Point{X: end.X, Y: end.Y}}
 	if hr != dragDropDrop {
+		source.dropped = false
 		result.Operation = transfer.None
 		result.Canceled = hr == dragDropCancel || hr == sOK
 		result.Escaped = result.Canceled && source.escaped
@@ -476,6 +493,12 @@ func (s *surface) StartDataDrag(r platform.DragRequest) {
 	if err := dragObjects[data].err; err != nil {
 		result.Operation, result.Canceled, result.Escaped, result.Err = transfer.None, false, false, err
 	}
+	// Done can start another drag in a nested event loop.
+	if s.dragSource == source {
+		s.dragSource = nil
+	}
+	release(p)
+	release(data)
 	r.Done(result)
 }
 func (s *surface) CancelDataDrag() {
@@ -508,8 +531,8 @@ func (s *surface) dragImage(r platform.DragRequest, data uintptr) {
 	}
 	defer procDeleteObject.Call(bmp)
 	pix := unsafe.Slice((*byte)(native(bits)), w*h*4)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			i := (min(int(float64(y)/scale), r.Height-1)*r.Width + min(int(float64(x)/scale), r.Width-1)) * 4
 			copy(pix[(y*w+x)*4:][:4], r.Preview[i:i+4])
 		}
@@ -623,6 +646,7 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 	} else if keys&4 != 0 {
 		d.Offer.Suggested = transfer.Move
 	}
+	inProcess := dragObjects[data] != nil
 	formats := map[transfer.Format]uint16{}
 	add := func(f uint16) {
 		canonical := oleFormat(f)
@@ -630,6 +654,7 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 			return
 		}
 		if canonical == platform.DragSessionFormat {
+			inProcess = true
 			if b, err := oleDataBytes(data, f); err == nil {
 				d.Session = strings.TrimRight(string(b), "\x00")
 			}
@@ -653,7 +678,7 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 	var enum uintptr
 	if comCall(data, dataEnumFormatEtc, 1, uintptr(unsafe.Pointer(&enum))) == sOK && enum != 0 {
 		defer release(enum)
-		for n := 0; n < 1024; n++ {
+		for range 1024 {
 			var f formatEtc
 			if comCall(enum, 3, 1, uintptr(unsafe.Pointer(&f)), 0) != sOK {
 				break
@@ -671,6 +696,11 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 		format := nativeFormat(f)
 		if comCall(data, dataQueryGetData, uintptr(unsafe.Pointer(&format))) == sOK {
 			add(f)
+		}
+	}
+	if d.HasFiles && !inProcess {
+		if paths := droppedPaths(data); len(paths) > 0 {
+			d.Offer.Files = paths
 		}
 	}
 	return d, formats

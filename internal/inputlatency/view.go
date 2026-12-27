@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -35,7 +36,21 @@ var rows = func() []int {
 	return r
 }()
 
+// onGlass puts the content on a pane of the system's glass (-glass),
+// whose material leaves a hole in the frames where it shows.
+var onGlass bool
+
 func view() {
+	if onGlass {
+		ui.Column().Style(padded).Children(func() {
+			ui.Column().Style(area, style.Radius(16)).Material(glass.Glass{Native: true}).Children(content)
+		})
+		return
+	}
+	content()
+}
+
+func content() {
 	switch mode {
 	case "type":
 		text := ui.NewSignal(strings.Repeat("The quick brown fox jumps over the lazy dog. ", 40))
@@ -69,6 +84,8 @@ func view() {
 			}
 			p.AnimationFrame()
 		})
+	case "ink":
+		inkContent()
 	case "drag":
 		// The box follows the pointer that presses it by its pose, which
 		// moves what it paints without laying anything out.

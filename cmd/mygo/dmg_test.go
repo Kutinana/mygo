@@ -282,10 +282,14 @@ esac
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	dmg, err := buildDMG(c, app, filepath.Dir(app), runtime.GOARCH, buildOptions{sign: "-"})
+	artifacts, err := packageMacOS(c, app, filepath.Dir(app), runtime.GOARCH, buildOptions{sign: "-"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(artifacts) != 1 {
+		t.Fatalf("packageMacOS returned %q, want 1 disk image", artifacts)
+	}
+	dmg := artifacts[0]
 	data, _ := os.ReadFile(log)
 	want := "submit DMG Test.zip 1\nstaple DMG Test.app\nsubmit " + filepath.Base(dmg) + " 0\nstaple " + filepath.Base(dmg) + "\n"
 	if string(data) != want {
@@ -493,7 +497,7 @@ func testModule(t *testing.T, files map[string]string) string {
 		t.Fatal(err)
 	}
 	gomod := "module example.com/app\n\nrequire github.com/egoist/mygo v0.0.0\n\nreplace github.com/egoist/mygo => " + repo + "\n"
-	for _, line := range strings.Split(string(mod), "\n") {
+	for line := range strings.SplitSeq(string(mod), "\n") {
 		if strings.HasPrefix(line, "go ") {
 			gomod += line + "\n" // the go version MyGo needs
 		}
@@ -574,7 +578,7 @@ func goDirective(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(string(mod), "\n") {
+	for line := range strings.SplitSeq(string(mod), "\n") {
 		if strings.HasPrefix(line, "go ") {
 			return strings.TrimSpace(line)
 		}

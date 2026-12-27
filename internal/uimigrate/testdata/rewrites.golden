@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
+	term "github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
@@ -28,6 +29,7 @@ func (a *app) view(query *ui.Signal[string], tab *ui.Signal[int], gain *ui.Signa
 	ui.ScrollView().Style(s.Overflow(s.ScrollBoth), s.Padding(8)).Children(func() {})
 	ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {})
 	ui.TextInput(query).Placeholder("Search").Password(true).Style(s.FontWeight(s.Bold))
+	ui.TextInput(query).ReadOnly(true).Style(s.FontWeight(s.Bold))
 	ui.Image((*ui.Bitmap)(nil)).Fit(ui.Cover).Style(s.Width(40))
 	tabs := ui.TabsBase(tab)
 	tabs.List.Children(func() {})
@@ -51,4 +53,9 @@ func (a *app) view(query *ui.Signal[string], tab *ui.Signal[int], gain *ui.Signa
 	_ = glass.NewGroup(glass.Group{})
 
 	_ = mobile.SheetOptions{Background: s.Palette.Surface}
+}
+
+func pane(t *term.Terminal) {
+	term.View(t).Style(s.Width(s.Fill), s.Height(s.Fill)).AutoFocus()
+	term.View(t).Key("pane").Style(s.Padding(4))
 }

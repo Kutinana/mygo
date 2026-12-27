@@ -206,7 +206,7 @@ func TestDocumentSave(t *testing.T) {
 	<-writing
 	d.Set("four")
 	close(release)
-	if err := <-done; err != nil {
+	if err := wait.For(t, "the save to end", done); err != nil {
 		t.Fatal(err)
 	}
 	if readString(t, path) != "three" || !d.IsEdited() {
@@ -562,6 +562,70 @@ func TestDocumentRenameMove(t *testing.T) {
 	}
 }
 
+// otherVolume returns a new directory on another volume than t.TempDir's,
+// one a rename from there cannot reach.
+func otherVolume(t *testing.T) string {
+	t.Helper()
+	var root string
+	switch runtime.GOOS {
+	case "linux":
+		root = "/dev/shm"
+	case "windows":
+		// The same disk as a network share, which is another volume.
+		dir := t.TempDir()
+		root = `\\localhost\` + strings.Replace(dir, ":", "$", 1)
+	default:
+		t.Skip("no other volume to move to")
+	}
+	dir, err := os.MkdirTemp(root, "mygo-test-")
+	if err != nil {
+		t.Skip("no other volume to move to: ", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	probe := writeTemp(t, "probe", "")
+	if err := os.Rename(probe, filepath.Join(dir, "probe")); err == nil {
+		t.Skip("the other directory is on the same volume")
+	}
+	return dir
+}
+
+// TestDocumentMoveAcrossVolumes moves a document to another volume, which
+// no rename reaches: its file is copied there, with its permissions, and
+// the old one removed.
+func TestDocumentMoveAcrossVolumes(t *testing.T) {
+	dir := otherVolume(t)
+	ds := testDocs(t, DocumentsOptions[string]{Autosave: AutosaveOff})
+	path := writeTemp(t, "note.txt", "x")
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := ds.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MoveTo(dir); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(dir, "note.txt")
+	if d.Path() != moved || readString(t, moved) != "x" {
+		t.Errorf("moved to %s", d.Path())
+	}
+	if after, err := os.Stat(moved); err != nil || after.Mode() != before.Mode() {
+		t.Errorf("the moved file: %v, %v, want mode %v", after, err, before.Mode())
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the old file is still there: %v", err)
+	}
+	d.Set("y")
+	if err := d.Save(); err != nil || readString(t, moved) != "y" {
+		t.Errorf("saving the moved document: %v", err)
+	}
+}
+
 // TestDocumentReplaceAsks has nobody asked yet about the file a document
 // would replace: one with the name of an untitled document in the folder
 // it moves to, or with the extension added to the name a dialog gave.
@@ -618,6 +682,40 @@ func TestDocumentReplaceAsks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDocumentRenameCase renames a document to its own name in other
+// case, which a disk that ignores case finds there already; a name
+// another file has is still refused.
+func TestDocumentRenameCase(t *testing.T) {
+	ds := testDocs(t, DocumentsOptions[string]{Autosave: AutosaveOff})
+	path := writeTemp(t, "note.txt", "x")
+	other := filepath.Join(filepath.Dir(path), "other.txt")
+	if err := os.WriteFile(other, []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := ds.Open(path)
+	if err := d.Rename("note.txt"); err != nil || d.Path() != path {
+		t.Fatalf("rename to itself: %v, %s", err, d.Path())
+	}
+	if err := d.Rename("other.txt"); err == nil {
+		t.Fatal("renamed over another file")
+	}
+	if err := d.Rename("Note.txt"); err != nil {
+		t.Fatal(err)
+	}
+	renamed := filepath.Join(filepath.Dir(path), "Note.txt")
+	if d.Path() != renamed || readString(t, renamed) != "x" {
+		t.Fatalf("renamed to %s", d.Path())
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if !slices.Contains(names, "Note.txt") || slices.Contains(names, "note.txt") {
+		t.Fatalf("folder holds %v", names)
 	}
 }
 

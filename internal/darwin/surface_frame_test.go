@@ -3,7 +3,11 @@
 package darwin
 
 import (
+	"runtime"
+	"slices"
 	"testing"
+
+	"github.com/ebitengine/purego/objc"
 
 	"github.com/egoist/mygo/internal/platform"
 )
@@ -114,4 +118,60 @@ func TestDrawSoon(t *testing.T) {
 	if len(h.paced) != 4 || s.soon {
 		t.Fatalf("a closed window drew %d frames (soon %v)", len(h.paced)-4, s.soon)
 	}
+}
+
+// TestTickCommitsTransaction checks that the display link's tick commits
+// the transaction the last frame presents with, as a resize's does, before
+// it draws: that frame keeps its drawable until then, so the next could
+// wait a second for one on the thread that commits. After a frame
+// presented at once, it commits nothing.
+func TestTickCommitsTransaction(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	load()
+	if objc.GetClass("MyGoSurfaceView") == 0 {
+		registerSurfaceClass()
+	}
+	var did []string
+	flush, backend := flushTransaction, theBackend
+	flushTransaction = func() { did = append(did, "commit") }
+	defer func() { flushTransaction, theBackend = flush, backend }()
+	withPool(func() {
+		view := send(send(class("MyGoSurfaceView"), "alloc"), "init")
+		defer release(view)
+		root, layer := send(class("CALayer"), "layer"), send(class("CAMetalLayer"), "layer")
+		send(root, "addSublayer:", uintptr(layer))
+		send(view, "setLayer:", uintptr(root))
+
+		b := &Backend{bySurface: map[id]*surface{}}
+		s := &surface{w: &window{b: b, h: &tickHandler{did: &did}}, view: view}
+		b.bySurface[view], theBackend = s, b
+		for _, tc := range []struct {
+			transaction uintptr
+			want        []string
+		}{
+			{1, []string{"commit", "frame"}},
+			{0, []string{"frame"}},
+		} {
+			did, s.due = nil, true
+			send(layer, "setPresentsWithTransaction:", tc.transaction)
+			send(view, "mygoTick:", 0)
+			if !slices.Equal(did, tc.want) {
+				t.Errorf("presentsWithTransaction %d: the tick did %v, want %v", tc.transaction, did, tc.want)
+			}
+		}
+	})
+}
+
+// tickHandler is a window handler that records the frames it is sent.
+type tickHandler struct {
+	platform.WindowHandler
+	did *[]string
+}
+
+func (h *tickHandler) SurfaceEvent(ev platform.SurfaceEvent) bool {
+	if ev.Kind == platform.SurfaceFrame {
+		*h.did = append(*h.did, "frame")
+	}
+	return false
 }

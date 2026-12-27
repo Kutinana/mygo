@@ -45,6 +45,15 @@ ui.Box().Style(s.Width(120), s.Height(120)).
 	OnClick(choose)
 ```
 
+`s.HitSlop(v)` 则相反：元素在自己的盒子之外也接收指针，范围由 `v` 指定，单位为 DIP，这样密集工具栏中的图标等小控件很容易点中，而布局和绘制仍是它原来的大小。它与 `s.Padding` 一样接受一到四个值，`s.HitSlopX`、`s.HitSlopTop`、`s.HitSlopStart` 等设置各个边：
+
+```go
+ui.ButtonBase().Label("Close").Style(s.Size(18), s.HitSlop(6)).OnClick(dismiss).
+	Children(func() { ui.Icon(xmark) })
+```
+
+悬停、光标、按下、触发单击的松开以及长按都按这个更大的盒子计算。相邻元素在自己的盒子内仍由它自己接收指针，两个扩展范围重叠时由较近的元素接收；在元素所在的可单击的行上，扩展范围属于该元素。会裁剪的祖先（`s.Overflow`）会截断它；与 `HitTest` 一起使用时，扩展范围内同样由 `fn` 决定。
+
 ```go
 var last ui.Point
 panning := false
@@ -75,12 +84,15 @@ ui.Box().Style(s.Grow(1)).OnPointer(func(ev ui.PointerEvent) {
 - `el.Focused()` 报告 `el` 当前是否具有焦点；`el.FocusWithin()` 报告 `el` 或其后代是否具有焦点，`el.FocusVisible()` 报告 `el` 的焦点是否来自键盘。在绑定、memo 或 effect 中读取时，它们会跟踪焦点：焦点到来或离开时它会重新运行。只为焦点设置样式时，使用属性 `s.Focused` 和 `s.FocusVisible`。
 - `el.OnFocus(func(in bool))` 在 `el` 获得或失去焦点时运行。
 - `el.Disabled(v)` 在 `v` 为 true 时让元素不再接收焦点和输入。
-- 元素具有焦点时按 Escape 会让它失去焦点（如果没有其他东西先处理 Escape，例如关闭浮层）。
-- `el.Focus(ui.FocusOptions{PreventScroll: true})` 移动焦点但不滚动，与 Web 的 `focus({preventScroll: true})` 相同。
+- 没有任何东西处理的 Escape（没有浮层关闭，也没有快捷键或 `OnKey` 接收它）会让焦点留在原处，与浏览器相同，下一次 Tab 从那里继续。要在按 Escape 时移走焦点（例如空的搜索框），在它的 `OnKey` 中接收 Escape，并把它的 `FocusBind` 信号设为零值。
+- `el.Focus(ui.FocusOptions{PreventScroll: true})` 移动焦点但不滚动，与 Web 的 `focus({preventScroll: true})` 相同。`ui.FocusOptions{FocusVisible: true}` 即使在点击之后也显示焦点环；`ui.FocusOptions{NoRing: true}` 即使上一次输入是按键也不显示焦点环和提示，与 `focus({focusVisible: false})` 相同，用于指针只选择键盘从哪里继续的情形，下一次 Tab 会再次显示焦点环。
 - `el.AutoFocus()` 在元素显示时把焦点交给它，与 HTML 的 `autofocus` 相同：表单的第一个字段、对话框的按钮。
 - `el.TabStop(false)` 让元素可以通过单击或 `Focus` 获得焦点，而 Tab 会跳过它，与 HTML 的 `tabindex="-1"` 相同。
 - `el.OnFocusLeave(func())` 在焦点离开元素及其内部（包括附着在它们上的浮层），或窗口失去键盘时运行：组合框关闭它的列表，行内编辑器提交。
-- `c.FocusTakesText()` 报告具有焦点的元素是否接收输入的文本（文本字段、非只读的编辑器），用来保护单键快捷键。
+- 手指轻点时会在抬起后（touchend 之后、click 之前）把焦点移出文本输入框，而不是在按下时移走，与手机浏览器一致：软键盘在手指抬起时收起，绝不会在手指按住时把按钮顶跑；输入框失焦时的处理（例如提交输入法正在组合的词）仍在点击回调之前运行，与鼠标点击一致。手指拖动滚动或被系统接管时，焦点会留在输入框中。若希望点按按钮（例如聊天发送键）时保持软键盘不收起，给按钮加上 `KeepFocus`。
+- `c.Blur()` 清除键盘焦点并收起软键盘。
+- `c.FocusTakesText()` 报告具有焦点的元素是否接收输入的文本（文本字段、非只读的编辑器）。快捷键已经会把输入文字的键让给它；它用来保护接收字母的 `OnKey`，例如包含筛选字段的列表的按字母跳转。
+- `c.FocusInOverlay()` 报告焦点是否在打开的浮层（菜单、弹出框或对话框）中，`c.FocusSelectsText()` 报告焦点是否在用户可以选择但不能编辑的文本上（可选择的文本、只读的字段或编辑器）。在单击之后移动焦点（例如移到离它最近的控件）的应用，在两者之一为 true 时让焦点留在原处。
 
 ```go
 var search ui.Element
@@ -88,7 +100,7 @@ ui.TextInput(query).Ref(&search).Placeholder("Search")
 ui.Shortcut(ui.Cmd, ui.KeyK, func() { search.Focus() })
 ```
 
-`FocusGroup(o)` 把元素内可获得焦点的元素变成 Tab 的一站，就像工具栏、单选组或标签列表那样：Tab 进入最后获得焦点的那个（在单选组或标签列表中是选中的那个），`o` 指定的方向键（`ui.Horizontal`、`ui.Vertical` 或两者）在它们之间移动，Home 和 End 移到两端。自己处理方向键的元素，如文本输入框或滑块，保留这些键：
+`FocusGroup(o)` 把元素内可获得焦点的元素变成 Tab 的一站，就像工具栏、单选组或标签列表那样：Tab 进入最后获得焦点的那个，否则进入选中的单选按钮或标签（从不进入已打开的复选框或开关），否则进入第一个；在单选组或标签列表中先进入选中的那个，在工具栏中从不进入选中的那个。`o` 指定的方向键（`ui.Horizontal`、`ui.Vertical` 或两者）在它们之间移动，Home 和 End 移到两端。自己处理方向键的元素，如文本输入框或滑块，保留这些键：
 
 ```go
 ui.Row().Role(ui.RoleToolbar).Label("Format").FocusGroup(ui.Horizontal).Children(func() {
@@ -122,7 +134,9 @@ ui.Shortcut(ui.Cmd, ui.KeyS, save)
 - `ui.Cmd` 在 macOS 和 iOS 上是 Command，在其他平台上是 Control。
 - `ui.KeyBack` 和 `ui.KeyForward` 匹配鼠标的后退/前进键和浏览器键（[`ui.Router`](navigation.md) 会自动处理）。
 - 焦点优先：如果具有焦点的元素或其祖先在 `OnKey` 中处理了该键，快捷键不会运行。
+- 接收文本的字段会接收输入文字的键：字段具有焦点时，`ui.Shortcut(0, ui.KeyJ, …)` 和 `ui.Shortcut(ui.Shift, ui.KeyJ, …)` 会让出该键，其祖先的 `Element.OnShortcut` 也一样，所以 J 会输入到字段中。带 Cmd 或 Ctrl 的快捷键照常运行；带 Alt 的也照常运行，但在 macOS 和 Mac 上的浏览器中除外，那里 Option 会输入文字。
 - 模态浮层（`ui.Dialog`、`ui.AlertDialog`）打开期间，会暂停在它们外部注册的快捷键。
+- 当元素既忽略输入（`IgnoreInput`）又对屏幕阅读器隐藏（`AccessHidden`）时，其内部注册的快捷键会暂停，例如正在淡出的浮层。单独设置其中一项时快捷键仍然有效。
 - `ui.ShortcutText(mods, key)` 按平台菜单的方式格式化快捷键（macOS 上为 `⌘K`、`⇧⌘Z`；其他平台为 `Ctrl+K`、`Ctrl+Shift+Z`）。
 - 在快捷键的处理器中，`c.ShortcutRepeated()` 报告该键是否被按住并在重复，用于不该重复的快捷键。
 
@@ -165,7 +179,7 @@ ui.Box().Style(s.Grow(1)).Focusable().
 
 对于自定义的可滚动或可缩放视图（例如图表或终端）：
 
-- `Element.OnScroll(func(ui.ScrollEvent) bool)` 在外围滚动容器之前运行。`ScrollEvent` 有 `X`、`Y`、`DX`、`DY`、`Precise`（触控板为 true，鼠标滚轮的刻度为 false）、`Momentum`、`Mods`，以及 `Distance() (dx, dy float32)`（把非精确的刻度按 40 DIP 换算）。返回 `false` 让外围滚动容器滚动。
+- `Element.OnScroll(func(ui.ScrollEvent) bool)` 在外围滚动容器之前运行。`ScrollEvent` 有 `X`、`Y`、`DX`、`DY`、`Precise`（触控板和手指为 true，鼠标滚轮的刻度为 false）、`Momentum`、`Mods`，以及 `Distance() (dx, dy float32)`（把非精确的刻度按 40 DIP 换算）。返回 `false` 让外围滚动容器滚动。
 - `Element.OnPinch(func(ui.Pinch))` 在触控板或触摸屏上双指捏合时运行（`X`、`Y`、`Scale`、`Rotation`）。
 
 ```go
@@ -184,8 +198,10 @@ ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
 
 - `Element.OnTouch(func(ui.Touch))` 接收落在元素或其子元素上的每根手指，带有 `ID`、`X`、`Y`、`StartX`、`StartY`、`Phase`（`TouchBegan`、`TouchMoved`、`TouchEnded`、`TouchCanceled`）、`Pressure` 以及接触面的 `Width`/`Height`（如有报告）。
 - `Element.OnLongPress(func())` 在手指静止按住元素时运行。
-- `Element.DragAxis(s.Horizontal | s.Vertical)` 让带 `OnPointer` 的元素沿一个轴认领触摸拖动，同时不妨碍外围滚动容器沿另一个轴滚动。
+- `Element.DragAxis(axes...)` 让带 `OnPointer` 的元素沿 `s.Horizontal`、`s.Vertical` 或两个轴（不传参数或同时传入两轴，如 XY 面板或专用调节条）认领触摸拖动；未认领的轴或从控件外部开始的拖动仍可滚动外围容器。鼠标从其内部可点击的元素上也能拖动它，该元素随后不会收到点击。
+- `Element.DragWhere(func(x, y float32) bool)` 说明手指在带 `OnPointer` 的元素的哪些位置拖动它：手指落在元素框内函数返回 `true` 的点上时（坐标与 `PointerEvent` 的 `X` 和 `Y` 相同），元素立即接管手指，无论它往哪个方向移动。在其他位置，手指滚动那里的内容，即带 `OnScroll` 的元素本身或它外围的内容，`DragAxis` 认领的轴除外。这样，自己绘制全部内容的控件可以让手指滚动内容，同时仍能拖动滚动条的滑块。鼠标可以拖动整个元素。
 - `Element.PullToRefresh(refreshing, fn)` 为滚动容器添加下拉刷新，拉过阈值时调用 `fn`，由 `refreshing`（`*ui.Signal[bool]`）跟踪完成。
+- `Element.KeyboardDismiss()` 在手指于元素内开始拖动时清除焦点并收起软键盘。
 
 ## 拖入的文件
 
@@ -203,6 +219,33 @@ ui.Column().
 	})).
 	OnFileDragOver(over.Set).
 	OnFileDrop(func(files []string) { loadFiles(files) })
+```
+
+`Element.OnFileDragHover(func(over bool))` 被动观察声明包含文件的原生拖动，
+不会接受文件、协商复制或移动，也不会读取文件数据。拖动位置命中的最上层元素及其
+祖先会在悬停时收到 `true`，在拖动离开、元素被禁用或遮挡，或文件交付后收到
+`false`；即使指针停在原地，状态也会随布局、裁剪、禁用状态和内容缩放变化而更新。
+是否接受文件、协商操作以及读取文件，仍由 `OnFileDrop` 或 `OnDataDrop` 负责。
+
+侧栏可以用同一个容器观察折叠时的边缘和展开后的抽屉；悬停状态会保持到文件交付
+完成，让展开后的接收区域先收到文件再收起抽屉：
+
+```go
+open := ui.NewSignal(false)
+ui.Column().
+	Style(s.Height(160), s.Dynamic(func() s.Attr {
+		if open.Get() {
+			return s.Width(260)
+		}
+		return s.Width(12)
+	})).
+	OnFileDragHover(open.Set).
+	Children(func() {
+		ui.Show(open, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
+				OnFileDrop(func(files []string) { loadFiles(files) })
+		})
+	})
 ```
 
 在窗口内或在窗口和应用之间拖动 Go 值或带类型的 `transfer.Data`，见[拖放](drag-and-drop.md)。

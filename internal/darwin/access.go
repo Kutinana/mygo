@@ -1275,6 +1275,9 @@ func registerAccessClass() {
 				}
 				for name, action := range allowed {
 					if sel(name) == selector {
+						if action == platform.ActionSetValue && !textual(el.node.Role) {
+							return false
+						}
 						return el.node.Actions&action != 0
 					}
 				}

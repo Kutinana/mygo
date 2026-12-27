@@ -103,7 +103,7 @@ var (
 
 const (
 	// tableRowHeight is the height of the header, and the least of the
-	// rows.
+	// rows, at the default Spacing, which it follows.
 	tableRowHeight = 32
 	// tableFlexMin is the least width of a column sharing the room left.
 	tableFlexMin = 60
@@ -143,12 +143,18 @@ type TableElement[T any, K comparable] struct {
 	// outline leaves Left and Right to an OutlineTable's rows, which they
 	// expand and collapse.
 	outline bool
+	// held is the column press waiting for release or drag alongside
+	// Rows.held (CellSelect).
+	held    bool
+	heldID  string
+	heldAll bool
 }
 
 // Table returns a table of items under a header of columns, a row for
 // each item keyed by key, made only while it shows, as a List's rows are:
-// cell makes the content of an item's column, usually a Text. Rows are 32
-// DIPs high unless RowHeight says otherwise.
+// cell makes the content of an item's column, usually a Text. Rows are as
+// high as the header, 8 units of the theme's Spacing (32 DIPs at the
+// default), unless RowHeight says otherwise.
 //
 // The user resizes a column by dragging the end edge of its header, fits
 // it to its cells with a double click there, and moves it by dragging its
@@ -178,8 +184,9 @@ func Table[T any, K comparable, V ListValue[T]](items V, key func(T) K, columns 
 	tb.t = t
 	tb.Element = Column().baseStyle(tableStyle.get()).Role(RoleTable)
 	t.owner = tb.id
+	e.n(tb.id).grp |= groupManaged
 	n := len(columns)
-	e.x(tb.id).access = func(a *platform.AccessNode) { a.ColCount = n }
+	e.x(tb.id).accOf().access = func(a *platform.AccessNode) { a.ColCount = n }
 	tb.Children(func() {
 		head := c.add(kindBox).baseStyle(tableHeadStyle.get()).Role(RoleRow)
 		t.head = t.newStrip(head.id, true)
@@ -205,7 +212,10 @@ func Table[T any, K comparable, V ListValue[T]](items V, key func(T) K, columns 
 		rows.Role(RoleGroup).Focusable()
 		e.x(rows.id).accessFold = true
 		e.x(tb.id).widget = accessFolder{rows.id}
-		rows.v.fixed = tableRowHeight
+		// 32 at the default Spacing, following the theme's as the
+		// header does.
+		rows.v.spaced = tableRowHeight
+		rows.v.fixed = tableRowHeight * e.spacingOf(rows.id)
 		rows.v.role = RoleRow
 		t.list = rows.id
 		t.order()
@@ -213,8 +223,8 @@ func Table[T any, K comparable, V ListValue[T]](items V, key func(T) K, columns 
 		rows.v.side = t.side
 		t.rowsW = func() float32 { return rows.v.w }
 		rows.v.laidRow = func(r *vrow[T, K]) {
-			if s := t.strips[r.node]; s != nil && s.follows() && s.s != t.side.sx {
-				e.x(r.node).virt.layout(false)
+			if s := t.strips[r.node]; s != nil && s.follows() && (s.s != t.side.sx || t.virtCols && s.view != rows.v.w) {
+				e.x(r.node).scroll.virt.layout(false)
 			}
 		}
 		rows.v.dropped = func(r *vrow[T, K]) { delete(t.strips, r.node) }
@@ -238,6 +248,7 @@ func Table[T any, K comparable, V ListValue[T]](items V, key func(T) K, columns 
 							el.Role(RoleRowHeader) // naming its row
 						}
 						id = el.id
+						e.n(id).grp |= groupBoundary
 						if tb.cellMenu != nil {
 							item := r.item
 							el.ContextMenu(func(m *Menu) { tb.cellMenu(m, item, j) })
@@ -253,7 +264,7 @@ func Table[T any, K comparable, V ListValue[T]](items V, key func(T) K, columns 
 					var owner *reactive.Owner
 					r.owner.Run(func() { owner = reactive.NewRoot() })
 					owner.Run(mk)
-					e.x(id).owner = owner
+					e.x(id).moreOf().owner = owner
 				}
 				t.cellMade(s, j, id)
 				return id
@@ -264,6 +275,7 @@ func Table[T any, K comparable, V ListValue[T]](items V, key func(T) K, columns 
 			}
 			Element{c: c, id: r.node, gen: e.n(r.node).gen}.Placer(s)
 		}
+		rows.ch.rangeTracked = itemsHaveRevision[T](items)
 		bindItems(rows.Valid, items, rows.setItems)
 	})
 	return tb
@@ -303,8 +315,7 @@ func (tb *TableElement[T, K]) header(c *Context, j int) {
 	sorts := col.sortable()
 	if sorts || col.RowHeader {
 		cell := t.cellStyle(j)
-		e.n(h.id).base = e.styles.styleID(cell[0], cell[1], style.Hover(style.Background(style.Palette.SurfaceHover)))
-		e.setStyle(h.id, e.n(h.id).base)
+		e.setBase(h.id, e.styles.styleID(cell[0], cell[1], style.Hover(style.Background(style.Palette.SurfaceHover))))
 	}
 	if col.RowHeader {
 		h.OnClick(func() { tb.chooseEveryCell() })
@@ -358,14 +369,14 @@ func (tb *TableElement[T, K]) header(c *Context, j int) {
 // while the rows are sorted by it, after its place among the columns
 // sorting them when there are several.
 func (tb *TableElement[T, K]) sortArrow(c *Context, id string) {
-	e := c.e
 	Show(func() bool { place, _, _ := tb.sortPlace(id); return place >= 0 }, func() {
-		Text(func() string {
+		place := Text(func() string {
 			if place, n, _ := tb.sortPlace(id); n > 1 {
 				return strconv.Itoa(place + 1)
 			}
 			return ""
-		}).Style(style.FontSize(e.theme.FontSize*0.75), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+		})
+		place.Style(style.FontSize(func() float32 { return place.fontSize() * 0.75 }), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
 		var desc bool
 		arrow := c.add(kindBox).baseStyle(style.Width(10), style.Height(10), style.NoShrink(true))
 		arrow.Draw(func(p *Painter, r Rect) {
@@ -577,7 +588,8 @@ func (tb *TableElement[T, K]) VirtualColumns() *TableElement[T, K] {
 // pointer over them show, as a source list's: a table not filling the
 // window's width, as in a sidebar or a card.
 func (tb *TableElement[T, K]) RoundRows() *TableElement[T, K] {
-	tb.Rows.setRowStyle(style.Of(tableRowStyle.get(), style.Radius(6)))
+	tb.Rows.rowStyle = style.Of(tableRowStyle.get(), themedRadius(6))
+	tb.Rows.setRowStyle()
 	return tb
 }
 
@@ -640,6 +652,20 @@ func (tb *TableElement[T, K]) MenuKeepsSelection() *TableElement[T, K] {
 	return tb
 }
 
+// Toggles makes a click on a row take it into the choice or out of it,
+// as a List's Toggles does.
+func (tb *TableElement[T, K]) Toggles() *TableElement[T, K] {
+	tb.Rows.Toggles()
+	return tb
+}
+
+// ToggleAt makes a click on a row toggle it only where fn reports true,
+// as a List's ToggleAt does: on a check box in the row's first cell.
+func (tb *TableElement[T, K]) ToggleAt(fn func(item T, at Point) bool) *TableElement[T, K] {
+	tb.Rows.ToggleAt(fn)
+	return tb
+}
+
 // OnActivate runs fn with the item of a row double clicked, or chosen
 // when Enter is pressed.
 func (tb *TableElement[T, K]) OnActivate(fn func(item T)) *TableElement[T, K] {
@@ -647,14 +673,23 @@ func (tb *TableElement[T, K]) OnActivate(fn func(item T)) *TableElement[T, K] {
 	return tb
 }
 
-// RowHeight gives every row the height h, 32 by default; 0 measures them,
-// each as high as its tallest cell and at least 32, the text of their
-// cells wrapping to the column's width. Cells of rows of a height given
-// hold their content on one line in their middle, without the padding
-// above and below that would keep short rows from shrinking.
+// RowHeight gives every row the height h, the header's by default; 0
+// measures them, each as high as its tallest cell and at least the
+// header, the text of their cells wrapping to the column's width. Cells
+// of rows of a height given hold their content on one line in their
+// middle, without the padding above and below that would keep short rows
+// from shrinking.
 func (tb *TableElement[T, K]) RowHeight(h float32) *TableElement[T, K] {
 	tb.Rows.RowHeight(h)
 	tb.t.setPadY(h)
+	return tb
+}
+
+// KeepOffset keeps the table where it is scrolled as its items change,
+// while v is true, rather than with the item at its top, as a List's
+// KeepOffset does: for rows sorted again as they change.
+func (tb *TableElement[T, K]) KeepOffset[V BoolValue](v V) *TableElement[T, K] {
+	tb.Rows.KeepOffset(v)
 	return tb
 }
 

@@ -44,15 +44,16 @@ type selScope struct {
 	texts  []nodeID
 	listed int
 	// anchor and caret are the ends of the selection; start what a press
-	// selected, unit its unit (a place, a word, a paragraph), dragging
-	// says the pointer is selecting.
+	// selected, unit its unit (a place, a word, a paragraph).
 	anchor, caret textPoint
 	start         [2]textPoint
 	unit          int
-	dragging      bool
-	// edge scrolls the container around while the pointer drags near its
-	// edges.
-	edge edgeScroll
+	// finger says a finger made the selection: it has handles that drag
+	// its ends (touch_text.go), which the mouse's has not.
+	finger bool
+	// edge is set while the pointer selects. Each press has its own
+	// scroller so a pending step cannot follow a later drag.
+	edge *edgeScroll
 	// goalX is the x Up and Down keep, in the window, while goal says.
 	goalX float32
 	goal  bool
@@ -71,13 +72,40 @@ type selScope struct {
 // scopeOf returns the selection scope of the box id, made on first use.
 func (e *engine) scopeOf(el Element, id nodeID) *selScope {
 	x := e.x(id)
-	if sc, ok := x.widget.(*selScope); ok {
+	if sc := x.scoped(); sc != nil {
 		return sc
 	}
 	sc := &selScope{e: e, el: el, id: id, listed: -1}
-	if x.widget == nil {
+	switch {
+	case x.widget == nil:
 		x.widget = sc
+	case e.n(id).flags&flagTextInput == 0:
+		// A container with a widget of its own, as a list: its texts
+		// share a selection as a column's do.
+		x.moreOf().scope = sc
 	}
+	return sc
+}
+
+// selecting returns the selection of a Selectable container whose
+// widget is another's, nil for none.
+func (x *nodeExt) selecting() *selScope {
+	if x == nil || x.more.scope == nil || !x.more.scope.made || x.more.scope.off {
+		return nil
+	}
+	return x.more.scope
+}
+
+// scoped returns the Selectable or Unselectable container's state of
+// the node, nil for none.
+func (x *nodeExt) scoped() *selScope {
+	if x == nil {
+		return nil
+	}
+	if x.more.scope != nil {
+		return x.more.scope
+	}
+	sc, _ := x.widget.(*selScope)
 	return sc
 }
 
@@ -87,7 +115,7 @@ func (e *engine) scopeOf(el Element, id nodeID) *selScope {
 func (e *engine) selScopeAround(id nodeID) *selScope {
 	for p := e.n(id).parent; p != 0; p = e.n(p).parent {
 		if x := e.ext[p]; x != nil {
-			if sc, ok := x.widget.(*selScope); ok {
+			if sc := x.scoped(); sc != nil {
 				if sc.off {
 					return nil
 				}
@@ -172,7 +200,7 @@ func (sc *selScope) list() []nodeID {
 			if n.flags&(flagFocusable|flagTextInput|flagClickable) != 0 {
 				continue // a control's text is the control's
 			}
-			if _, ok := x.widgetOf().(*selScope); ok {
+			if x.scoped() != nil {
 				continue
 			}
 			walk(c)
@@ -273,6 +301,9 @@ func (sc *selScope) sync() {
 		sc.hooked = true
 		e.afterFrame(sc.check)
 	}
+	if primary := e.primarySelection(); primary != nil {
+		e.publishPrimary(primary, sc.el, sc.plainText(sc.shown))
+	}
 	if sc.sig != nil {
 		sc.sig.Set(sc.sig.Peek() + 1)
 	}
@@ -290,7 +321,7 @@ func (sc *selScope) check() {
 		id := p.Element.node()
 		if id == 0 || e.n(id).flags&(flagHidden|flagExiting|flagDisabled) != 0 ||
 			e.texts[id] != p.Text && !strings.HasPrefix(e.texts[id], p.Text) {
-			sc.anchor, sc.caret, sc.dragging = textPoint{}, textPoint{}, false
+			sc.anchor, sc.caret, sc.edge = textPoint{}, textPoint{}, nil
 			sc.listed = -1
 			sc.sync()
 			return
@@ -329,7 +360,7 @@ func (sc *selScope) textAt(p Point) textPoint {
 		lay, ox, oy := sc.layout(id)
 		clip, q := e.clipOf(id), e.unpose(id, p)
 		posed := q != p
-		if posed && e.shownBox(id).Intersect(clip).Empty() {
+		if posed && e.shownBox(id).Intersect(e.shownClip(id)).Empty() {
 			continue
 		}
 		for _, ln := range lay.Lines {
@@ -424,22 +455,25 @@ func (sc *selScope) pointer(ev PointerEvent) {
 		if ev.Mods&Shift == 0 || sc.index(sc.anchor.id) < 0 {
 			sc.anchor = at
 		}
-		sc.caret, sc.unit, sc.dragging, sc.goal = at, max(1, min(ev.Clicks, 3)), true, false
+		sc.caret, sc.unit, sc.goal = at, max(1, min(ev.Clicks, 3)), false
+		sc.finger = ev.Pointer == PointerTouch
 		if sc.unit > 1 {
 			a, b := sc.unitAt(at, sc.unit)
 			sc.anchor, sc.caret = textPoint{at.id, a}, textPoint{at.id, b}
 		}
 		sc.start = [2]textPoint{sc.anchor, sc.caret}
+		sc.edge = &edgeScroll{}
 		sc.sync()
 	case PointerMove:
-		if !sc.dragging {
+		edge := sc.edge
+		if edge == nil {
 			return
 		}
 		sc.dragTo(p)
-		sc.edge.drag(e, sc.id, p, func() bool { return sc.dragging }, sc.dragTo)
+		edge.drag(e, sc.around, sc.id, p, func() bool { return sc.edge == edge }, sc.dragTo)
 	case PointerRelease, PointerCancel:
-		if sc.dragging {
-			sc.dragging = false
+		if sc.edge != nil {
+			sc.edge = nil
 			sc.sync()
 		}
 	}
@@ -468,54 +502,97 @@ func (sc *selScope) dragTo(p Point) {
 	sc.sync()
 }
 
-// edgeScroll scrolls the scroll container around a text selecting while
-// the pointer drags near its edges, or past them, a step every frame, the
-// selection following the text coming in.
+func (sc *selScope) around() nodeID {
+	return sc.e.common(sc.anchor.id, sc.caret.id, sc.id)
+}
+
+// common returns the innermost ancestor of both a and z within box, or box.
+func (e *engine) common(a, z, box nodeID) nodeID {
+	if !e.inside(a, box) || !e.inside(z, box) {
+		return box
+	}
+	for id := z; id != 0; id = e.n(id).parent {
+		if e.inside(a, id) {
+			return id
+		}
+		if id == box {
+			break
+		}
+	}
+	return box
+}
+
+// edgeScroll scrolls the scroll containers around a text selecting while
+// the pointer drags near their edges, or past them, a step every frame,
+// the selection following the text coming in.
 type edgeScroll struct {
 	// at is where the pointer drags, in the window; timer the step to
 	// come, nil for none.
-	at    Point
-	timer func()
+	at      Point
+	timer   func()
+	waiting bool
 }
 
-// drag notes that the pointer drags at at, in the window, selecting in
-// from: while on, the scroll container around from scrolls as at is near
-// its edges, and follow moves the selection to at after each step.
-func (s *edgeScroll) drag(e *engine, from nodeID, at Point, on func() bool, follow func(Point)) {
+// drag edge-scrolls per axis from from() up through scope, stopping after
+// the first scroll container at or outside scope, then runs follow(s.at).
+func (s *edgeScroll) drag(e *engine, from func() nodeID, scope nodeID, at Point, on func() bool, follow func(Point)) {
 	s.at = at
 	if s.timer != nil || !on() {
 		return
 	}
-	for id := from; id != 0; id = e.n(id).parent {
+	gen := e.n(scope).gen
+	var took [2]bool
+	outer, virt := false, false
+	for id := from(); id != 0; id = e.n(id).parent {
+		if id == scope {
+			outer = true // from scope up, the first scroll container alone
+		}
 		sx, sy := e.style(id).scrolls()
 		if !sx && !sy {
 			continue
 		}
-		b := e.absRect(id)
-		var dx, dy float32
-		if sx {
-			dx = dragScrollSpeed(s.at.X-b.X, b.W)
-		}
-		if sy {
-			dy = dragScrollSpeed(s.at.Y-b.Y, b.H)
-		}
-		x := e.x(id)
-		ox, oy := x.scrollX, x.scrollY
-		if dx != 0 || dy != 0 {
-			e.scrollBy(id, dx, dy)
-		}
-		if x.scrollX == ox && x.scrollY == oy {
-			return
-		}
-		follow(s.at)
-		s.timer = e.schedule(16*time.Millisecond, func() {
-			s.timer = nil
-			if e.n(from).flags&flagRemoved == 0 {
-				s.drag(e, from, s.at, on, follow)
+		b, p := e.absRect(id), e.unpose(id, at)
+		if sx && !took[0] {
+			if dx := dragScrollSpeed(p.X-b.X, b.W); dx != 0 && e.edgeStep(id, dx, 0) {
+				took[0] = true
+				virt = virt || e.x(id).scroll.virt != nil
 			}
-		})
+		}
+		if sy && !took[1] {
+			if dy := dragScrollSpeed(p.Y-b.Y, b.H); dy != 0 && e.edgeStep(id, 0, dy) {
+				took[1] = true
+				virt = virt || e.x(id).scroll.virt != nil
+			}
+		}
+		if outer || took[0] && took[1] {
+			break
+		}
+	}
+	if !took[0] && !took[1] {
 		return
 	}
+	if !virt {
+		follow(s.at)
+	} else if !s.waiting {
+		// Virtual containers position scrolled-in rows on the next layout.
+		s.waiting = true
+		e.beforeLayout = append(e.beforeLayout, func() {
+			if !s.waiting {
+				return
+			}
+			s.waiting = false
+			if e.alive(scope, gen) && on() {
+				follow(s.at)
+			}
+		})
+		e.wake()
+	}
+	s.timer = e.schedule(16*time.Millisecond, func() {
+		s.timer = nil
+		if e.alive(scope, gen) {
+			s.drag(e, from, scope, s.at, on, follow)
+		}
+	})
 }
 
 // pointerOver shows the text cursor over the texts of the container.
@@ -579,6 +656,12 @@ func (sc *selScope) copy() {
 			return
 		}
 	}
+	if cb := sc.e.host.clipboard(); cb != nil {
+		cb.WriteText(sc.plainText(parts))
+	}
+}
+
+func (sc *selScope) plainText(parts []SelectedText) string {
 	var out strings.Builder
 	for i, p := range parts {
 		if i > 0 {
@@ -591,9 +674,7 @@ func (sc *selScope) copy() {
 		}
 		out.WriteString(string([]rune(p.Text)[p.Start:p.End]))
 	}
-	if cb := sc.e.host.clipboard(); cb != nil {
-		cb.WriteText(out.String())
-	}
+	return out.String()
 }
 
 // key copies, selects all, and moves the selection's caret with Shift
@@ -737,18 +818,15 @@ func (e *engine) selectableBox(el Element, id nodeID) {
 		sc.off = false
 	}
 	x := e.x(id)
-	if x.widget != sc || sc.made {
-		return // a widget of its own, as a control's, or made already
+	if x.scoped() != sc || sc.made {
+		return // a text input's, or made already
 	}
 	sc.made = true
-	x.onPointer = sc.pointer
-	// Keys the selection does not take go to the container's own.
-	if own := x.onKey; own != nil {
-		x.onKey = func(k KeyEvent) bool { return sc.key(k) || own(k) }
-	} else {
-		x.onKey = sc.key
-	}
-	x.onFocus = sc.focus
+	// Keep any handlers already on the element alongside the selection's own.
+	m := x.moreOf()
+	m.onPointer, x.fingerPans = beforePointer(sc.pointer, m.onPointer), m.onPointer == nil || x.fingerPans
+	m.onFocus = chainBool(sc.focus, m.onFocus)
+	m.onKey = beforeKey(sc.key, m.onKey)
 	if !e.scopesHooked {
 		// The texts of a container paint its selection as the focus
 		// comes to one of them, or leaves; the container takes the
@@ -772,11 +850,11 @@ func (e *engine) selectableBox(el Element, id nodeID) {
 	e.n(id).flags |= flagClickable
 	e.watchActive()
 	e.takeCommands()
-	if x.onMenu == nil {
+	if x.more.onMenu == nil {
 		el.ContextMenu(func(m *Menu) { m.EditItems() })
 	}
-	open := x.onMenu
-	x.onMenu = func(p Point, keys bool) {
+	open := x.more.onMenu
+	x.moreOf().onMenu = func(p Point, keys bool) {
 		sc.menuAt(p, keys)
 		open(p, keys)
 	}
@@ -797,7 +875,7 @@ func (el Element) Unselectable() Element {
 		return el
 	}
 	// A container already Selectable stays so.
-	if sc := e.scopeOf(el, id); e.x(id).widget == sc && !sc.made {
+	if sc := e.scopeOf(el, id); e.x(id).scoped() == sc && !sc.made {
 		sc.off = true
 	}
 	return el
@@ -824,8 +902,8 @@ func (el Element) SelectedTexts() []SelectedText {
 	if id == 0 {
 		return nil
 	}
-	sc, ok := el.c.e.ext[id].widgetOf().(*selScope)
-	if !ok || sc.off {
+	sc := el.c.e.ext[id].scoped()
+	if sc == nil || sc.off {
 		return nil
 	}
 	sc.read()
@@ -848,13 +926,14 @@ func (el Element) Selecting() bool {
 	if id == 0 {
 		return false
 	}
-	switch w := el.c.e.ext[id].widgetOf().(type) {
-	case *selScope:
-		if w.off {
+	if sc := el.c.e.ext[id].scoped(); sc != nil {
+		if sc.off {
 			return false
 		}
-		w.read()
-		return w.dragging
+		sc.read()
+		return sc.edge != nil
+	}
+	switch w := el.c.e.ext[id].widgetOf().(type) {
 	case *textNode:
 		return w.selectable && w.isSelecting()
 	}

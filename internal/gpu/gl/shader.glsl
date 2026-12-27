@@ -5,10 +5,11 @@
 // CPU renderer (internal/raster) does. Colors are straight (not premultiplied)
 // and blending happens in sRGB space, as in browsers. The renderer
 // compiles it when it starts, as GLSL 3.30 or GLSL ES 3.00, with VERTEX or
-// FRAGMENT defined, and the passes computing the backdrops of effects with
-// PASS_VERTEX and DOWN or BLUR. The fragment shaders of effects
-// (scene.Effect) take the start of its fragment part, with EFFECT
-// defined, before effect.glsl.
+// FRAGMENT defined, the specialized class shaders (classes.glsl) with
+// CLASS_FRAGMENT defined before them to share the helpers below, and the
+// passes computing the backdrops of effects with PASS_VERTEX and DOWN or
+// BLUR. The fragment shaders of effects (scene.Effect) take the start of its
+// fragment part, with EFFECT defined, before effect.glsl.
 
 #ifdef VERTEX
 
@@ -151,6 +152,10 @@ layout(location = 0, index = 1) out vec4 fragAlpha;
 out vec4 fragColor;
 #endif
 
+#endif
+
+#if defined(FRAGMENT) || defined(EFFECT) || defined(CLASS_FRAGMENT) || defined(BLIT_CLIP_FRAGMENT) || defined(XF_IMAGE_FRAGMENT)
+
 float sdRoundRect(vec2 p, vec4 rect, vec4 radii) {
 	vec2 h = rect.zw * 0.5;
 	vec2 q = p - rect.xy - h;
@@ -173,6 +178,12 @@ float rectCoverage(vec2 p, vec4 rect, vec4 radii) {
 	vec2 c = clamp(min(rect.xy + rect.zw, p + 0.5) - max(rect.xy, p - 0.5), 0.0, 1.0);
 	return c.x * c.y;
 }
+
+vec4 premul(vec4 c) { return vec4(c.rgb * c.a, c.a); }
+
+#endif
+
+#if defined(FRAGMENT) || defined(EFFECT)
 
 // Frame is where a fragment is in the frame, s, and, when its instance's
 // map is projective (persp), the columns of the map back, up to a factor.
@@ -240,22 +251,33 @@ float localCoverage(vec2 p, vec4 rect, vec4 radii, float affine, Frame fr) {
 	return n / 16.0;
 }
 float clipCoverage() {
+	float cm = clipMode();
+	if (cm > 2.5)
+		return 1.0;
 	Frame fr = frameOf();
 	vec2 world = fr.s;
-	if (clipMode() < 0.5)
+	if (cm < 0.5)
 		return rectCoverage(world, vClip, vClipRadii);
-	if (clipMode() > 1.5)
+	if (cm > 1.5)
 		return localCoverage(vPoint.xy, vClip, vec4(0.0), transformedAA(), fr) *
 			   texture(uClipMask, (world - vClipRadii.xy) / vClipRadii.zw).a;
 	return texture(uClipMask, (world - vClip.xy) / vClip.zw).a;
 }
-vec4 sampleLocal(sampler2D t, vec2 uv, vec4 src, float affine) {
+
+// The caller takes the size of t from the uniform, here and for sampleImage:
+// a function that asks for its parameter's gets another texture's, or
+// crashes, in the Android emulator's software OpenGL ES (SwiftShader 4).
+vec4 sampleLocal(sampler2D t, ivec2 size, vec2 uv, vec4 src, float affine) {
 	if (affine > 0.5) {
-		vec2 halfPixel = 0.5 / vec2(textureSize(t, 0));
+		vec2 halfPixel = 0.5 / vec2(size);
 		uv = clamp(uv, src.xy + halfPixel, src.zw - halfPixel);
 	}
 	return texture(t, uv);
 }
+
+#endif
+
+#if defined(FRAGMENT) || defined(EFFECT) || (defined(CLASS_FRAGMENT) && IMAGE)
 
 // sampleImage samples an image held inside src, which is reversed along
 // an axis it flips, so that a part of a sheet shows none of its
@@ -265,8 +287,8 @@ vec4 sampleLocal(sampler2D t, vec2 uv, vec4 src, float affine) {
 // at whole multiples of its size, and texels of even widths with smooth
 // edges at any other. dtex is the fwidth of uv, taken where every
 // fragment of the quad takes it.
-vec4 sampleImage(sampler2D t, vec2 uv, vec4 src, float pixelated, vec2 dtex) {
-	vec2 size = vec2(textureSize(t, 0));
+vec4 sampleImage(sampler2D t, ivec2 texels, vec2 uv, vec4 src, float pixelated, vec2 dtex) {
+	vec2 size = vec2(texels);
 	vec2 lo = min(src.xy, src.zw), hi = max(src.xy, src.zw);
 	if (pixelated > 0.5) {
 		vec2 tc = uv * size - 0.5;
@@ -277,12 +299,22 @@ vec4 sampleImage(sampler2D t, vec2 uv, vec4 src, float pixelated, vec2 dtex) {
 	return texture(t, clamp(uv, lo + 0.5 / size, hi - 0.5 / size));
 }
 
+#endif
+
+#if defined(FRAGMENT) || defined(EFFECT) || (defined(CLASS_FRAGMENT) && IMAGE) || defined(BLIT_CLIP_FRAGMENT) || defined(XF_IMAGE_FRAGMENT)
+
 // tint multiplies premultiplied c by straight color t.
 vec4 tint(vec4 c, vec4 t) { return c * vec4(t.rgb * t.a, t.a); }
 
-vec4 premul(vec4 c) { return vec4(c.rgb * c.a, c.a); }
+#endif
+
+#if defined(FRAGMENT) || defined(EFFECT) || (defined(CLASS_FRAGMENT) && (GLYPH || SUBPIXEL))
 
 vec3 unpremul(vec4 c) { return c.a > 0.0 ? c.rgb / c.a : vec3(0.0); }
+
+#endif
+
+#if defined(FRAGMENT) || defined(EFFECT) || (defined(CLASS_FRAGMENT) && GLYPH)
 
 // textCoverage corrects the coverage a of a glyph of straight color c as
 // Direct2D blends text (scene.TextCoverage): it enhances the contrast,
@@ -298,7 +330,7 @@ float textCoverage(float a, vec3 c, float contrast, float boost, vec4 g) {
 
 // What follows is the renderer's own; effects (effect.glsl) take what is
 // above.
-#ifdef FRAGMENT
+#if defined(FRAGMENT) || (defined(CLASS_FRAGMENT) && IMAGE)
 
 // The chroma of an image that is a frame of video in NV12, whose luma
 // uImage holds (gpu.ImageYUV).
@@ -322,12 +354,20 @@ vec3 yuvToRGB(float y, vec2 c, float m) {
 	return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
+#endif
+
+#if defined(FRAGMENT) || (defined(CLASS_FRAGMENT) && SUBPIXEL)
+
 // subpixelCoverage does the same for each subpixel of a subpixel glyph.
 vec3 subpixelCoverage(vec3 a, vec3 c, float contrast, float boost, vec4 g) {
 	float k = contrast * clamp(3.0 - 4.0 * dot(c, vec3(0.30, 0.59, 0.11)), 0.0, 1.0) + boost;
 	a = a * (k + 1.0) / (a * k + 1.0);
 	return clamp(a + a * (1.0 - a) * ((g.x * c + g.y) * a + (g.z * c + g.w)), vec3(0.0), vec3(1.0));
 }
+
+#endif
+
+#if defined(FRAGMENT) || (defined(CLASS_FRAGMENT) && SHADOW)
 
 // erf2 approximates the error function (Abramowitz and Stegun 7.1.27).
 vec2 erf2(vec2 x) {
@@ -367,6 +407,16 @@ float boxShadow(vec2 p, vec4 rect, float sigma, float corner) {
 	}
 	return v;
 }
+
+#endif
+
+#if defined(FRAGMENT) || (defined(CLASS_FRAGMENT) && FILL)
+
+#ifdef CLASS_FRAGMENT
+// The stops of the frame's gradients (gpu.Builder.Stops): two texels each,
+// the color, straight sRGB, then its place and its color in Oklab.
+uniform highp sampler2D uStops;
+#endif
 
 vec3 toLinear(vec3 c) {
 	return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
@@ -531,6 +581,10 @@ float dash(vec2 p, vec4 rect, vec4 w) {
 	return coverage(k - 2.0 * floor(k * 0.5) < 0.5 ? -edge : edge);
 }
 
+#endif
+
+#ifdef FRAGMENT
+
 void main() {
 	Frame fr = frameOf();
 	vec2 p = vPoint.xy;
@@ -603,8 +657,8 @@ void main() {
 	if (kind < 2.5) {
 		vec4 c = paint(p, vParam, vRect, vColor, vColor2, vGrad);
 		res = c *
-			  textCoverage(sampleLocal(uMask, tex, vWidths, transformedAA()).r, unpremul(c), vInner.x, vInner.y,
-						   vRadii) *
+			  textCoverage(sampleLocal(uMask, textureSize(uMask, 0), tex, vWidths, transformedAA()).r, unpremul(c),
+						   vInner.x, vInner.y, vRadii) *
 			  glyphCov;
 		fragColor = res * clip * vOpacity;
 #ifdef DUAL
@@ -613,7 +667,7 @@ void main() {
 		return;
 	}
 	if (kind < 3.5) {
-		res = sampleLocal(uColor, tex, vWidths, transformedAA()) * vColor.a * glyphCov;
+		res = sampleLocal(uColor, textureSize(uColor, 0), tex, vWidths, transformedAA()) * vColor.a * glyphCov;
 		fragColor = res * clip * vOpacity;
 #ifdef DUAL
 		fragAlpha = fragColor.aaaa;
@@ -627,16 +681,17 @@ void main() {
 			float gray = code > 7.5 ? 1.0 : 0.0;
 			// The chroma covers twice its size in luma, a column or row
 			// more than an odd size has.
-			vec2 cs = vec2(textureSize(uImage, 0)) / (2.0 * vec2(textureSize(uChroma, 0)));
-			res = vec4(yuvToRGB(sampleImage(uImage, tex, vWidths, vParam, dtex).r,
-								sampleImage(uChroma, tex * cs, vWidths * cs.xyxy, vParam, dtex * cs).rg,
+			ivec2 luma = textureSize(uImage, 0), chroma = textureSize(uChroma, 0);
+			vec2 cs = vec2(luma) / (2.0 * vec2(chroma));
+			res = vec4(yuvToRGB(sampleImage(uImage, luma, tex, vWidths, vParam, dtex).r,
+								sampleImage(uChroma, chroma, tex * cs, vWidths * cs.xyxy, vParam, dtex * cs).rg,
 								code - 8.0 * gray),
 					   1.0);
 			if (gray > 0.5) {
 				res.rgb = vec3(dot(res.rgb, vec3(0.2126, 0.7152, 0.0722)));
 			}
 		} else {
-			res = sampleImage(uImage, tex, vWidths, vParam, dtex);
+			res = sampleImage(uImage, textureSize(uImage, 0), tex, vWidths, vParam, dtex);
 			if (modeOf() > 0.5) {
 				res.rgb = vec3(dot(res.rgb, vec3(0.2126, 0.7152, 0.0722)));
 			}
@@ -652,7 +707,7 @@ void main() {
 		vec4 c = paint(p, vParam, vRect, vColor, vColor2, vGrad);
 		vec3 straight = unpremul(c);
 		if (transformedAA() > 0.5) {
-			vec3 rgb = sampleLocal(uColor, tex, vWidths, 1.0).rgb;
+			vec3 rgb = sampleLocal(uColor, textureSize(uColor, 0), tex, vWidths, 1.0).rgb;
 			res = c * textCoverage((rgb.r + rgb.g + rgb.b) / 3.0, straight, vInner.x, vInner.y, vRadii) *
 				  glyphCov;
 			fragColor = res * clip * vOpacity;
@@ -661,8 +716,8 @@ void main() {
 #endif
 			return;
 		}
-		vec3 a = subpixelCoverage(sampleLocal(uColor, tex, vWidths, transformedAA()).rgb, straight, vInner.x,
-								  vInner.y, vRadii);
+		vec3 a = subpixelCoverage(sampleLocal(uColor, textureSize(uColor, 0), tex, vWidths, transformedAA()).rgb,
+								  straight, vInner.x, vInner.y, vRadii);
 		vec3 w = a * c.a * clip * vOpacity;
 		float wa = (w.r + w.g + w.b) / 3.0;
 #ifdef DUAL

@@ -84,7 +84,7 @@ func TestTableSort(t *testing.T) {
 	if got := names(); !slices.Equal(got, []string{"a.txt", "c.txt", "b.txt"}) {
 		t.Errorf("sorted by size: %q", got)
 	}
-	if n := accessNode(t, tt.Access(), RoleColumnHeader, "Size"); n.States&platform.AccessSortAscending == 0 {
+	if n := accessNode(t, tt.accessTree(), RoleColumnHeader, "Size"); n.States&platform.AccessSortAscending == 0 {
 		t.Errorf("the column sorted by: %+v", n)
 	}
 	tt.Click("Name")
@@ -98,7 +98,7 @@ func TestTableSort(t *testing.T) {
 	if got := names(); !slices.Equal(got, []string{"c.txt", "b.txt", "a.txt"}) {
 		t.Errorf("sorted by name, descending: %q", got)
 	}
-	tree := tt.Access()
+	tree := tt.accessTree()
 	if n := accessNode(t, tree, RoleColumnHeader, "Name"); n.States&platform.AccessSortDescending == 0 {
 		t.Errorf("Name, sorted descending: %+v", n)
 	}
@@ -133,9 +133,13 @@ func TestTableSort(t *testing.T) {
 func TestTableColumns(t *testing.T) {
 	cols := []TableColumn{{Title: "Name"}, {Title: "Kind", Width: 100, MinWidth: 60}, {Title: "Size", Width: 80, Align: style.End}}
 	tt := NewTester(fileTable(files, NewSignal(SortOrder{}), NewSignal(0), cols), 500, 300)
-	head := func(title string) platform.RectF { return accessNode(t, tt.Access(), RoleColumnHeader, title).Bounds }
-	// 480 inside the padding: Name takes what Kind and Size leave.
-	if n, k, s := head("Name"), head("Kind"), head("Size"); n.W != 300 || k.W != 100 || s.W != 80 || k.X != n.X+n.W {
+	head := func(title string) platform.RectF {
+		return accessNode(t, tt.accessTree(), RoleColumnHeader, title).Bounds
+	}
+	// 480 inside the padding: Name takes what Kind, Size and the room of
+	// the rows' scroll bar after them leave.
+	room := float64(ScrollbarStyle{}.Resolve(tt.e.theme).TrackWidth)
+	if n, k, s := head("Name"), head("Kind"), head("Size"); n.W != 300-room || k.W != 100 || s.W != 80 || k.X != n.X+n.W {
 		t.Fatalf("headers %v %v %v", n, k, s)
 	}
 	// The cells line up under their headers, and End puts them at the end.
@@ -148,7 +152,7 @@ func TestTableColumns(t *testing.T) {
 	// Dragging the right edge of Kind's header.
 	edge, y := float32(kb.X+kb.W)-2, float32(kb.Y+kb.H/2)
 	tt.Drag(Point{edge, y}, Point{edge + 30, y})
-	if k, n := head("Kind"), head("Name"); k.W != 130 || n.W != 300 || float32(k.X+k.W)-2 != edge+30 {
+	if k, n := head("Kind"), head("Name"); k.W != 130 || n.W != 300-room || float32(k.X+k.W)-2 != edge+30 {
 		t.Fatalf("dragged 30 DIPs wider: Kind %v, Name %v", k, n)
 	}
 	if doc2, _ := tt.Find("10 KB"); doc2.X != size.X+30 {
@@ -161,7 +165,7 @@ func TestTableColumns(t *testing.T) {
 		t.Errorf("dragged narrower than its least: %v", w)
 	}
 	// Assistive technology: a table, its header, rows of cells.
-	tree := tt.Access()
+	tree := tt.accessTree()
 	roles := map[AccessRole]int{}
 	for _, n := range tree.Nodes {
 		roles[n.Role]++
@@ -246,7 +250,7 @@ func TestTree(t *testing.T) {
 		t.Errorf("the arrow: open %v, chose %q, shows %q", open.PeekHas("lib"), sel.Peek(), names())
 	}
 	// Assistive technology: items with their levels and places.
-	tree := tt.Access()
+	tree := tt.accessTree()
 	if n := accessNode(t, tree, RoleTreeItem, "zip"); n.Level != 2 || n.PosInSet != 2 || n.SetSize != 2 || n.States&platform.AccessExpandable == 0 || n.States&platform.AccessExpanded != 0 {
 		t.Errorf("zip: %+v", n)
 	}
@@ -331,7 +335,7 @@ func TestGridView(t *testing.T) {
 	if !tt.HasText(fmt.Sprint("Photo ", n-1)) {
 		t.Error("End did not show the last item")
 	}
-	tree := tt.Access()
+	tree := tt.accessTree()
 	cell := accessNode(t, tree, RoleListItem, fmt.Sprint("Photo ", n-1))
 	if cell.Bounds.W != 106 || cell.Bounds.H != 80 {
 		t.Errorf("a cell is %v", cell.Bounds)

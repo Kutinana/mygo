@@ -163,6 +163,40 @@ func TestTrayPopoverToggle(t *testing.T) {
 	closes("a click elsewhere after a press on the icon", clickElsewhere)
 }
 
+// TestTrayPopoverHiddenMenuBar shows a popover from a tray icon in a menu bar
+// that hid itself, which slides the icon off the top of the screen, and
+// resizes it there: it stays centered on the icon rather than go to a side of
+// a screen.
+func TestTrayPopoverHiddenMenuBar(t *testing.T) {
+	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: squarePNG(), ToolTip: "popover"})
+	if err != nil {
+		t.Skip("no tray: ", err)
+	}
+	defer tray.Destroy()
+	waitTrayLaidOut(tray)
+	fl := mygo.NewFlyout(mygo.FlyoutOptions{Tray: tray, Placement: mygo.PlacementBottom, Width: 40, Height: 120, Hidden: true, Popover: true,
+		Content: ui.View(func() {})})
+	defer fl.Destroy()
+	var restore func()
+	mygo.RunOnMain(func() { restore = darwin.TestHideTrayItems() })
+	if restore == nil {
+		t.Skip("the icon is in no menu bar")
+	}
+	defer mygo.RunOnMain(restore)
+	icon := tray.Bounds()
+	centered := func(height int) func() bool {
+		return func() bool {
+			b := fl.Bounds()
+			off := b.X + b.Width/2 - (icon.X + icon.Width/2)
+			return b.Height >= height && b.Height < height+40 && off >= -2 && off <= 2
+		}
+	}
+	fl.Show()
+	eventually(t, "the popover shown centered on the icon", centered(120))
+	fl.SetSize(40, 200)
+	eventually(t, "the popover resized centered on the icon", centered(200))
+}
+
 // TestTrayMonospacedTitle keeps a tray item's width as the letters of its
 // title change, the title keeping its length (#225): with only its digits
 // at one width, "M" is wider than "B", and a rate that changes units
@@ -210,5 +244,85 @@ func TestTrayKeepsPosition(t *testing.T) {
 	}
 	if pos != 321 {
 		t.Errorf("saved position = %d after Destroy, want 321", pos)
+	}
+}
+
+// TestTrayRemovable checks that TrayOptions.Removable sets
+// NSStatusItemBehaviorRemovalAllowed (without TerminationOnRemoval), that
+// SetVisible updates Visible and fires OnVisibleChange via KVO, and that
+// Destroy detaches the observer cleanly while keeping saved visibility.
+func TestTrayRemovable(t *testing.T) {
+	const name = "e2e.removable"
+	mygo.RunOnMain(func() { darwin.TestClearStatusItemVisible(name) })
+	defer mygo.RunOnMain(func() { darwin.TestClearStatusItemVisible(name) })
+
+	tray, err := mygo.NewTray(mygo.TrayOptions{ID: name, Icon: squarePNG(), Removable: true})
+	if err != nil {
+		t.Skip("no tray: ", err)
+	}
+	waitTrayLaidOut(tray)
+
+	var behavior uintptr
+	var ok bool
+	mygo.RunOnMain(func() { behavior, ok = darwin.TestStatusItemBehavior(name) })
+	if !ok {
+		tray.Destroy()
+		t.Fatal("tray item not found in backend")
+	}
+	const removalAllowed uintptr = 1 << 1
+	const terminationOnRemoval uintptr = 1 << 2
+	if behavior&removalAllowed == 0 {
+		tray.Destroy()
+		t.Fatalf("status item behavior = %#x, missing NSStatusItemBehaviorRemovalAllowed (%#x)", behavior, removalAllowed)
+	}
+	if behavior&terminationOnRemoval != 0 {
+		tray.Destroy()
+		t.Fatalf("status item behavior = %#x, must not set NSStatusItemBehaviorTerminationOnRemoval", behavior)
+	}
+	if !tray.Visible() {
+		tray.Destroy()
+		t.Fatal("Visible() = false on a fresh removable tray")
+	}
+
+	changes := make(chan bool, 4)
+	off := tray.OnVisibleChange(func(visible bool) { changes <- visible })
+	defer off()
+
+	tray.SetVisible(false)
+	if got := <-changes; got {
+		tray.Destroy()
+		t.Fatalf("OnVisibleChange = %v after SetVisible(false), want false", got)
+	}
+	if tray.Visible() {
+		tray.Destroy()
+		t.Fatal("Visible() = true after SetVisible(false)")
+	}
+
+	tray.SetVisible(true)
+	if got := <-changes; !got {
+		tray.Destroy()
+		t.Fatalf("OnVisibleChange = %v after SetVisible(true), want true", got)
+	}
+	if !tray.Visible() {
+		tray.Destroy()
+		t.Fatal("Visible() = false after SetVisible(true)")
+	}
+
+	// Hide, destroy, and verify recreating with the same ID remembers it.
+	tray.SetVisible(false)
+	<-changes
+	tray.Destroy()
+
+	again, err := mygo.NewTray(mygo.TrayOptions{ID: name, Icon: squarePNG(), Removable: true})
+	if err != nil {
+		t.Fatalf("recreate tray: %v", err)
+	}
+	defer again.Destroy()
+	if again.Visible() {
+		t.Fatal("recreated tray with same ID should preserve hidden visibility across Destroy")
+	}
+	again.SetVisible(true)
+	if !again.Visible() {
+		t.Fatal("SetVisible(true) did not restore hidden tray")
 	}
 }

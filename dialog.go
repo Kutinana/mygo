@@ -139,7 +139,9 @@ func toFilters(fs []FileFilter) []platform.FileFilter {
 }
 
 // Open shows a dialog to pick files or directories and returns the chosen
-// paths, or nil when canceled.
+// paths, or nil when canceled. In browsers, which read the files as they
+// are chosen, it returns an error naming those that could not be read,
+// with the paths of the others.
 func (DialogModule) Open(opts OpenDialogOptions) ([]string, error) {
 	needsApp("Dialog.Open")
 	type result struct {

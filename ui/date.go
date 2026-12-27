@@ -25,13 +25,13 @@ var dateLookOf lazy[dateLook]
 func dateLooks() *dateLook {
 	return dateLookOf.get(func() dateLook {
 		return dateLook{
-			calendarStyle:   style.Of(style.Gap(2), style.NoShrink(true), style.Radius(6)),
+			calendarStyle:   style.Of(style.Gap(2), style.NoShrink(true), themedRadius(6)),
 			calendarHead:    style.Of(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(4), style.Padding(0, 0, 4, 0)),
 			calendarTitle:   style.FontWeight(style.Bold),
 			calendarArrow:   style.Of(buttonStyle.get(), style.Padding(4, 10), style.MinHeight(24)),
 			calendarWeek:    style.Direction(style.Horizontal),
 			calendarWeekday: style.Of(style.Width(32), style.TextAlign(style.Center), style.FontSize(11), style.TextColor(style.Palette.TextMuted)),
-			calendarDayStyle: style.Of(style.Width(32), style.Height(28), style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
+			calendarDayStyle: style.Of(style.Width(32), style.Height(28), themedRadius(6), style.Align(style.Center), style.Justify(style.Center),
 				style.Hover(style.Background(style.Palette.SurfaceHover)),
 				style.Checked(style.Background(style.Palette.Accent), style.TextColor(style.Palette.AccentText))),
 			dateInputStyle: style.Of(buttonStyle.get(), style.Justify(style.SpaceBetween), style.AlignSelf(style.Start), style.MinWidth(130), style.Padding(5, 8, 5, 10)),
@@ -244,8 +244,7 @@ func firstOf(m int64) time.Time {
 func (v *calView) monthsAway(delta int) time.Time {
 	cur := v.cursor.Peek()
 	last := time.Date(cur.Year(), cur.Month()+time.Month(delta)+1, 0, 0, 0, 0, 0, time.UTC)
-	return time.Date(last.Year(), last.Month(), min(cur.Day(), last.Day()),
-		cur.Hour(), cur.Minute(), cur.Second(), cur.Nanosecond(), cur.Location())
+	return withDay(cur, last.AddDate(0, 0, min(cur.Day()-last.Day(), 0)))
 }
 
 // title returns month i's title, as "January 2026".
@@ -297,28 +296,29 @@ func (v *calView) keys(grid Element, move, choose func(time.Time), escape func()
 			}
 			return true
 		}
-		if k.Mods != 0 {
+		if k.Mods != 0 || e.clicksInside(grid.id, k) {
 			return false
 		}
 		cur := v.cursor.Peek()
+		days := func(n int64) { move(withDay(cur, dayOf(dayNumber(cur)+n))) }
 		// Right to left, the days run from the right.
 		switch e.lineKey(grid.id, k.Key) {
 		case KeyLeft:
-			move(cur.AddDate(0, 0, -1))
+			days(-1)
 		case KeyRight:
-			move(cur.AddDate(0, 0, 1))
+			days(1)
 		case KeyUp:
-			move(cur.AddDate(0, 0, -7))
+			days(-7)
 		case KeyDown:
-			move(cur.AddDate(0, 0, 7))
+			days(7)
 		case KeyPageUp:
 			move(v.monthsAway(-1))
 		case KeyPageDown:
 			move(v.monthsAway(1))
 		case KeyHome:
-			move(time.Date(cur.Year(), cur.Month(), 1, cur.Hour(), cur.Minute(), cur.Second(), cur.Nanosecond(), cur.Location()))
+			move(withDay(cur, firstOf(monthOf(cur))))
 		case KeyEnd:
-			move(time.Date(cur.Year(), cur.Month()+1, 0, cur.Hour(), cur.Minute(), cur.Second(), cur.Nanosecond(), cur.Location()))
+			move(withDay(cur, firstOf(monthOf(cur)+1).AddDate(0, 0, -1)))
 		case KeyEnter, KeySpace:
 			choose(cur)
 		case KeyEscape:
@@ -444,7 +444,9 @@ func DateInput(date *Signal[time.Time]) Element {
 	Effect(func() {
 		v := text.Get()
 		if e.n(id).flags&flagRemoved == 0 {
-			e.x(id).value = v
+			if x := e.x(id); v != "" || x.acc != &emptyAcc {
+				x.accOf().value = v
+			}
 			e.mark(id, dirtyAccess)
 		}
 	})
