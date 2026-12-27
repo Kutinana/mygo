@@ -547,6 +547,12 @@ func (b *Backend) appMessage(m uint32, wp, lp uintptr) (uintptr, bool) {
 	case wmEndSession:
 		if wp != 0 {
 			b.h.Terminating()
+			if lp&endSessionCloseApp != 0 {
+				// Restart Manager waits for the process to exit. Terminating
+				// already destroyed the hidden window that Quit can use to
+				// drain proxies, so stop the message loop directly.
+				procPostQuitMessage.Call(0)
+			}
 		}
 		return 0, true
 	}

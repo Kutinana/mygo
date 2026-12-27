@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
+
+	"github.com/egoist/mygo/internal/platform"
 )
 
 func stubPostAppMessage(t *testing.T, fn func(hwnd uintptr, m uint32, w, l uintptr)) {
@@ -581,4 +584,40 @@ func TestExitingStopsBackgroundPosts(t *testing.T) {
 			t.Errorf("b.posted has %d queued funcs after Exiting, want 0", queued)
 		}
 	})
+}
+
+type sessionRecorder struct {
+	platform.AppHandler
+	terminated bool
+}
+
+func (h *sessionRecorder) Terminating() { h.terminated = true }
+
+func TestEndSessionCloseApp(t *testing.T) {
+	// WM_QUIT belongs to this thread. Consume it before the next case.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var m msg
+	takeQuit := func() bool {
+		r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, wmQuit, wmQuit, pmRemove)
+		return r != 0 && m.Message == wmQuit
+	}
+	takeQuit() // create the thread's message queue
+	check := func(confirmed, flags uintptr, wantQuit bool) {
+		t.Helper()
+		h := &sessionRecorder{}
+		b := Backend{h: h}
+		b.appMessage(wmEndSession, confirmed, flags)
+		if got := takeQuit(); got != wantQuit {
+			t.Errorf("WM_QUIT = %v, want %v", got, wantQuit)
+		}
+		if want := confirmed != 0; h.terminated != want {
+			t.Errorf("Terminating called = %v, want %v", h.terminated, want)
+		}
+	}
+	check(0, endSessionCloseApp, false) // canceled
+	check(1, 0, false)                  // shutdown
+	check(1, 0x80000000, false)         // logoff
+	check(1, endSessionCloseApp, true)
+	check(1, endSessionCloseApp|0x40000000, true) // also critical
 }
